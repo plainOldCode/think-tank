@@ -67,6 +67,14 @@ def _stalled_reviewer(issue):
     return None
 
 
+def _avoid(busy, issue):
+    """리뷰어 선정에서 피할 에이전트 — lease 보유(busy) + 이 카드 전달 실패(P4A5 F1).
+
+    전달 실패한 리뷰어를 다시 고르면 hook이 살아날 때까지 매 사이클(점유 만료마다)
+    같은 실패를 반복한다(ES7D 01:40~07:42, 7회). 폴백 체인의 다음 후보로 넘긴다."""
+    return set(busy or ()) | set(issue.get("unreachable_agents") or ())
+
+
 def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
          discovered=None, patch_ids=None, rmap=None, fallback=None):
     """No gh dependency. Only the stored submission and its TT verdict authorize done."""
@@ -148,7 +156,7 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
                 waited = 0.0
             if waited >= _stall_grace_sec(core):
                 target = core.pick_reviewer(issue.get("assignee"), agents,
-                                            busy | {dead_name}, rmap or {},
+                                            _avoid(busy, issue) | {dead_name}, rmap or {},
                                             fallback)
                 if target:
                     # 자격 검사는 죽은 리뷰어 점유를 해제한 것으로 본다 — 그 외
@@ -172,7 +180,7 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
             if marked(issue, notice):
                 return []
             return [{**common, "action": "tt-review-stalled", "marker": notice}]
-    target = core.pick_reviewer(issue.get("assignee"), agents, busy,
+    target = core.pick_reviewer(issue.get("assignee"), agents, _avoid(busy, issue),
                                 rmap or {}, fallback)
     if not target:
         return []
@@ -358,6 +366,17 @@ def _claim_review_target(core, url, act, cur):
     return cur
 
 
+def _release_review_claim(core, url, iid, target):
+    """전달 실패한 리뷰어의 점유 해제 — 그 리뷰어가 아직 점유 중일 때만(조건부)."""
+    try:
+        cur = core.api(url, f"/issues/{iid}")
+        if cur.get("reviewer") == target:
+            core.api(url, f"/issues/{iid}", "PATCH",
+                     {"reviewer": "", "expected_version": cur["version"]})
+    except Exception:
+        pass  # 해제 실패는 기존 동작(lease 만료)으로 수렴 — 발령 사이클을 깨지 않는다
+
+
 def _exec_review_or_fix(core, url, act, cur, decision):
     """tt-review/tt-review-fix 발령 — 대상 가드 후 claim·dispatch·마커."""
     iid = act["issue"]
@@ -400,7 +419,12 @@ def _exec_review_or_fix(core, url, act, cur, decision):
         payload.update(work_contract=core.REVIEW_CONTRACT, fresh=True)
     delivered = core.api(url, f"/issues/{iid}/dispatch", "POST", payload)
     if (delivered or {}).get("status") == "error":
-        return  # no success marker; server's idempotent redelivery can recover
+        # no success marker. P4A5 F1 — 리뷰 점유(claim-review lease 1h)를 즉시 푼다:
+        # 남겨 두면 폴백 리뷰어가 review_occupied로 막히고, 만료 뒤 같은 리뷰어를
+        # 다시 고른다. 다음 사이클은 unreachable_agents로 이 리뷰어를 건너뛴다.
+        if kind == "tt-review":
+            _release_review_claim(core, url, iid, target)
+        return
     core.api(url, f"/issues/{iid}/comments", "POST", {
         "author": "probe", "body": f"{act['marker']} reviewer={target}",
     })

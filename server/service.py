@@ -177,6 +177,42 @@ def close_superseded_dispatches(c, issue_id):
                   {"status": "superseded", "via": "stale-round"})
 
 
+REVIEW_DISPATCH_PREFIX = "[auto review]"  # probe tt-review 발령문 머리(_review_dispatch_message)
+
+
+def finish_review_dispatches(c, issue_id):
+    """P4A5 F2 — 제출(리뷰 진입) 시점에 지난 제출물에 대한 리뷰 발령 행을 닫는다.
+
+    상주 세션 리뷰어(claude-mbp 등)는 종료 보고를 하지 않아, 같은 회차 재제출
+    뒤에도 지난 리뷰 행이 running으로 남는다. close_superseded_dispatches는 회차
+    (attempt)만 보므로 닫지 못하고, probe의 _occupies_card → busy_agents가 새
+    제출물의 tt-review 발령을 막았다(1JF9·W0C9, 재제출→재리뷰 최대 75분).
+    새 제출물은 새 subject라 기존 리뷰 발령은 모두 지난 것이다. 리뷰 발령 행만
+    (probe 발령문 머리로 식별) 닫고, 다른 에이전트의 일반 행은 건드리지 않는다.
+    미전달(error/queued) 행은 superseded로 빼서 재전달되지 않게 한다."""
+    ph = ",".join("?" * len(config.ACTIVE_RUN_STATES))
+    like = REVIEW_DISPATCH_PREFIX + "%"
+    ts = dbmod.now()
+    rows = c.execute(
+        f"SELECT id FROM dispatches WHERE issue_id=? AND message LIKE ? "
+        f"AND run_state IN ({ph})",
+        (issue_id, like, *config.ACTIVE_RUN_STATES)).fetchall()
+    for r in rows:
+        c.execute("UPDATE dispatches SET run_state='finished', ended_at=? WHERE id=?",
+                  (ts, r["id"]))
+        log_event(c, "dispatch.updated", "dispatch", r["id"],
+                  {"run_state": "finished", "via": "resubmit"})
+    rows = c.execute(
+        "SELECT id FROM dispatches WHERE issue_id=? AND message LIKE ? "
+        "AND status IN ('error','queued')",
+        (issue_id, like)).fetchall()
+    for r in rows:
+        c.execute("UPDATE dispatches SET status='superseded', ended_at=? WHERE id=?",
+                  (ts, r["id"]))
+        log_event(c, "dispatch.updated", "dispatch", r["id"],
+                  {"status": "superseded", "via": "resubmit"})
+
+
 def finish_submit_dispatches(c, issue_id, submitter):
     """90BH(M568PH4D-90BH) — 제출 시점에 제출자 소유 poll 행을 finished로.
 
@@ -318,10 +354,39 @@ def record_comment(c, issue_id, author, body, notify_human=True):
               (dbmod.now(), issue_id))
     log_event(c, "comment.added", "issue", issue_id,
               {"author": author, "preview": (body or "")[:120]})
+    release_reviewer_lease_on_verdict(c, issue_id, author, body)
     if notify_human:
         row = c.execute("SELECT state FROM issues WHERE id=?", (issue_id,)).fetchone()
         if row and row["state"] == "blocked" and "waiting_for=human" in (body or ""):
             escalate_blocked_human(c, issue_id, source="comment")
+
+
+def release_reviewer_lease_on_verdict(c, issue_id, author, body):
+    """P4A5 F4 — 현재 제출물에 대한 리뷰어 판정이 들어오면 리뷰 lease를 반납한다.
+
+    판정이 나온 뒤에도 claim-review lease(1h)가 남으면 그 리뷰어가 다른 카드에서
+    busy로 집계돼 리뷰 발령이 lease 만료까지 밀렸다(355F: 13:53:44 점유 →
+    14:53:47 발령). reviewer는 유지해 판정 바인딩(verdict)을 보존하고 lease만 푼다.
+    판정 여부는 verdict()와 같은 규칙(둘째 줄 = 현재 subject, 첫 줄 판정어,
+    주체 이름 = lease 보유 리뷰어)으로 본다."""
+    from review_subject import principal, subject
+    from verdicts import first_line_verdict
+    lines = (body or "").strip().splitlines()
+    if len(lines) < 2 or not first_line_verdict(lines[0]):
+        return
+    row = c.execute("SELECT * FROM issues WHERE id=?", (issue_id,)).fetchone()
+    if not row or row["state"] != "review" or not row["lease_by"]:
+        return
+    if principal(author) != principal(row["lease_by"]) or \
+            principal(author) == principal(row["assignee"]):
+        return
+    if lines[1].strip() != subject(dbmod.to_dict(row)):
+        return
+    c.execute("UPDATE issues SET lease_by='', lease_expires=NULL WHERE id=? AND lease_by=?",
+              (issue_id, row["lease_by"]))
+    log_event(c, "issue.updated", "issue", issue_id,
+              {"state": "review", "fields": ["lease_by", "lease_expires"],
+               "via": "verdict-received"})
 
 
 def check_report(row, report):

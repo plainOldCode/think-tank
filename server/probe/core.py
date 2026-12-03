@@ -382,6 +382,12 @@ def snapshot(url):
             i["busy_agents"] = sorted({x.get("agent") for x in (d or [])
                                        if _occupies_card(x, i.get("execution_attempt"))
                                        and x.get("agent")})
+            # P4A5 F1 — 이 카드에서 전달 실패(status=error)가 남은 에이전트: 리뷰어
+            # 선정이 다음 사이클에 건너뛰고 폴백을 고른다(ES7D: 같은 리뷰어 7회 재점유).
+            i["unreachable_agents"] = sorted({x.get("agent") for x in (d or [])
+                                              if isinstance(x, dict)
+                                              and x.get("status") == "error"
+                                              and x.get("agent")})
         if i["state"] == "review":
             # review-note dedup 판정용 — review 카드는 상세(코멘트 포함)를 별도 취득
             try:

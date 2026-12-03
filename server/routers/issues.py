@@ -509,6 +509,9 @@ def _patch_state_transition(c, row, p, fields, issue_id, effective):
             # 90BH(M568PH4D-90BH) — 제출자 소유 poll 행 정리: running 잔존이
             # 같은 에이전트 review-fix 재발령을 막는다(_occupies_card).
             service.finish_submit_dispatches(c, issue_id, row["assignee"])
+            # P4A5 F2 — 지난 제출물의 리뷰 발령 행 정리: 상주 리뷰어의 running
+            # 잔존이 새 제출물의 tt-review 발령을 막았다(busy_agents).
+            service.finish_review_dispatches(c, issue_id)
         elif "close" in labels_now and not ev:
             raise HTTPException(422, "close 라벨 종결은 폐기됨. 승인은 tt verify --human \"한 줄 사유\"")
         elif ev:
