@@ -356,6 +356,41 @@ def _promote_pr_observation(snap):
 # action kind → 실행 함수 (원 if/elif 체인의 1:1 이관 — 각 본문 불변)
 
 
+REVIEW_DISPATCH_PREFIX = "[auto review]"  # service.REVIEW_DISPATCH_PREFIX와 동일
+
+
+def _unreachable_cooldown_sec():
+    try:
+        return max(0.0, float(os.getenv("TT_REVIEW_UNREACHABLE_MIN", "30")) * 60)
+    except ValueError:
+        return 1800.0
+
+
+def _unreachable_reviewers(rows, now=None):
+    """P4A5 F1 — 이 카드에서 최근 리뷰 발령([auto review])이 전달 실패한 에이전트.
+
+    시간 창(TT_REVIEW_UNREACHABLE_MIN, 기본 30분)을 넘긴 실패는 빼서 복구된
+    리뷰어가 다시 후보가 되게 한다. 리뷰 외 발령의 실패는 리뷰어 선정과 무관."""
+    from datetime import datetime, timezone
+    now = now or datetime.now(timezone.utc)
+    window = _unreachable_cooldown_sec()
+    out = set()
+    for x in rows or []:
+        if not isinstance(x, dict) or x.get("status") != "error" or not x.get("agent"):
+            continue
+        if not (x.get("message") or "").startswith(REVIEW_DISPATCH_PREFIX):
+            continue
+        try:
+            at = datetime.fromisoformat(x.get("last_fail_at") or x.get("ts") or "")
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if (now - at).total_seconds() < window:
+            out.add(x["agent"])
+    return sorted(out)
+
+
 def snapshot(url):
     issues = []
     while True:
@@ -384,10 +419,7 @@ def snapshot(url):
                                        and x.get("agent")})
             # P4A5 F1 — 이 카드에서 전달 실패(status=error)가 남은 에이전트: 리뷰어
             # 선정이 다음 사이클에 건너뛰고 폴백을 고른다(ES7D: 같은 리뷰어 7회 재점유).
-            i["unreachable_agents"] = sorted({x.get("agent") for x in (d or [])
-                                              if isinstance(x, dict)
-                                              and x.get("status") == "error"
-                                              and x.get("agent")})
+            i["unreachable_agents"] = _unreachable_reviewers(d)
         if i["state"] == "review":
             # review-note dedup 판정용 — review 카드는 상세(코멘트 포함)를 별도 취득
             try:

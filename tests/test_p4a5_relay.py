@@ -178,3 +178,100 @@ def test_f4_판정이_아닌_코멘트나_지난_제출물_판정은_lease를_�
     client.post(base + "/comments", json={
         "author": "codex", "body": "review: approve\nTT#OTHER@a1/deadbeef\nold"})
     assert client.get(base).json()["lease_by"] == "codex"
+
+
+# ── 리뷰(agy) 지적 회귀 ──────────────────────────────────────────────────────
+
+def _fail_row(client, issue, agent, *, message=None, minutes_ago=0):
+    con = _db(client)
+    did = con.execute(
+        "INSERT INTO dispatches (issue_id, agent, author, message, status, run_state, ts, "
+        "attempt, fail_count, last_fail_at) VALUES (?,?,?,?,?,?,datetime('now'),?,1,"
+        "datetime('now', ?))",
+        (issue["id"], agent, "probe",
+         message or f"[auto review] TT 카드 {issue['id']}, 제출물 x, 재시도=0.",
+         "error", "", issue["execution_attempt"], f"-{minutes_ago} minutes")).lastrowid
+    con.commit()
+    con.close()
+    return did
+
+
+def test_r1_리뷰_외_발령_실패나_쿨다운_지난_실패는_unreachable이_아니다(client, monkeypatch):
+    issue = submitted(client)
+    _fail_row(client, issue, "codex", minutes_ago=45)                # 쿨다운(30분) 경과
+    _fail_row(client, issue, "agy", message="참고 자료 정리")           # 리뷰 발령 아님
+    _fail_row(client, issue, "cursor-review", minutes_ago=5)         # 최근 리뷰 전달 실패
+    monkeypatch.setattr(core, "api", _api(client, lambda b: {"status": "ok"}))
+    got = next(i for i in core.snapshot("http://tt")["issues"] if i["id"] == issue["id"])
+    assert got["unreachable_agents"] == ["cursor-review"]
+
+
+def test_r1_후보가_전부_unreachable이면_교착_대신_재시도한다(client):
+    issue = submitted(client)
+    issue["unreachable_agents"] = ["codex"]          # snap()의 유일한 리뷰어
+    acts = core.decide(snap(issue))
+    assert [a["action"] for a in acts] == ["tt-review"]
+    assert acts[0]["agent"] == "codex"
+
+
+def test_r1_발령_API_예외에도_리뷰_점유를_푼다(client, monkeypatch):
+    issue = submitted(client)
+    act = core.decide(snap(issue))[0]
+
+    def boom(body):
+        raise RuntimeError("HTTP 500")
+    monkeypatch.setattr(core, "api", _api(client, boom))
+    try:
+        core.execute("http://tt", act)
+    except RuntimeError:
+        pass
+    cur = client.get(f"/issues/{issue['id']}").json()
+    assert not cur["reviewer"] and not cur["lease_by"]
+
+
+def test_r2_상주_리뷰어_request_changes_직후_review_fix가_발령된다(client, monkeypatch):
+    issue = submitted(client)
+    base = f"/issues/{issue['id']}"
+    assert client.post(base + "/claim-review", json={"agent": "codex"}).status_code == 200
+    did = _review_row(client, issue, "codex")               # 종료 보고 없는 상주 세션
+    client.post(base + "/comments", json={
+        "author": "codex", "body": f"review: request-changes\n{issue['review_subject']}\nfix"})
+    assert _row(client, did)["run_state"] == "finished"
+    monkeypatch.setattr(core, "api", _api(client, lambda b: {"status": "ok"}))
+    cur = next(i for i in core.snapshot("http://tt")["issues"] if i["id"] == issue["id"])
+    assert cur["busy_agents"] == []
+    s = snap(cur)
+    s["agents"].append({"name": "worker", "enabled": True, "base_url": "http://x/hook",
+                        "receive_mode": "hook"})
+    assert [a["action"] for a in core.decide(s)] == ["tt-review-fix"]
+
+
+def test_r2_판정은_다른_리뷰어의_발령_행을_닫지_않는다(client):
+    issue = submitted(client)
+    base = f"/issues/{issue['id']}"
+    assert client.post(base + "/claim-review", json={"agent": "codex"}).status_code == 200
+    other = _review_row(client, issue, "agy")
+    client.post(base + "/comments", json={
+        "author": "codex", "body": f"review: approve\n{issue['review_subject']}\nok"})
+    assert _row(client, other)["run_state"] == "running"
+
+
+def test_r3_재제출하면_held_리뷰_발령_행도_닫는다(client):
+    issue = approve(client, submitted(client), "request-changes")
+    did = _review_row(client, issue, "codex", run_state="held")
+    assert _occupies_card(_row(client, did), issue["execution_attempt"])
+    _resubmit(client, issue)
+    assert _row(client, did)["run_state"] == "finished"
+
+
+def test_f3_f4_host_접미사_판정도_lease와_발령_행을_정리한다(client):
+    issue = submitted(client)
+    base = f"/issues/{issue['id']}"
+    assert client.post(base + "/claim-review", json={"agent": "codex"}).status_code == 200
+    did = _review_row(client, issue, "codex")
+    client.post(base + "/comments", json={
+        "author": "codex@m2max", "body": f"review: approve\n{issue['review_subject']}\nok"})
+    cur = client.get(base).json()
+    assert cur["lease_by"] == "" and cur["reviewer"] == "codex"
+    assert _row(client, did)["run_state"] == "finished"
+    assert verdict(cur) == "approve"

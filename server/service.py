@@ -180,6 +180,35 @@ def close_superseded_dispatches(c, issue_id):
 REVIEW_DISPATCH_PREFIX = "[auto review]"  # probe tt-review 발령문 머리(_review_dispatch_message)
 
 
+REVIEW_RUN_STATES = (*config.ACTIVE_RUN_STATES, "held")  # _occupies_card·finish_issue_dispatches와 동일
+
+
+def close_review_dispatches(c, issue_id, via, agent=None):
+    """[auto review] 발령 행 정리 — 활성(held 포함) 행은 finished, 미전달(error/queued)
+    행은 superseded. agent를 주면 그 주체(principal)의 행만 닫는다."""
+    from review_subject import principal
+    ph = ",".join("?" * len(REVIEW_RUN_STATES))
+    like = REVIEW_DISPATCH_PREFIX + "%"
+    ts = dbmod.now()
+    mine = (lambda r: agent is None or principal(r["agent"]) == principal(agent))
+    rows = c.execute(
+        f"SELECT id, agent FROM dispatches WHERE issue_id=? AND message LIKE ? "
+        f"AND run_state IN ({ph})", (issue_id, like, *REVIEW_RUN_STATES)).fetchall()
+    for r in filter(mine, rows):
+        c.execute("UPDATE dispatches SET run_state='finished', ended_at=? WHERE id=?",
+                  (ts, r["id"]))
+        log_event(c, "dispatch.updated", "dispatch", r["id"],
+                  {"run_state": "finished", "via": via})
+    rows = c.execute(
+        "SELECT id, agent FROM dispatches WHERE issue_id=? AND message LIKE ? "
+        "AND status IN ('error','queued')", (issue_id, like)).fetchall()
+    for r in filter(mine, rows):
+        c.execute("UPDATE dispatches SET status='superseded', ended_at=? WHERE id=?",
+                  (ts, r["id"]))
+        log_event(c, "dispatch.updated", "dispatch", r["id"],
+                  {"status": "superseded", "via": via})
+
+
 def finish_review_dispatches(c, issue_id):
     """P4A5 F2 — 제출(리뷰 진입) 시점에 지난 제출물에 대한 리뷰 발령 행을 닫는다.
 
@@ -189,28 +218,8 @@ def finish_review_dispatches(c, issue_id):
     제출물의 tt-review 발령을 막았다(1JF9·W0C9, 재제출→재리뷰 최대 75분).
     새 제출물은 새 subject라 기존 리뷰 발령은 모두 지난 것이다. 리뷰 발령 행만
     (probe 발령문 머리로 식별) 닫고, 다른 에이전트의 일반 행은 건드리지 않는다.
-    미전달(error/queued) 행은 superseded로 빼서 재전달되지 않게 한다."""
-    ph = ",".join("?" * len(config.ACTIVE_RUN_STATES))
-    like = REVIEW_DISPATCH_PREFIX + "%"
-    ts = dbmod.now()
-    rows = c.execute(
-        f"SELECT id FROM dispatches WHERE issue_id=? AND message LIKE ? "
-        f"AND run_state IN ({ph})",
-        (issue_id, like, *config.ACTIVE_RUN_STATES)).fetchall()
-    for r in rows:
-        c.execute("UPDATE dispatches SET run_state='finished', ended_at=? WHERE id=?",
-                  (ts, r["id"]))
-        log_event(c, "dispatch.updated", "dispatch", r["id"],
-                  {"run_state": "finished", "via": "resubmit"})
-    rows = c.execute(
-        "SELECT id FROM dispatches WHERE issue_id=? AND message LIKE ? "
-        "AND status IN ('error','queued')",
-        (issue_id, like)).fetchall()
-    for r in rows:
-        c.execute("UPDATE dispatches SET status='superseded', ended_at=? WHERE id=?",
-                  (ts, r["id"]))
-        log_event(c, "dispatch.updated", "dispatch", r["id"],
-                  {"status": "superseded", "via": "resubmit"})
+    held도 점유이므로 함께 닫는다(_occupies_card와 동일 집합)."""
+    close_review_dispatches(c, issue_id, "resubmit")
 
 
 def finish_submit_dispatches(c, issue_id, submitter):
@@ -362,31 +371,36 @@ def record_comment(c, issue_id, author, body, notify_human=True):
 
 
 def release_reviewer_lease_on_verdict(c, issue_id, author, body):
-    """P4A5 F4 — 현재 제출물에 대한 리뷰어 판정이 들어오면 리뷰 lease를 반납한다.
+    """P4A5 F4 — 현재 제출물에 대한 리뷰어 판정이 들어오면 리뷰 점유를 정리한다.
 
     판정이 나온 뒤에도 claim-review lease(1h)가 남으면 그 리뷰어가 다른 카드에서
     busy로 집계돼 리뷰 발령이 lease 만료까지 밀렸다(355F: 13:53:44 점유 →
-    14:53:47 발령). reviewer는 유지해 판정 바인딩(verdict)을 보존하고 lease만 푼다.
-    판정 여부는 verdict()와 같은 규칙(둘째 줄 = 현재 subject, 첫 줄 판정어,
-    주체 이름 = lease 보유 리뷰어)으로 본다."""
+    14:53:47 발령). 종료 보고 없는 상주 리뷰어의 [auto review] 행도 running으로
+    남아 busy_agents가 request-changes 뒤 tt-review-fix 발령을 막는다(리뷰 지적 2).
+    reviewer는 유지해 판정 바인딩(verdict)을 보존하고, lease 반납 + 그 리뷰어의
+    리뷰 발령 행 종료만 한다. 판정 여부는 verdict()와 같은 규칙(둘째 줄 = 현재
+    subject, 첫 줄 판정어, 주체 이름 = 바인딩된 리뷰어, 구현자 아님)으로 본다."""
     from review_subject import principal, subject
     from verdicts import first_line_verdict
     lines = (body or "").strip().splitlines()
     if len(lines) < 2 or not first_line_verdict(lines[0]):
         return
     row = c.execute("SELECT * FROM issues WHERE id=?", (issue_id,)).fetchone()
-    if not row or row["state"] != "review" or not row["lease_by"]:
+    if not row or row["state"] != "review":
         return
-    if principal(author) != principal(row["lease_by"]) or \
-            principal(author) == principal(row["assignee"]):
+    who = principal(author)
+    if not who or who == principal(row["assignee"]) or \
+            who not in {principal(row["reviewer"]), principal(row["lease_by"])}:
         return
     if lines[1].strip() != subject(dbmod.to_dict(row)):
         return
-    c.execute("UPDATE issues SET lease_by='', lease_expires=NULL WHERE id=? AND lease_by=?",
-              (issue_id, row["lease_by"]))
-    log_event(c, "issue.updated", "issue", issue_id,
-              {"state": "review", "fields": ["lease_by", "lease_expires"],
-               "via": "verdict-received"})
+    if row["lease_by"] and principal(row["lease_by"]) == who:
+        c.execute("UPDATE issues SET lease_by='', lease_expires=NULL WHERE id=? AND lease_by=?",
+                  (issue_id, row["lease_by"]))
+        log_event(c, "issue.updated", "issue", issue_id,
+                  {"state": "review", "fields": ["lease_by", "lease_expires"],
+                   "via": "verdict-received"})
+    close_review_dispatches(c, issue_id, "verdict-received", agent=who)
 
 
 def check_report(row, report):
