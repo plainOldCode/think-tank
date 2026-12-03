@@ -749,8 +749,9 @@ def project_progress_fields(c, row, p, ts, dispatch_id):
         if not row["started_at"]:
             fields["started_at"] = ts
     sets = ", ".join(f"{k}=?" for k in fields)
+    # 커밋은 호출부(dispatch_progress) 몫 — 여기서 커밋하면 BEGIN IMMEDIATE가
+    # 풀려 뒤따르는 session 갱신 앞에 다른 보고가 끼어든다(finished+새 세션 혼합).
     c.execute(f"UPDATE dispatches SET {sets} WHERE id=?", (*fields.values(), dispatch_id))
-    c.commit()
 
 
 def project_terminal_report(c, issue_id, dispatch_id, p, row, current_attempt, accept_comment, ts):
