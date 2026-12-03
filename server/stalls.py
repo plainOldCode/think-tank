@@ -1,0 +1,591 @@
+"""DKSH(M8XW3NR8-DKSH) — 정체(stall) 감지: 규칙 테이블 · 판정 · 기록 · 알림 이벤트.
+
+병목 대부분은 hermes(운영자)나 다른 에이전트가 투입되어 풀었다. 지연의 큰 몫은
+해소 작업이 아니라 *감지까지의 시간*이었다(hermes watcher 15분 순회, lease 만료 1h).
+TT는 정체 신호(판정은 보였는데 상태 불변 등)를 이미 갖고 있었으나 아무에게도
+전달하지 않았다. 여기서 그 신호를 규칙으로 판정하고, 새 정체는 stall.detected
+이벤트(→ notify_hook 에이전트 즉시 웹훅)와 카드 코멘트로 알린다.
+
+규칙은 데이터 테이블(RULES)이다. 각 행 = id · 심각도 · 유예(분, env로 덮음) ·
+설명 · 판정 함수. 판정 함수는 카드 하나(맥락 포함)를 보고 Finding을 낸다 —
+진단 문구와 바로 실행할 권장 명령(tt CLI)을 함께 담는다.
+
+수명주기(stalls 테이블, 키 = 규칙·카드·대상):
+  onset_at     정체 조건이 시작된 시각(데이터에서 추정 — 판정 코멘트, 제출, lease 만료…)
+  stall_at     onset + 유예 — 규칙상 "정체"로 성립한 시각
+  detected_at  sweep이 처음 판정한 시각(= stall.detected 이벤트)
+  notified_at  notify 워커가 웹훅을 보낸 시각
+  resolved_at  조건이 사라진 시각(= stall.resolved 이벤트)
+감지 지연 = notified_at − stall_at, 해소 지연 = resolved_at − onset_at.
+"""
+import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
+
+import config
+import db as dbmod
+from review_subject import principal, subject, verdict
+from verdicts import first_line_verdict, is_machine_author
+
+REVIEW_PREFIX = "[auto review]"  # service.REVIEW_DISPATCH_PREFIX와 동일
+OCCUPY_STATES = tuple(sorted(config.PROBE_ACTIVE_RUN_STATES))
+SUBMIT_MARK = "보고 접수"          # 제출 접수 시스템 코멘트 머리(tt-server)
+STALL_COMMENT = "[stall:"         # 정체 알림 코멘트 머리 — 규칙 판정에서 자기 자신을 무시
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS stalls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  key TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  issue_id TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  onset_at TEXT NOT NULL,
+  stall_at TEXT NOT NULL,
+  detected_at TEXT NOT NULL,
+  notified_at TEXT,
+  resolved_at TEXT,
+  last_seen_at TEXT NOT NULL,
+  diagnosis TEXT NOT NULL DEFAULT '',
+  commands TEXT NOT NULL DEFAULT '[]'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS stalls_open_key ON stalls(key) WHERE resolved_at IS NULL;
+CREATE INDEX IF NOT EXISTS stalls_issue ON stalls(issue_id);
+"""
+
+
+# ── 시간 ────────────────────────────────────────────────────────────────────
+
+def parse_ts(s):
+    """서버 시각(%Y-%m-%dT%H:%M:%S%z)·SQLite datetime('now')(UTC, 공백 구분) 모두 수용."""
+    if not s:
+        return None
+    try:
+        t = datetime.fromisoformat(str(s).strip().replace(" ", "T", 1))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def fmt_ts(t):
+    return t.astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+# ── 규칙 테이블 ──────────────────────────────────────────────────────────────
+
+class Finding(dict):
+    """규칙 판정 결과 1건. key 구분자(target)는 같은 카드의 같은 규칙에서 대상(제출물·
+    dispatch·자식 카드)을 가른다 — 대상이 바뀌면 다른 정체다."""
+
+    def __init__(self, rule, issue_id, target, onset, diagnosis, commands):
+        super().__init__(rule=rule, issue_id=issue_id, target=str(target),
+                         onset=onset, diagnosis=diagnosis, commands=list(commands))
+        self["key"] = f"{rule}:{issue_id}:{target}"
+
+
+def _verdict_comments(issue, token):
+    """현재 제출물(token)에 대한 판정 형식 코멘트(기계 author 제외), 오래된 순."""
+    out = []
+    for c in issue["comments"]:
+        lines = (c.get("body") or "").strip().splitlines()
+        if len(lines) < 2 or lines[1].strip() != token or is_machine_author(c.get("author")):
+            continue
+        if first_line_verdict(lines[0]):
+            out.append(c)
+    return out
+
+
+def _review_markers(issue):
+    """[tt-review TOKEN] reviewer=X 요청 마커(probe/tt-server) → [(token, reviewer, ts)]."""
+    out = []
+    for c in issue["comments"]:
+        if c.get("author") not in ("probe", "tt-server"):
+            continue
+        m = re.match(r"\[tt-review (\S+)\] reviewer=(\S+)", (c.get("body") or "").strip())
+        if m:
+            out.append((m[1], m[2], c.get("ts")))
+    return out
+
+
+def _last_submit_ts(issue):
+    for c in reversed(issue["comments"]):
+        if c.get("author") == "tt-server" and (c.get("body") or "").startswith(SUBMIT_MARK):
+            return c.get("ts")
+    return issue.get("updated_at")
+
+
+def _probe_note_since(issue, since):
+    """제출 뒤 probe의 마지막 코멘트(보류 사유 등) — 첫 줄 요약. 마커 토큰은 줄인다."""
+    t0 = parse_ts(since)
+    for c in reversed(issue["comments"]):
+        if c.get("author") != "probe":
+            continue
+        if t0 and (parse_ts(c.get("ts")) or t0) < t0:
+            break
+        line = (c.get("body") or "").strip().splitlines()[0]
+        return re.sub(r"TT#\S+@a\d+/([0-9a-f]{8})[0-9a-f]+", r"…\1", line)[:160]
+    return ""
+
+
+def _occupying(issue):
+    """이 카드를 점유 중인 dispatch — probe _occupies_card와 같은 규칙."""
+    att = issue.get("execution_attempt") or 0
+    return [d for d in issue["dispatches"]
+            if d.get("run_state") in OCCUPY_STATES
+            and not (d.get("attempt") is not None and d["attempt"] < att)]
+
+
+def _current_review_rows(issue):
+    """현재 회차·현재 제출물에 대한 [auto review] 발령 행. 지난 회차(attempt <
+    execution_attempt)나 지난 제출물(메시지에 현재 토큰 없음)의 행은 뺀다."""
+    att = issue.get("execution_attempt") or 0
+    token = subject(issue) or ""
+    out = []
+    for d in issue["dispatches"]:
+        msg = d.get("message") or ""
+        if not msg.startswith(REVIEW_PREFIX):
+            continue
+        if d.get("attempt") is not None and d["attempt"] < att:
+            continue
+        if "TT#" in msg and token and token not in msg:
+            continue
+        out.append(d)
+    return out
+
+
+def _release_cmd(iid):
+    return (f"curl -s -X PATCH $TT_URL/issues/{iid} -H 'content-type: application/json' "
+            f"-d '{{\"reviewer\":\"\"}}'")
+
+
+def _bind_cmds(issue, who):
+    """판정자 who를 리뷰어로 바인딩하는 명령. 다른 리뷰어가 유효 lease를 잡고 있으면
+    claim-review가 409이므로 먼저 점유 해제(PATCH reviewer="" — lease도 함께 풀림)."""
+    cur = principal(issue.get("reviewer"))
+    held = cur and cur != who and (issue.get("lease_expires") or "") > dbmod.now()
+    return ([_release_cmd(issue["id"])] if held else []) + [_claim_cmd(issue["id"], who)]
+
+
+def _claim_cmd(iid, agent):
+    return f"TT_AGENT={agent} tt claim-review {iid} --hours 1"
+
+
+def rule_verdict_unbound(issue, ctx):
+    """판정 코멘트는 있는데 바인딩되지 않음 — 그대로 두면 영원히 판정 없음."""
+    if issue["state"] != "review":
+        return []
+    token = subject(issue)
+    vcs = _verdict_comments(issue, token) if token else []
+    if not vcs or verdict(issue):
+        return []
+    last = vcs[-1]
+    who = principal(last.get("author"))
+    owner = principal(issue.get("assignee"))
+    reviewer = issue.get("reviewer") or ""
+    if not reviewer and who != owner and _was_reviewer(issue, who):
+        return []  # reviewer-cleared가 맡는다(재제출로 reviewer가 지워진 경우)
+    if who == owner:
+        diag = (f"구현자 {last['author']}의 자기 판정이라 무효다. "
+                f"독립 리뷰어의 판정이 필요하다(현 reviewer={reviewer or '없음'}).")
+        cmds = [f"tt show {issue['id']}"]
+    else:
+        diag = (f"{last['author']}의 '{first_line_verdict(last['body'].strip().splitlines()[0])}' "
+                f"판정이 현재 제출물에 바인딩되지 않았다: 판정자 주체 '{who}' ≠ "
+                f"reviewer '{reviewer or '없음'}'이고 요청 마커도 없다.")
+        cmds = _bind_cmds(issue, who)
+    return [Finding("verdict-unbound", issue["id"], token[-12:], last["ts"], diag, cmds)]
+
+
+def _was_reviewer(issue, who):
+    return any(principal(r) == who for _, r, _ in _review_markers(issue))
+
+
+def rule_reviewer_cleared(issue, ctx):
+    """재제출로 reviewer가 비었고, 직전 리뷰어가 새 제출물에 판정했지만 바인딩 안 됨."""
+    if issue["state"] != "review" or issue.get("reviewer"):
+        return []
+    token = subject(issue)
+    vcs = _verdict_comments(issue, token) if token else []
+    if not vcs or verdict(issue):
+        return []
+    last = vcs[-1]
+    who = principal(last.get("author"))
+    if who == principal(issue.get("assignee")) or not _was_reviewer(issue, who):
+        return []
+    diag = (f"재제출로 reviewer가 비었다. 직전 리뷰어 {who}가 현재 제출물에 "
+            f"'{first_line_verdict(last['body'].strip().splitlines()[0])}' 판정을 남겼지만 "
+            f"바인딩이 없어 무시되고 있다.")
+    return [Finding("reviewer-cleared", issue["id"], token[-12:], last["ts"], diag,
+                    [_claim_cmd(issue["id"], who)])]
+
+
+def rule_review_not_issued(issue, ctx):
+    """제출 후 유예 안에 리뷰 발령(요청 마커)도 판정도 없음."""
+    if issue["state"] != "review" or not ctx["eligible"](issue):
+        return []
+    token = subject(issue)
+    if not token or verdict(issue) or _verdict_comments(issue, token):
+        return []
+    if issue.get("reviewer") or any(t == token for t, _, _ in _review_markers(issue)):
+        return []
+    if rule_reviewer_unreachable(issue, ctx):
+        return []  # 원인이 더 구체적인 reviewer-unreachable이 맡는다(같은 정체 중복 알림 방지)
+    occ = _occupying(issue)
+    if occ:
+        busy = ", ".join(f"#{d['id']} {d['agent']} {d['run_state']} a{d.get('attempt')}"
+                         for d in occ)
+        diag = (f"제출 후 리뷰가 발령되지 않았다. 이 카드를 점유한 dispatch 때문에 "
+                f"probe가 발령을 보류하고 있다: {busy}.")
+        cmds = [_close_cmd(issue["id"], d) for d in occ]
+    else:
+        fails = [d for d in _current_review_rows(issue) if d.get("status") == "error"]
+        diag = ("제출 후 리뷰가 발령되지 않았다. 점유 dispatch는 없다"
+                + (f"; 최근 리뷰 전달 실패: {', '.join(sorted({d['agent'] for d in fails}))}"
+                   if fails else "; 가용 리뷰어가 없거나 probe가 꺼져 있는지 확인")
+                + ".")
+        cands = ctx["fallback"](issue, {d["agent"] for d in fails})
+        cmds = ([_claim_cmd(issue["id"], cands[0]),
+                 f'tt dispatch {issue["id"]} -A {cands[0]} "{REVIEW_PREFIX} 리뷰 요청 {token}"']
+                if cands else [f"tt agents"])
+    note = _probe_note_since(issue, _last_submit_ts(issue))
+    if note:
+        diag += f" probe 최근 기록: {note}"
+    return [Finding("review-not-issued", issue["id"], token[-12:], _last_submit_ts(issue),
+                    diag, cmds)]
+
+
+def rule_reviewer_unreachable(issue, ctx):
+    """리뷰 발령이 연속 전달 실패(fail_count≥2) — 리뷰어 hook이 죽었다."""
+    if issue["state"] != "review":
+        return []
+    bad = [d for d in _current_review_rows(issue)
+           if d.get("status") == "error" and (d.get("fail_count") or 0) >= 2]
+    if not bad or verdict(issue):
+        return []
+    failed = {principal(d["agent"]) for d in bad}
+    token = subject(issue)
+    others = {principal(r) for t, r, _ in _review_markers(issue) if t == token} - failed
+    if (issue.get("reviewer") and principal(issue["reviewer"]) not in failed) or others:
+        return []  # 대체 리뷰어가 이미 점유·요청됨(P4A5 F1 폴백) — 정체가 아니다
+    d = bad[-1]
+    cands = ctx["fallback"](issue, {x["agent"] for x in bad})
+    diag = (f"리뷰어 {d['agent']}에게 리뷰 발령 #{d['id']}이 {d.get('fail_count')}회 연속 "
+            f"전달 실패했다({(d.get('detail') or '')[:120]}). "
+            + (f"대체 후보: {', '.join(cands)}." if cands else "대체 후보가 없다."))
+    cmds = ([_claim_cmd(issue["id"], cands[0]),
+             f'tt dispatch {issue["id"]} -A {cands[0]} "{REVIEW_PREFIX} 리뷰 요청 {subject(issue)}"']
+            if cands else ["tt agents"])
+    return [Finding("reviewer-unreachable", issue["id"], f"{d['agent']}#{d['id']}",
+                    d.get("last_fail_at") or d.get("ts"), diag, cmds)]
+
+
+def rule_zombie_in_progress(issue, ctx):
+    """in_progress인데 lease가 만료됐고 실행 중 dispatch도 없음."""
+    if issue["state"] != "in_progress" or _occupying(issue):
+        return []
+    exp = issue.get("lease_expires")
+    if not exp or parse_ts(exp) is None or parse_ts(exp) > ctx["now"]:
+        return []
+    diag = (f"in_progress지만 lease({issue.get('lease_by') or '-'})가 {exp}에 만료됐고 "
+            f"실행 중 dispatch도 없다 — 작업자가 사라졌다.")
+    return [Finding("zombie-in-progress", issue["id"], f"a{issue.get('execution_attempt')}",
+                    exp, diag, [f"tt show {issue['id']}", f"tt state {issue['id']} todo"])]
+
+
+def rule_parent_closed_open_child(issue, ctx):
+    """done 부모 아래 열린 자식 — 부모 완료가 자식 작업을 가린다."""
+    if issue["state"] != "done":
+        return []
+    out = []
+    for ch in ctx["children"].get(issue["id"], []):
+        if ch["state"] in ("done", "cancelled") or ch.get("archived"):
+            continue
+        diag = (f"부모 {issue['id']}는 done인데 자식 {ch['id']}({ch['state']}, "
+                f"'{(ch.get('title') or '')[:40]}')가 열려 있다.")
+        out.append(Finding("parent-closed-open-child", issue["id"], ch["id"],
+                           issue.get("completed_at") or issue.get("updated_at"), diag,
+                           [f"tt show {ch['id']}", f"tt state {ch['id']} cancelled",
+                            f"tt state {issue['id']} todo"]))
+    return out
+
+
+def rule_stale_dispatch(issue, ctx):
+    """카드 회차·제출물과 맞지 않는 활성 dispatch — 점유만 남은 유령."""
+    att = issue.get("execution_attempt") or 0
+    token = subject(issue)
+    terminal = issue["state"] in ("done", "cancelled") or issue.get("archived")
+    out = []
+    for d in issue["dispatches"]:
+        if d.get("run_state") not in OCCUPY_STATES:
+            continue
+        msg = d.get("message") or ""
+        why = None
+        if terminal:
+            why = f"카드가 {issue['state']}{'(archived)' if issue.get('archived') else ''}"
+        elif d.get("attempt") is not None and d["attempt"] < att:
+            why = f"dispatch 회차 a{d['attempt']} < 카드 회차 a{att}"
+        elif msg.startswith(REVIEW_PREFIX) and token and "TT#" in msg and token not in msg:
+            why = "지난 제출물에 대한 리뷰 발령"
+        if not why:
+            continue
+        diag = (f"dispatch #{d['id']}({d['agent']}, {d['run_state']})가 아직 활성이다: {why}.")
+        out.append(Finding("stale-dispatch", issue["id"], d["id"],
+                           d.get("last_progress_at") or d.get("started_at") or d.get("ts"),
+                           diag, [_close_cmd(issue["id"], d)]))
+    return out
+
+
+def _close_cmd(iid, d):
+    return (f"curl -s -X POST $TT_URL/issues/{iid}/dispatches/{d['id']}/progress "
+            f"-H 'content-type: application/json' -d '{{\"state\":\"finished\"}}'")
+
+
+def _rule(rid, severity, grace_min, title, fn, notify=True):
+    return {"id": rid, "severity": severity, "grace_min": grace_min, "title": title,
+            "check": fn, "notify": notify}
+
+
+# 규칙 테이블 — 유예는 TT_STALL_GRACE_<ID 대문자·밑줄>(분)로 덮는다.
+# 판정 코멘트 계열은 개입 없이 풀릴 수 없으므로 유예 0(다음 probe 주기에 바로 알림).
+RULES = [
+    _rule("verdict-unbound", "high", 0,
+          "판정 코멘트가 바인딩되지 않음", rule_verdict_unbound),
+    _rule("reviewer-cleared", "high", 0,
+          "재제출로 reviewer가 비어 직전 리뷰어 판정이 무시됨", rule_reviewer_cleared),
+    _rule("review-not-issued", "high", 5,
+          "제출 후 리뷰 발령 없음", rule_review_not_issued),
+    _rule("reviewer-unreachable", "high", 0,
+          "리뷰어 hook 연속 전달 실패", rule_reviewer_unreachable),
+    _rule("zombie-in-progress", "medium", 10,
+          "lease 만료 + 실행 dispatch 없는 in_progress", rule_zombie_in_progress),
+    # 후속 카드를 일부러 done 부모 아래 두는 운영 관행이 있어(실측 7건 전부 후속·결정
+    # 카드) 즉시 알림은 끄고 목록·보드·카드 코멘트로만 드러낸다(TT_STALL_NOTIFY_…=1로 켬).
+    _rule("parent-closed-open-child", "low", 0,
+          "done 부모 아래 열린 자식", rule_parent_closed_open_child, notify=False),
+    _rule("stale-dispatch", "medium", 10,
+          "회차·제출물과 맞지 않는 활성 dispatch", rule_stale_dispatch),
+]
+RULES_BY_ID = {r["id"]: r for r in RULES}
+
+
+def _env_key(rule):
+    return rule["id"].upper().replace("-", "_")
+
+
+def notify_on(rule):
+    v = os.environ.get("TT_STALL_NOTIFY_" + _env_key(rule))
+    return rule["notify"] if v is None else v not in ("0", "", "false", "no")
+
+
+def grace_min(rule):
+    env = "TT_STALL_GRACE_" + _env_key(rule)
+    try:
+        return max(0.0, float(os.environ.get(env, rule["grace_min"])))
+    except ValueError:
+        return float(rule["grace_min"])
+
+
+# ── 판정 ────────────────────────────────────────────────────────────────────
+
+def _load(c):
+    """판정에 필요한 카드 묶음 — 열린 카드 + done 부모(자식 검사) + 활성 dispatch가 있는
+    종료 카드. comments·dispatches를 붙인다."""
+    ph = ",".join("?" * len(OCCUPY_STATES))
+    rows = c.execute(
+        f"SELECT * FROM issues WHERE (archived=0 AND state IN ('review','in_progress')) "
+        f"OR id IN (SELECT DISTINCT issue_id FROM dispatches WHERE run_state IN ({ph})) "
+        f"OR (archived=0 AND state='done' AND id IN (SELECT parent_id FROM issues "
+        f"     WHERE parent_id IS NOT NULL AND parent_id!='' AND archived=0 "
+        f"     AND state NOT IN ('done','cancelled')))",
+        OCCUPY_STATES).fetchall()
+    issues = [dbmod.to_dict(r) for r in rows]
+    ids = [i["id"] for i in issues]
+    by = {i: [] for i in ids}
+    dis = {i: [] for i in ids}
+    children = {}
+    if ids:
+        q = ",".join("?" * len(ids))
+        for r in c.execute(f"SELECT id, issue_id, author, body, ts FROM comments "
+                           f"WHERE issue_id IN ({q}) ORDER BY id", ids):
+            by[r["issue_id"]].append(dict(r))
+        for r in c.execute(f"SELECT * FROM dispatches WHERE issue_id IN ({q}) ORDER BY id", ids):
+            dis[r["issue_id"]].append(dict(r))
+        for r in c.execute(f"SELECT id, parent_id, state, title, archived FROM issues "
+                           f"WHERE parent_id IN ({q})", ids):
+            children.setdefault(r["parent_id"], []).append(dict(r))
+    for i in issues:
+        i["comments"] = by[i["id"]]
+        i["dispatches"] = dis[i["id"]]
+    # probe 후보 집합과 같게: 활성 + 전달 주소(base_url) 보유. 별칭은 가족·별칭 해석용.
+    agents = []
+    for r in c.execute("SELECT name, enabled, base_url, receive_mode, aliases FROM agents "
+                       "WHERE enabled=1 AND COALESCE(base_url,'')!=''"):
+        a = dict(r)
+        try:
+            a["aliases"] = json.loads(a.get("aliases") or "[]")
+        except ValueError:
+            a["aliases"] = []
+        agents.append(a)
+    return issues, children, agents
+
+
+def _fallback_factory(c, agents):
+    """대체 리뷰어 후보 — probe와 같은 선정 함수(pick_reviewer)·같은 라우팅 설정
+    (저장 settings/review-routing가 기본 표를 덮음)으로 고른다. exclude는 매번
+    busy로 넘겨 다음 후보를 이어 뽑는다(자기 리뷰·구현 가족·오프라인 제외 동일)."""
+    from probe.routing import DEFAULT_REVIEW_MAP, REVIEW_FALLBACK, pick_reviewer
+    rmap, fallback = dict(DEFAULT_REVIEW_MAP), list(REVIEW_FALLBACK)
+    try:
+        row = c.execute("SELECT value FROM settings WHERE key='review-routing'").fetchone()
+        stored = json.loads(row[0]) if row else {}
+        rmap.update(stored.get("review_map") or {})
+        fallback = stored.get("review_fallback") or fallback
+    except Exception:
+        pass
+
+    def candidates(issue, exclude, limit=3):
+        out, busy = [], set(exclude or ())
+        while len(out) < limit:
+            name = pick_reviewer(issue.get("assignee"), agents, busy, rmap, fallback)
+            if not name:
+                break
+            out.append(name)
+            busy.add(name)
+        return out
+    return candidates
+
+
+def _eligible(issue):
+    try:
+        from probe.tt_lifecycle import eligible
+        return eligible(issue)
+    except Exception:
+        return False
+
+
+def evaluate(c, now=None):
+    """현재 정체 목록(순수 판독). now: aware datetime. 각 항목은 Finding + 규칙 메타."""
+    now = now or datetime.now(timezone.utc)
+    issues, children, agents = _load(c)
+    ctx = {"now": now, "children": children, "fallback": _fallback_factory(c, agents),
+           "eligible": _eligible}
+    found = []
+    for issue in issues:
+        for rule in RULES:
+            for f in rule["check"](issue, ctx):
+                onset = parse_ts(f["onset"]) or now
+                stall_at = onset + timedelta(minutes=grace_min(rule))
+                if stall_at > now:
+                    continue  # 아직 유예 안
+                f.update(severity=rule["severity"], title=rule["title"], notify=notify_on(rule),
+                         onset_at=fmt_ts(onset), stall_at=fmt_ts(stall_at),
+                         elapsed_min=round((now - onset).total_seconds() / 60, 1))
+                found.append(f)
+    return found
+
+
+# ── 기록(sweep) ─────────────────────────────────────────────────────────────
+
+def notify_text(f):
+    cmds = "\n".join(f"  $ {x}" for x in f["commands"])
+    return (f"[stall:{f['rule']}] {f['issue_id']} — {f['title']} ({f['severity']}, "
+            f"{f['elapsed_min']}분째)\n진단: {f['diagnosis']}\n권장:\n{cmds}")
+
+
+def sweep(c, now=None):
+    """판정 → stalls 테이블 동기화. 새 정체 = 행 추가 + stall.detected 이벤트(notify 대상)
+    + 카드 코멘트, 사라진 정체 = resolved_at + stall.resolved 이벤트. 같은 키의 열린
+    정체는 갱신만 한다(중복 억제). 호출부가 트랜잭션·커밋을 책임진다."""
+    from service import log_event, record_comment
+    now = now or datetime.now(timezone.utc)
+    ts = fmt_ts(now)
+    found = {f["key"]: f for f in evaluate(c, now)}
+    open_rows = {r["key"]: dict(r) for r in
+                 c.execute("SELECT * FROM stalls WHERE resolved_at IS NULL")}
+    detected, resolved = [], []
+    for key, f in found.items():
+        if key in open_rows:
+            c.execute("UPDATE stalls SET last_seen_at=?, diagnosis=?, commands=? WHERE id=?",
+                      (ts, f["diagnosis"], json.dumps(f["commands"], ensure_ascii=False),
+                       open_rows[key]["id"]))
+            continue
+        cur = c.execute(
+            "INSERT INTO stalls (key, rule, issue_id, severity, onset_at, stall_at, detected_at, "
+            "last_seen_at, diagnosis, commands) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (key, f["rule"], f["issue_id"], f["severity"], f["onset_at"], f["stall_at"], ts, ts,
+             f["diagnosis"], json.dumps(f["commands"], ensure_ascii=False)))
+        f["stall_id"] = cur.lastrowid
+        log_event(c, "stall.detected", "issue", f["issue_id"],
+                  {"stall_id": cur.lastrowid, "key": key, "rule": f["rule"],
+                   "severity": f["severity"], "onset_at": f["onset_at"],
+                   "notify": f["notify"], "text": notify_text(f)})
+        record_comment(c, f["issue_id"], "tt-server", notify_text(f), notify_human=False)
+        detected.append(f)
+    for key, row in open_rows.items():
+        if key in found:
+            continue
+        c.execute("UPDATE stalls SET resolved_at=? WHERE id=?", (ts, row["id"]))
+        log_event(c, "stall.resolved", "issue", row["issue_id"],
+                  {"stall_id": row["id"], "key": key, "rule": row["rule"]})
+        resolved.append({**row, "resolved_at": ts})
+    return {"detected": detected, "resolved": resolved, "open": len(found)}
+
+
+def mark_notified(c, stall_id, ts=None):
+    c.execute("UPDATE stalls SET notified_at=COALESCE(notified_at, ?) WHERE id=?",
+              (ts or dbmod.now(), stall_id))
+
+
+# ── 조회·지표 ────────────────────────────────────────────────────────────────
+
+def _row_out(r, now):
+    d = dict(r)
+    d["commands"] = json.loads(d.get("commands") or "[]")
+    end = parse_ts(d.get("resolved_at")) or now
+    on = parse_ts(d["onset_at"])
+    d["elapsed_min"] = round((end - on).total_seconds() / 60, 1) if on else None
+    d["title"] = RULES_BY_ID.get(d["rule"], {}).get("title", d["rule"])
+    return d
+
+
+def _median(xs):
+    xs = sorted(x for x in xs if x is not None)
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return round(xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2, 1)
+
+
+def _secs(a, b):
+    ta, tb = parse_ts(a), parse_ts(b)
+    return (tb - ta).total_seconds() if ta and tb else None
+
+
+def listing(c, include_resolved=False, days=14, issue_id=None, now=None):
+    now = now or datetime.now(timezone.utc)
+    where, args = [], []
+    if not include_resolved:
+        where.append("resolved_at IS NULL")
+    else:
+        where.append("detected_at >= ?")
+        args.append(fmt_ts(now - timedelta(days=days)))
+    if issue_id:
+        where.append("issue_id=?")
+        args.append(issue_id)
+    rows = c.execute(f"SELECT * FROM stalls WHERE {' AND '.join(where)} ORDER BY id",
+                     args).fetchall()
+    items = [_row_out(r, now) for r in rows]
+    hist = c.execute("SELECT * FROM stalls WHERE detected_at >= ?",
+                     (fmt_ts(now - timedelta(days=days)),)).fetchall()
+    metrics = {
+        "window_days": days,
+        "detected": len(hist),
+        "open": c.execute("SELECT COUNT(*) FROM stalls WHERE resolved_at IS NULL").fetchone()[0],
+        "detect_latency_s_median": _median(_secs(r["stall_at"], r["notified_at"]) for r in hist),
+        "onset_to_notify_s_median": _median(_secs(r["onset_at"], r["notified_at"]) for r in hist),
+        "onset_to_resolve_min_median": _median(
+            (s / 60 if s is not None else None)
+            for s in (_secs(r["onset_at"], r["resolved_at"]) for r in hist)),
+        "by_rule": {rid: sum(1 for r in hist if r["rule"] == rid) for rid in RULES_BY_ID},
+    }
+    return {"items": items, "metrics": metrics}

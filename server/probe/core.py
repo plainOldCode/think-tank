@@ -520,6 +520,7 @@ def run_once(url):
     for a in acts:
         print(time.strftime("%F %T"), a, flush=True)
         execute(url, a)
+    sweep_stalls(url)
     # 내장화 관측점: 서버 로그에서 사이클 생존을 확인 가능하게(빈 라운드도 1행)
     skips = snap.get("probe_skips") or {}
     print(time.strftime("%F %T"),
@@ -527,6 +528,21 @@ def run_once(url):
           + (f" skips={json.dumps(skips, ensure_ascii=False, sort_keys=True)}" if skips else ""),
           flush=True)
     return acts
+
+
+def sweep_stalls(url):
+    """DKSH — 주기마다 정체 판정. 이번 사이클 집행 뒤에 돌려 probe가 방금 처리한 건은
+    정체로 잡지 않는다. 실패해도 probe 사이클은 계속한다(관측 보조 경로)."""
+    try:
+        out = api(url, "/stalls/sweep", "POST", {}) or {}
+    except Exception as e:
+        print(time.strftime("%F %T"), f"[probe] stall sweep 실패: {str(e)[:120]}", flush=True)
+        return None
+    if out.get("detected") or out.get("resolved"):
+        print(time.strftime("%F %T"),
+              f"[probe] stalls: +{len(out.get('detected') or [])} "
+              f"-{len(out.get('resolved') or [])} open={out.get('open')}", flush=True)
+    return out
 
 
 def _acquire_probe_lock(db_path):

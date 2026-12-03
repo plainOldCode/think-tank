@@ -176,6 +176,8 @@ def connect(path):
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
     con.executescript(SCHEMA)
+    from stalls import SCHEMA as STALL_SCHEMA  # DKSH 정체 기록 — 지연 import(순환 회피)
+    con.executescript(STALL_SCHEMA)
     for col in ("acceptance TEXT NOT NULL DEFAULT ''",  # TT 개선#3a: 완료 기준
                 "archived INTEGER NOT NULL DEFAULT 0",
                 "lease_by TEXT NOT NULL DEFAULT ''",
