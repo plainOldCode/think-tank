@@ -1,0 +1,32 @@
+"""정체(stall) 라우터 — DKSH(M8XW3NR8-DKSH): 판정 sweep·현재 정체·지표."""
+from fastapi import APIRouter, Depends, Query, Request
+
+import stalls
+from service import Ctx
+
+router = APIRouter()
+
+
+def get_ctx(request: Request) -> Ctx:
+    return request.app.state.ctx
+
+
+@router.post("/stalls/sweep", summary="Evaluate stall rules now (probe calls this every cycle)",
+             description="정체 규칙 테이블을 지금 판정해 stalls 기록을 동기화한다. 새 정체는 "
+                         "stall.detected 이벤트(notify_hook 에이전트 즉시 웹훅, kind=stall)와 카드 "
+                         "코멘트, 사라진 정체는 stall.resolved 이벤트. 같은 정체는 키로 중복 억제.")
+def sweep(ctx: Ctx = Depends(get_ctx)):
+    with ctx.con() as c:
+        c.execute("BEGIN IMMEDIATE")
+        out = stalls.sweep(c)
+    return {"detected": [f["key"] for f in out["detected"]],
+            "resolved": [r["key"] for r in out["resolved"]], "open": out["open"]}
+
+
+@router.get("/stalls", summary="Current stalls with diagnosis and recommended commands",
+            description="기본: 열린 정체(경과 분·진단·권장 명령). all=true면 최근 days일 기록 "
+                        "(해소 포함). metrics: 감지 지연(stall_at→알림)·해소 지연 중앙값, 규칙별 건수.")
+def list_stalls(all: bool = Query(False), days: int = Query(14, ge=1, le=365),
+                issue: str | None = Query(None), ctx: Ctx = Depends(get_ctx)):
+    with ctx.con() as c:
+        return stalls.listing(c, include_resolved=all, days=days, issue_id=issue)

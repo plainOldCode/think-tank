@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 import config
 import db as dbmod
 import service
+import stalls
 import policy
 import verdicts  # 9WWK — 판정 파서 단일 소스
 from models import ClaimIn, CommentIn, IssueCreate, IssuePatch, LeaseIn, ReviewClaimIn, VerifyIn
@@ -949,8 +950,23 @@ def why_blocked(issue_id: str, ctx: Ctx = Depends(get_ctx)):
     자동 생성이 아니라 waiting_for/blocked_detail/코멘트 기반 투영 — 필드 없으면 legacy 코멘트."""
     with ctx.con() as c:
         row = service.get_issue(c, issue_id)
+        # DKSH — 정체 규칙 결과를 함께 투영한다. blocked가 아니어도 열린 정체가 있으면
+        # gate=stall로 진단·권장 명령을 돌려준다(없으면 기존대로 409).
+        open_stalls = stalls.listing(c, issue_id=issue_id)["items"]
         if row["state"] != "blocked":
-            raise HTTPException(409, f"state is {row['state']} — blocked가 아님")
+            if not open_stalls:
+                raise HTTPException(409, f"state is {row['state']} — blocked가 아님")
+            top = open_stalls[0]
+            return {
+                "issue_id": issue_id, "gate": {"kind": "stall", "issue": issue_id,
+                                               "rule": top["rule"]},
+                "waiting_for": None, "waiting_actor": None, "state": row["state"],
+                "criteria": "; ".join(f"[{s['rule']}] {s['title']}" for s in open_stalls),
+                "dependencies": [], "missing": [], "release_ready": False,
+                "evidence": " / ".join(s["diagnosis"] for s in open_stalls),
+                "next_commands": [x for s in open_stalls for x in s["commands"]],
+                "stalls": open_stalls,
+            }
         d = dbmod.to_dict(row)
         comments = dbmod.comments_of(c, issue_id)
         wf = d["waiting_for"]
@@ -996,4 +1012,5 @@ def why_blocked(issue_id: str, ctx: Ctx = Depends(get_ctx)):
             "criteria": crit, "dependencies": deps, "missing": missing,
             "release_ready": bool(deps) and not missing,
             "evidence": evidence, "next_commands": cmds,
+            "stalls": open_stalls,
         }

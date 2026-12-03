@@ -9,7 +9,7 @@
 </head>
 <body onkeydown="if(event.key==='Escape')closeDetail()">
 <header>
-  <div class="mast"><b>think-tank</b><small id="counts"></small></div>
+  <div class="mast"><b>think-tank</b><small id="counts"></small><small id="stallbadge" style="display:none;margin-left:8px;padding:0 5px;border:2px solid currentColor;cursor:help"></small></div>
   <div class="tools">
   <form onsubmit="return newIssue(event)">
     <input id="newtitle" name="title" placeholder="새 이슈 등록" size="24" required>
@@ -53,6 +53,7 @@
 <script src="/js/tt-detail.js"></script>
 <script src="/js/tt-verify.js"></script>
 <script src="/js/tt-board-badge.js"></script>
+<script src="/js/tt-stall-badge.js"></script>
 <script src="/js/tt-main.js"></script>
 </body>
 </html>

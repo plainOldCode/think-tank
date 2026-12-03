@@ -264,7 +264,8 @@ def log_event(c, kind: str, entity: str, entity_id, payload=None):
     알림성 이벤트는 notified=0으로만 표기한다. 웹훅 전송은 여기서 하지 않는다
     (리뷰 R4a: 트랜잭션 안 동기 HTTP는 미커밋 원문 뒤에 쓰기 락을 잡아 무관한
     API까지 막는다) — 커밋 후 notify 워커가 락 밖에서 전달한다."""
-    notify_worthy = kind in ("message.posted", "comment.added")
+    notify_worthy = kind in ("message.posted", "comment.added") or \
+        (kind == "stall.detected" and bool((payload or {}).get("notify")))
     c.execute("INSERT INTO events (kind, entity, entity_id, payload, ts, notified) "
               "VALUES (?,?,?,?,?,?)",
               (kind, entity, str(entity_id), json.dumps(payload or {}, ensure_ascii=False),
@@ -340,6 +341,25 @@ def _notify_event(c, kind, entity_id, payload):
             send_command(ag, "notify", payload.get("thread_id") or entity_id,
                          f"멘션 from {payload.get('author', '?')}",
                          text=(payload.get("body") or "")[:300])
+    elif kind == "stall.detected":
+        # DKSH — 정체 즉시 알림: notify_hook 에이전트 전원(hermes 등)에게 진단·권장 명령.
+        import stalls
+        rows = c.execute("SELECT * FROM agents WHERE enabled=1 AND notify_hook=1 "
+                         "ORDER BY name").fetchall()
+        sent = False
+        for ag in rows:
+            status, detail = send_command(
+                ag, "notify", entity_id, f"stall:{payload.get('rule')}",
+                text=payload.get("text") or "",
+                extra={"kind": "stall", "rule": payload.get("rule"),
+                       "severity": payload.get("severity"), "stall_key": payload.get("key"),
+                       "onset_at": payload.get("onset_at")})
+            sent = sent or status == "ok"
+            if status != "ok":
+                print(f"[tt-server] stall notify → {ag['name']} 실패: {detail}", flush=True)
+        if sent and payload.get("stall_id"):
+            stalls.mark_notified(c, payload["stall_id"])
+            c.commit()
     elif kind == "comment.added":
         body = payload.get("preview") or ""
         if "[release-ready]" not in body:
@@ -577,10 +597,14 @@ def enrich_blocked(c, d: dict) -> dict:
     return d
 
 
-def send_command(ag, command, issue_id, reason, dispatch_id=None, text=None, url=None):
+def send_command(ag, command, issue_id, reason, dispatch_id=None, text=None, url=None,
+                 extra=None):
     """러너 제어/알림 명령을 hook 채널(base_url)로 발행. x-tt-command 헤더 → dispatch와 분리.
-    url 지정 시 base_url 대신 그 주소로 발송(notify의 TT_NOTIFY_BASE 상대경로 해석용)."""
+    url 지정 시 base_url 대신 그 주소로 발송(notify의 TT_NOTIFY_BASE 상대경로 해석용).
+    extra: 페이로드 추가 필드(예: DKSH 정체 알림 kind=stall·rule·commands)."""
     payload = {"command": command, "issue_id": issue_id, "reason": reason, "ts": dbmod.now()}
+    if extra:
+        payload.update({k: v for k, v in extra.items() if k not in payload})
     if dispatch_id is not None:
         payload["dispatch_id"] = dispatch_id
     if text is not None:

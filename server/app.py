@@ -19,6 +19,7 @@ import config
 import probe
 import service
 from routers import agents, issues, messages, meta
+from routers import stalls as stalls_router
 from service import Ctx
 from work_contract import current_contract
 
@@ -80,6 +81,7 @@ def create_app(db_path: str) -> FastAPI:
     app.include_router(issues.router)
     app.include_router(agents.router)
     app.include_router(messages.router)
+    app.include_router(stalls_router.router)
     from routers import settings as settings_router
     app.include_router(settings_router.router)
 
