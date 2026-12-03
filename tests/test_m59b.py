@@ -114,6 +114,10 @@ def test_execute_releases_dead_lease_and_claims_next_reviewer(client, monkeypatc
     s = two_reviewers(snap(issue))
     s["now"] = (datetime.fromisoformat(kill_ts(issue)) + timedelta(minutes=12)).isoformat()
     monkeypatch.setattr(core, "api", _api(client))
+    # 새 리뷰어 hook은 살아 있다(전달 성공). 전달 실패 시 점유 해제는 P4A5 F1
+    # (test_p4a5_relay)이 다룬다 — 여기서는 죽은 점유 해제 후 다음 리뷰어 claim만 본다.
+    import service as svc
+    monkeypatch.setattr(svc, "deliver", lambda url, secret, payload: (200, ""))
     act = core.decide(s)[0]
     core.execute("http://tt", act)
     got = client.get(f"/issues/{issue['id']}").json()
