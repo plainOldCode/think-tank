@@ -135,6 +135,37 @@ def _occupying(issue):
             and not (d.get("attempt") is not None and d["attempt"] < att)]
 
 
+def _current_review_rows(issue):
+    """현재 회차·현재 제출물에 대한 [auto review] 발령 행. 지난 회차(attempt <
+    execution_attempt)나 지난 제출물(메시지에 현재 토큰 없음)의 행은 뺀다."""
+    att = issue.get("execution_attempt") or 0
+    token = subject(issue) or ""
+    out = []
+    for d in issue["dispatches"]:
+        msg = d.get("message") or ""
+        if not msg.startswith(REVIEW_PREFIX):
+            continue
+        if d.get("attempt") is not None and d["attempt"] < att:
+            continue
+        if "TT#" in msg and token and token not in msg:
+            continue
+        out.append(d)
+    return out
+
+
+def _release_cmd(iid):
+    return (f"curl -s -X PATCH $TT_URL/issues/{iid} -H 'content-type: application/json' "
+            f"-d '{{\"reviewer\":\"\"}}'")
+
+
+def _bind_cmds(issue, who):
+    """판정자 who를 리뷰어로 바인딩하는 명령. 다른 리뷰어가 유효 lease를 잡고 있으면
+    claim-review가 409이므로 먼저 점유 해제(PATCH reviewer="" — lease도 함께 풀림)."""
+    cur = principal(issue.get("reviewer"))
+    held = cur and cur != who and (issue.get("lease_expires") or "") > dbmod.now()
+    return ([_release_cmd(issue["id"])] if held else []) + [_claim_cmd(issue["id"], who)]
+
+
 def _claim_cmd(iid, agent):
     return f"TT_AGENT={agent} tt claim-review {iid} --hours 1"
 
@@ -161,7 +192,7 @@ def rule_verdict_unbound(issue, ctx):
         diag = (f"{last['author']}의 '{first_line_verdict(last['body'].strip().splitlines()[0])}' "
                 f"판정이 현재 제출물에 바인딩되지 않았다: 판정자 주체 '{who}' ≠ "
                 f"reviewer '{reviewer or '없음'}'이고 요청 마커도 없다.")
-        cmds = [_claim_cmd(issue["id"], who)]
+        cmds = _bind_cmds(issue, who)
     return [Finding("verdict-unbound", issue["id"], token[-12:], last["ts"], diag, cmds)]
 
 
@@ -207,8 +238,7 @@ def rule_review_not_issued(issue, ctx):
                 f"probe가 발령을 보류하고 있다: {busy}.")
         cmds = [_close_cmd(issue["id"], d) for d in occ]
     else:
-        fails = [d for d in issue["dispatches"]
-                 if (d.get("message") or "").startswith(REVIEW_PREFIX) and d.get("status") == "error"]
+        fails = [d for d in _current_review_rows(issue) if d.get("status") == "error"]
         diag = ("제출 후 리뷰가 발령되지 않았다. 점유 dispatch는 없다"
                 + (f"; 최근 리뷰 전달 실패: {', '.join(sorted({d['agent'] for d in fails}))}"
                    if fails else "; 가용 리뷰어가 없거나 probe가 꺼져 있는지 확인")
@@ -228,11 +258,15 @@ def rule_reviewer_unreachable(issue, ctx):
     """리뷰 발령이 연속 전달 실패(fail_count≥2) — 리뷰어 hook이 죽었다."""
     if issue["state"] != "review":
         return []
-    bad = [d for d in issue["dispatches"]
-           if (d.get("message") or "").startswith(REVIEW_PREFIX)
-           and d.get("status") == "error" and (d.get("fail_count") or 0) >= 2]
+    bad = [d for d in _current_review_rows(issue)
+           if d.get("status") == "error" and (d.get("fail_count") or 0) >= 2]
     if not bad or verdict(issue):
         return []
+    failed = {principal(d["agent"]) for d in bad}
+    token = subject(issue)
+    others = {principal(r) for t, r, _ in _review_markers(issue) if t == token} - failed
+    if (issue.get("reviewer") and principal(issue["reviewer"]) not in failed) or others:
+        return []  # 대체 리뷰어가 이미 점유·요청됨(P4A5 F1 폴백) — 정체가 아니다
     d = bad[-1]
     cands = ctx["fallback"](issue, {x["agent"] for x in bad})
     diag = (f"리뷰어 {d['agent']}에게 리뷰 발령 #{d['id']}이 {d.get('fail_count')}회 연속 "
@@ -452,10 +486,6 @@ def evaluate(c, now=None):
 
 # ── 기록(sweep) ─────────────────────────────────────────────────────────────
 
-def ensure_schema(c):
-    c.executescript(SCHEMA)
-
-
 def notify_text(f):
     cmds = "\n".join(f"  $ {x}" for x in f["commands"])
     return (f"[stall:{f['rule']}] {f['issue_id']} — {f['title']} ({f['severity']}, "
@@ -467,7 +497,6 @@ def sweep(c, now=None):
     + 카드 코멘트, 사라진 정체 = resolved_at + stall.resolved 이벤트. 같은 키의 열린
     정체는 갱신만 한다(중복 억제). 호출부가 트랜잭션·커밋을 책임진다."""
     from service import log_event, record_comment
-    ensure_schema(c)
     now = now or datetime.now(timezone.utc)
     ts = fmt_ts(now)
     found = {f["key"]: f for f in evaluate(c, now)}
@@ -533,7 +562,6 @@ def _secs(a, b):
 
 
 def listing(c, include_resolved=False, days=14, issue_id=None, now=None):
-    ensure_schema(c)
     now = now or datetime.now(timezone.utc)
     where, args = [], []
     if not include_resolved:

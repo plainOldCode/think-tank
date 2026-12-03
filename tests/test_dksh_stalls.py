@@ -104,11 +104,21 @@ def test_verdict_unbound_감지_권장명령으로_해소(client):
     _verdict(client, issue, "cursor-review@local")           # reviewer가 아닌 판정자
     key = assert_lifecycle_detect(client, issue["id"], "verdict-unbound",
                                   cmd_part="TT_AGENT=cursor-review tt claim-review")
-    # 권장 조치: 판정자를 reviewer로 바인딩(lease 보유자 교체)
-    cur = client.get(f"/issues/{issue['id']}").json()
-    client.patch(f"/issues/{issue['id']}", json={"reviewer": "cursor-review",
-                                                 "expected_version": cur["version"]})
+    # 권장 명령을 그대로 실행한다: codex가 lease를 잡고 있으므로 해제 → claim-review.
+    cmds = [s for s in client.get("/stalls").json()["items"] if s["key"] == key][0]["commands"]
+    assert len(cmds) == 2 and "-X PATCH" in cmds[0] and '"reviewer":""' in cmds[0]
+    assert client.patch(f"/issues/{issue['id']}", json={"reviewer": ""}).status_code == 200
+    r = client.post(f"/issues/{issue['id']}/claim-review", json={"agent": "cursor-review"})
+    assert r.status_code == 200, r.text                       # 409 없이 바인딩
     assert_resolved(client, issue["id"], key)
+
+
+def test_verdict_unbound_점유가_없으면_claim_review_하나만_권한다(client):
+    issue = submitted(client)
+    _verdict(client, issue, "cursor-review@local")
+    sweep(client)
+    cmds = client.get("/stalls").json()["items"][0]["commands"]
+    assert cmds == [f"TT_AGENT=cursor-review tt claim-review {issue['id']} --hours 1"]
 
 
 def test_verdict_unbound_구현자_자기판정도_정체로_진단한다(client):
@@ -178,6 +188,61 @@ def test_reviewer_unreachable_폴백_후보를_제시한다(client):
     assert "Connection refused" in _stall_comments(client, issue["id"])[0]["body"]
     _sql(client, "UPDATE dispatches SET status='ok', fail_count=0 WHERE id=?", (did,))
     assert_resolved(client, issue["id"], key)
+
+
+def _review_fail_row(client, issue, agent, attempt=None, token=None):
+    return _sql(client,
+                "INSERT INTO dispatches (issue_id, agent, author, message, status, run_state, ts, "
+                "attempt, fail_count, last_fail_at, detail) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (issue["id"], agent, "probe",
+                 f"[auto review] TT 카드 {issue['id']}, 제출물 {token or issue['review_subject']}.",
+                 "error", "", "2026-12-03T10:00:00+0900",
+                 attempt if attempt is not None else issue["execution_attempt"], 3,
+                 "2026-12-03T10:05:00+0900", "URLError: Connection refused"))
+
+
+def test_reviewer_unreachable_폴백_리뷰어가_리뷰_중이면_정체가_아니다(client):
+    _hook_agent(client, "codex")
+    _hook_agent(client, "agy")
+    issue = submitted(client)
+    _review_fail_row(client, issue, "codex")
+    assert client.post(f"/issues/{issue['id']}/claim-review",
+                       json={"agent": "agy"}).status_code == 200   # P4A5 F1 폴백
+    assert not [k for k in sweep(client)["detected"] if issue["id"] in k]
+
+
+def test_reviewer_unreachable_지난_회차나_지난_제출물_행은_보지_않는다(client):
+    _hook_agent(client, "codex")
+    issue = submitted(client)
+    _review_fail_row(client, issue, "codex", attempt=0)
+    _review_fail_row(client, issue, "codex", token=f"TT#{issue['id']}@a1/" + "0" * 64)
+    out = sweep(client)
+    assert not [k for k in out["detected"] if k.startswith("reviewer-unreachable")]
+
+
+def test_sweep은_쓰기_트랜잭션을_끝까지_유지한다(client):
+    import stalls
+    issue = submitted(client)
+    _verdict(client, issue, "cursor-review@local")
+    con = _db(client)
+    con.execute("BEGIN IMMEDIATE")
+    seen = []
+
+    class Spy:
+        """sweep 도중 매 SQL 호출 시점에 트랜잭션이 살아 있는지 기록한다."""
+        def __getattr__(self, name):
+            attr = getattr(con, name)
+            if name in ("execute", "executescript", "executemany"):
+                def wrapped(*a, **k):
+                    seen.append((name, con.in_transaction))
+                    return attr(*a, **k)
+                return wrapped
+            return attr
+    stalls.sweep(Spy())
+    assert seen and all(alive for _, alive in seen), seen    # 중간 COMMIT(잠금 해제) 없음
+    assert not any(n == "executescript" for n, _ in seen)
+    con.rollback()
+    con.close()
 
 
 # ── 규칙 5: zombie-in-progress ─────────────────────────────────────────────
