@@ -21,6 +21,7 @@ import hashlib
 import glob
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -60,6 +61,17 @@ PROGRESS_S = int(os.environ.get("TT_RUNNER_PROGRESS_S", "30"))
 DEFAULT_TIMEOUT_S = 1800
 OVERRIDE_KEYS = {"model", "reasoning", "workspace", "continue_session"}
 APPROVE_WORDS = {"승인", "approve"}
+# notify 전달 (TT M8Y40HQ7-J53H): 서버가 notify_hook 에이전트 base_url(=이 러너)로 보내는
+# x-tt-command: notify(정체·Level4)를 Hermes API 서버(OpenAI 호환 chat/completions) 턴으로
+# 넘긴다. URL 미설정 머신은 501 — 받지도 않은 알림을 받은 척하지 않는다.
+NOTIFY_URL = os.environ.get("TT_RUNNER_NOTIFY_URL", "").rstrip("/")
+NOTIFY_KEY_FILE = os.path.expanduser(os.environ.get("TT_RUNNER_NOTIFY_KEY_FILE",
+                                                    "~/.hermes/api_server_key"))
+NOTIFY_MODEL = os.environ.get("TT_RUNNER_NOTIFY_MODEL", "hermes-agent")
+NOTIFY_TIMEOUT_S = int(os.environ.get("TT_RUNNER_NOTIFY_TIMEOUT_S", "900"))
+NOTIFY_DEDUP_S = int(os.environ.get("TT_RUNNER_NOTIFY_DEDUP_S", "300"))
+NOTIFY_MAX_PER_HOUR = int(os.environ.get("TT_RUNNER_NOTIFY_MAX_PER_HOUR", "12"))
+NOTIFY_QUEUE_MAX = 20
 # 서버가 dispatch message 뒤에 붙이는 섹션 마커 — 원본 지시문 복원 경계(2NHN).
 _ATTACH_MARKERS = ("\n\n[standing orders]", "\n\n[brief]")
 
@@ -1761,6 +1773,133 @@ def poll_loop(stop):
 
 # ---------- HTTP 수신기 (어댑터 골격 계승) ----------
 
+# ---------- notify → Hermes 턴 (M8Y40HQ7-J53H) ----------
+
+_notify_lock = threading.Lock()
+_notify_recent = {}   # dedup key → 수락 시각
+_notify_slots = []    # 최근 1시간 수락 시각(상한)
+_notify_q = queue.Queue(maxsize=NOTIFY_QUEUE_MAX)
+_notify_worker = None
+
+
+def _notify_reset():
+    """테스트용: dedup·상한·큐 초기화."""
+    global _notify_q
+    with _notify_lock:
+        _notify_recent.clear()
+        del _notify_slots[:]
+        _notify_q = queue.Queue(maxsize=NOTIFY_QUEUE_MAX)
+
+
+def notify_prompt(cmd):
+    head = "[TT notify] %s — %s" % (cmd.get("issue_id"), cmd.get("reason") or "")
+    meta = " ".join("%s=%s" % (k, cmd[k]) for k in ("kind", "rule", "severity")
+                    if cmd.get(k))
+    parts = [head]
+    if meta:
+        parts.append("(%s)" % meta)
+    if cmd.get("text"):
+        parts.append(str(cmd["text"])[:1500])
+    parts.append(
+        "카드를 tt show %s --json / tt why %s로 확인하고 판단하라:\n"
+        "- kind=stall: 지금도 정체가 남아 있는지 먼저 재확인한다. 이미 해소됐으면 아무 조치 없이 종료한다."
+        " 남아 있으면 권장 명령을 검토해 직접 수행하거나 담당 에이전트에게 tt dispatch한다.\n"
+        "- blocked(waiting_for=human): 사람의 결정이 필요한 카드다. 직접 결정하지 말고"
+        " 요약과 선택지를 사용자에게 전달한다.\n"
+        "- 범위 변경·새 카드 생성·파괴적 명령은 사용자에게 먼저 묻는다.\n"
+        "- 조치 여부와 무관하게 결과를 사용자(Telegram Home)에게 한 줄 보고한다."
+        % (cmd.get("issue_id"), cmd.get("issue_id")))
+    return "\n".join(parts)
+
+
+def notify_post(url, data, headers, timeout):
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _notify_key():
+    try:
+        with open(NOTIFY_KEY_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def deliver_notify(cmd):
+    """Hermes API로 턴 1회를 만든다. 턴이 끝날 때까지 블록되므로 워커 스레드에서만 부른다."""
+    body = {"model": NOTIFY_MODEL, "stream": False,
+            "messages": [{"role": "user", "content": notify_prompt(cmd)}]}
+    headers = {"Content-Type": "application/json"}
+    key = _notify_key()
+    if key:
+        headers["Authorization"] = "Bearer %s" % key
+    t0 = time.time()
+    try:
+        resp = notify_post("%s/chat/completions" % NOTIFY_URL,
+                           json.dumps(body, ensure_ascii=False).encode(), headers,
+                           NOTIFY_TIMEOUT_S)
+        content = ((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        log("NOTIFY-DELIVERED issue=%s reason=%s %.0fs reply=%d자" % (
+            cmd.get("issue_id"), cmd.get("reason"), time.time() - t0, len(content)))
+    except Exception as e:
+        log("NOTIFY-FAIL issue=%s reason=%s: %s: %s" % (
+            cmd.get("issue_id"), cmd.get("reason"), type(e).__name__, e))
+
+
+def _notify_loop(q):
+    while True:
+        cmd = q.get()
+        try:
+            deliver_notify(cmd)
+        except Exception as e:  # 워커는 어떤 실패에도 살아 있어야 한다
+            log("NOTIFY-WORKER-ERR %s: %s" % (type(e).__name__, e))
+
+
+def _ensure_notify_worker():
+    global _notify_worker
+    with _notify_lock:
+        if _notify_worker is None or _notify_worker[1] is not _notify_q \
+                or not _notify_worker[0].is_alive():
+            th = threading.Thread(target=_notify_loop, args=(_notify_q,), daemon=True)
+            th.start()
+            _notify_worker = (th, _notify_q)
+
+
+def accept_notify(cmd, now=None):
+    """notify 명령 수락 판정 → (HTTP 코드, 응답 본문). 전달은 비동기(워커 큐)다.
+
+    200은 '러너가 받아 Hermes 큐에 넣었다'는 뜻이다(dispatch의 즉시 200과 같은 계약)."""
+    now = time.time() if now is None else now
+    if not NOTIFY_URL:
+        return 501, {"detail": "notify not configured (TT_RUNNER_NOTIFY_URL)"}
+    reason = str(cmd.get("reason") or "")
+    if not cmd.get("kind") and reason.startswith("멘션"):
+        # 멘션은 수신 측 멘션 자동응답 크론이 소유한다 — 같은 멘션에 턴 두 개 방지
+        return 200, {"notify": "ignored", "why": "mention"}
+    key = "%s|%s" % (cmd.get("issue_id"), cmd.get("stall_key") or reason)
+    with _notify_lock:
+        for k, ts in list(_notify_recent.items()):
+            if now - ts >= NOTIFY_DEDUP_S:
+                del _notify_recent[k]
+        if key in _notify_recent:
+            return 200, {"notify": "duplicate"}
+        _notify_slots[:] = [t for t in _notify_slots if now - t < 3600]
+        if len(_notify_slots) >= NOTIFY_MAX_PER_HOUR:
+            log("NOTIFY-RATE-LIMIT issue=%s reason=%s" % (cmd.get("issue_id"), reason))
+            return 429, {"detail": "notify rate limit %d/h" % NOTIFY_MAX_PER_HOUR}
+        try:
+            _notify_q.put_nowait(cmd)
+        except queue.Full:
+            log("NOTIFY-QUEUE-FULL issue=%s" % cmd.get("issue_id"))
+            return 503, {"detail": "notify queue full"}
+        _notify_recent[key] = now
+        _notify_slots.append(now)
+    _ensure_notify_worker()
+    log("NOTIFY-QUEUED issue=%s reason=%s" % (cmd.get("issue_id"), reason))
+    return 200, {"notify": "queued"}
+
+
 class H(BaseHTTPRequestHandler):
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -1795,6 +1934,16 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, {"detail": "bad command payload: %s" % e})
             killed = release_issue(cmd["issue_id"], cmd.get("reason", ""))
             return self._send(200, {"released": killed})
+        if self.headers.get("x-tt-command") == "notify":
+            try:
+                n = int(self.headers.get("content-length", 0))
+                cmd = json.loads(self.rfile.read(n).decode())
+                if cmd.get("command") != "notify" or "issue_id" not in cmd:
+                    raise ValueError("not a notify command")
+            except Exception as e:
+                return self._send(400, {"detail": "bad command payload: %s" % e})
+            code, out = accept_notify(cmd)
+            return self._send(code, out)
         if not self.headers.get("x-tt-dispatch"):
             return self._send(400, {"detail": "missing X-Tt-Dispatch header"})
         try:

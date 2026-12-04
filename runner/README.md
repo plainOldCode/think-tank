@@ -103,6 +103,17 @@ Validation: unittest 57 green (previous round's 53 + 4 ownership-gate regression
 done → a re-send with a new sha RE-ROUND re-runs to done, round 1 output non-leaked, a same-sha round-3 skip,
 an A→B→C→B revisit with the previous round done, a follow-up dispatch continuing the current round).
 
+## notify → Hermes turn (M8Y40HQ7-J53H)
+
+The TT server sends notify alerts (`x-tt-command: notify`) to every agent with `notify_hook=1`, at that agent's base_url. For hermes-m2max the base_url is this runner. The alerts are stall.detected (kind=stall), blocked(waiting_for=human) Level4, and mentions. Before this change the runner handled only `release`, so every notify was rejected with 400.
+
+- `TT_RUNNER_NOTIFY_URL` is the Hermes API server base, which is OpenAI-compatible (e.g. `http://<hermes-host>:8642/v1`). When it is unset the runner answers **501**: a machine that cannot deliver does not pretend it received the alert.
+- On accept, the runner answers **200 `{"notify":"queued"}`** at once. A single worker then turns the alert into one Hermes turn via `POST {URL}/chat/completions` (model `TT_RUNNER_NOTIFY_MODEL`, default `hermes-agent`; key file `TT_RUNNER_NOTIFY_KEY_FILE`, default `~/.hermes/api_server_key`). This follows the same immediate-200 contract as dispatch. The TT server records `stalls.notified_at` when it gets this 200.
+- The same issue plus `stall_key` (or reason) is delivered only once within `TT_RUNNER_NOTIFY_DEDUP_S` (300s). A repeat gets 200 `duplicate`.
+- At most `TT_RUNNER_NOTIFY_MAX_PER_HOUR` (12) alerts are accepted per hour. Past that the runner answers **429**, and a full queue (20) gets **503**. The TT server logs these as delivery failures.
+- A mention notify (no kind, reason `멘션 …`) gets 200 `ignored`. Mentions belong to the receiving side's mention auto-reply cron, so this avoids two turns for one mention.
+- Delivery results are written to runner.log as `NOTIFY-QUEUED`, `NOTIFY-DELIVERED`, `NOTIFY-FAIL`, `NOTIFY-RATE-LIMIT`, or `NOTIFY-QUEUE-FULL`.
+
 ## Security rules
 
 The secret value is never written to files, plist env, TT comments, git, or logs.

@@ -1878,3 +1878,157 @@ class TestAckRemoval(unittest.TestCase):
         R.deliver_item({"dispatch_id": 901, "issue_id": "ACK-1", "agent": "p-read",
                         "message": "작업", "context": ""})
         self.assertEqual(self.http, [])
+
+
+class TestNotifyCommand(unittest.TestCase):
+    """M8Y40HQ7-J53H — x-tt-command: notify를 받아 Hermes API 턴으로 전달한다.
+
+    TT 서버는 stall·Level4·멘션 알림을 notify_hook 에이전트의 base_url(=이 러너)로
+    보낸다. 그동안 러너가 release만 알아서 notify는 전부 400이었다."""
+
+    def setUp(self):
+        self.saved = {n: getattr(R, n) for n in (
+            "NOTIFY_URL", "NOTIFY_MAX_PER_HOUR", "notify_post")}
+        R.NOTIFY_URL = "http://hermes.test/v1"
+        R.NOTIFY_MAX_PER_HOUR = 12
+        R._notify_reset()
+        self.sent = []
+        self.delivered = threading.Event()
+
+        def fake_post(url, data, headers, timeout):
+            self.sent.append((url, json.loads(data), headers))
+            self.delivered.set()
+            return {"choices": [{"message": {"content": "ok"}}]}
+        R.notify_post = fake_post
+        self.keyfile = os.path.join(TMP, "hermes-api-key")
+        with open(self.keyfile, "w") as f:
+            f.write("hermes-key\n")
+        self.saved["NOTIFY_KEY_FILE"] = R.NOTIFY_KEY_FILE
+        R.NOTIFY_KEY_FILE = self.keyfile
+
+    def tearDown(self):
+        for n, orig in self.saved.items():
+            setattr(R, n, orig)
+        R._notify_reset()
+
+    def _cmd(self, **kw):
+        c = {"command": "notify", "issue_id": "N-1", "reason": "stall:review-not-issued",
+             "ts": "2026-12-04T10:00:00", "text": "리뷰 발령 없음 5분\n권장: tt why N-1",
+             "kind": "stall", "rule": "review-not-issued", "severity": "warn",
+             "stall_key": "N-1:review-not-issued"}
+        c.update(kw)
+        return c
+
+    def _hook(self, payload, command="notify", auth="test-secret-value"):
+        srv = R.ThreadingHTTPServer(("127.0.0.1", 0), R.H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            conn.request("POST", "/hook", body=json.dumps(payload, ensure_ascii=False).encode(),
+                         headers={"Authorization": "Bearer " + auth,
+                                  "X-Tt-Command": command,
+                                  "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            out = (resp.status, json.loads(resp.read()))
+            conn.close()
+            return out
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_stall_notify는_200이고_hermes_턴으로_전달된다(self):
+        status, body = self._hook(self._cmd())
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body.get("notify"), "queued")
+        self.assertTrue(self.delivered.wait(timeout=5), "Hermes 전달 없음")
+        url, req, headers = self.sent[0]
+        self.assertEqual(url, "http://hermes.test/v1/chat/completions")
+        self.assertEqual(req["model"], R.NOTIFY_MODEL)
+        self.assertEqual(headers.get("Authorization"), "Bearer hermes-key")
+        prompt = req["messages"][0]["content"]
+        self.assertIn("N-1", prompt)
+        self.assertIn("review-not-issued", prompt)
+        self.assertIn("권장: tt why N-1", prompt)
+
+    def test_level4_blocked_human도_전달된다(self):
+        status, body = self._hook(self._cmd(
+            reason="blocked(waiting_for=human) — 결정 필요", kind=None, rule=None,
+            stall_key=None, text="Level4: 배포 승인 필요"))
+        self.assertEqual(status, 200, body)
+        self.assertTrue(self.delivered.wait(timeout=5))
+        self.assertIn("배포 승인 필요", self.sent[0][1]["messages"][0]["content"])
+
+    def test_멘션_notify는_수신만_하고_전달하지_않는다(self):
+        # 멘션은 hermes 멘션 자동응답 크론이 소유 — 이중 응답 방지
+        status, body = self._hook(self._cmd(reason="멘션 from skshim", kind=None,
+                                            rule=None, stall_key=None, text="@hermes-m2max 확인"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body.get("notify"), "ignored")
+        self.assertFalse(self.delivered.wait(timeout=0.5))
+
+    def test_같은_정체는_창_안에서_한번만_전달한다(self):
+        self.assertEqual(self._hook(self._cmd())[1].get("notify"), "queued")
+        status, body = self._hook(self._cmd())
+        self.assertEqual(status, 200)
+        self.assertEqual(body.get("notify"), "duplicate")
+        self.assertTrue(self.delivered.wait(timeout=5))
+        time.sleep(0.3)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_시간당_상한을_넘으면_429(self):
+        R.NOTIFY_MAX_PER_HOUR = 2
+        for i in range(2):
+            self.assertEqual(self._hook(self._cmd(stall_key="k%d" % i))[0], 200)
+        status, body = self._hook(self._cmd(stall_key="k9"))
+        self.assertEqual(status, 429, body)
+
+    def test_전달_경로_미설정이면_501(self):
+        R.NOTIFY_URL = ""
+        status, body = self._hook(self._cmd())
+        self.assertEqual(status, 501, body)
+        self.assertFalse(self.delivered.wait(timeout=0.3))
+
+    def test_헤더와_본문_command가_다르면_400(self):
+        status, _ = self._hook(self._cmd(command="release"))
+        self.assertEqual(status, 400)
+
+    def test_secret이_틀리면_401(self):
+        self.assertEqual(self._hook(self._cmd(), auth="wrong")[0], 401)
+
+    def test_전달_실패는_로그로_남고_러너는_계속_동작한다(self):
+        def boom(url, data, headers, timeout):
+            self.delivered.set()
+            raise OSError("connection refused")
+        R.notify_post = boom
+        self.assertEqual(self._hook(self._cmd(stall_key="a"))[0], 200)
+        self.assertTrue(self.delivered.wait(timeout=5))
+        self.delivered.clear()
+        R.notify_post = lambda *a: (self.delivered.set(), {"choices": []})[1]
+        self.assertEqual(self._hook(self._cmd(stall_key="b"))[0], 200)
+        self.assertTrue(self.delivered.wait(timeout=5), "실패 후 워커가 멈췄다")
+
+    def test_큐가_가득_차면_503(self):
+        started, gate = threading.Event(), threading.Event()
+
+        def slow(url, data, headers, timeout):
+            started.set()
+            gate.wait(timeout=10)
+            return {"choices": []}
+        R.notify_post = slow
+        self.saved["NOTIFY_QUEUE_MAX"] = R.NOTIFY_QUEUE_MAX
+        R.NOTIFY_QUEUE_MAX = 1
+        R._notify_reset()
+        try:
+            self.assertEqual(R.accept_notify(self._cmd(stall_key="q0"))[0], 200)
+            self.assertTrue(started.wait(timeout=5))  # 워커가 첫 건을 잡고 턴 진행 중
+            self.assertEqual(R.accept_notify(self._cmd(stall_key="q1"))[0], 200)  # 큐 1칸
+            code, body = R.accept_notify(self._cmd(stall_key="q2"))
+            self.assertEqual(code, 503, body)
+            # 거절된 건은 dedup·상한에 기록되지 않아 재발송 시 다시 받을 수 있다
+            gate.set()
+            deadline = time.time() + 5
+            while not R._notify_q.empty() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(R.accept_notify(self._cmd(stall_key="q2"))[0], 200)
+        finally:
+            gate.set()
