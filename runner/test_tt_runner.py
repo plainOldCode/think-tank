@@ -2006,3 +2006,29 @@ class TestNotifyCommand(unittest.TestCase):
         R.notify_post = lambda *a: (self.delivered.set(), {"choices": []})[1]
         self.assertEqual(self._hook(self._cmd(stall_key="b"))[0], 200)
         self.assertTrue(self.delivered.wait(timeout=5), "실패 후 워커가 멈췄다")
+
+    def test_큐가_가득_차면_503(self):
+        started, gate = threading.Event(), threading.Event()
+
+        def slow(url, data, headers, timeout):
+            started.set()
+            gate.wait(timeout=10)
+            return {"choices": []}
+        R.notify_post = slow
+        self.saved["NOTIFY_QUEUE_MAX"] = R.NOTIFY_QUEUE_MAX
+        R.NOTIFY_QUEUE_MAX = 1
+        R._notify_reset()
+        try:
+            self.assertEqual(R.accept_notify(self._cmd(stall_key="q0"))[0], 200)
+            self.assertTrue(started.wait(timeout=5))  # 워커가 첫 건을 잡고 턴 진행 중
+            self.assertEqual(R.accept_notify(self._cmd(stall_key="q1"))[0], 200)  # 큐 1칸
+            code, body = R.accept_notify(self._cmd(stall_key="q2"))
+            self.assertEqual(code, 503, body)
+            # 거절된 건은 dedup·상한에 기록되지 않아 재발송 시 다시 받을 수 있다
+            gate.set()
+            deadline = time.time() + 5
+            while not R._notify_q.empty() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(R.accept_notify(self._cmd(stall_key="q2"))[0], 200)
+        finally:
+            gate.set()
