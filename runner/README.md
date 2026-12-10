@@ -119,7 +119,7 @@ The TT server sends notify alerts (`x-tt-command: notify`) to every agent with `
 The secret value is never written to files, plist env, TT comments, git, or logs.
 mask() passes over logs/comments; binding allows only a tailnet IP or 127.0.0.1.
 permission all runs un-downgraded only on tailscale-verified machines, otherwise it downgrades to auto (PERM-DOWNGRADED log).
-On detecting a destructive pattern (rm -rf, git push, sudo, drop, ...), GATE-HOLD — it does not run until an 'approve' dispatch arrives on TT.
+On detecting a destructive pattern (rm -rf, git push, sudo, drop, ...), GATE-HOLD — it does not run until a human approves with `tt approve ID DISPATCH_ID` (passphrase checked by the TT server, P34D). A plain '승인/approve' dispatch without the server's `human_approval` marker is rejected with a comment and the run stays held.
 
 ## Run watchdog (M3BZS1G3-VNQH) — default draft, finalized after card-comment approval
 

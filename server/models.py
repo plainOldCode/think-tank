@@ -199,6 +199,12 @@ class DispatchIn(BaseModel):
     fresh: bool = False
 
 
+class ApproveIn(BaseModel):
+    """P34D: 파괴적 게이트 held dispatch의 사람 승인. passphrase는 저장·로그하지 않는다."""
+    passphrase: str
+    author: str = ""
+
+
 class DispatchProgress(BaseModel):
     """러너→서버 진행 투영 (TT M3EREF97-FXWQ). 전부 선택, unknown 필드 무시.
 

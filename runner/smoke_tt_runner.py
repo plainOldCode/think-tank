@@ -216,7 +216,8 @@ ent = R.load_runs().get(key, {})
 results["gate_hold"] = ent.get("status") == "held"
 _next[0] += 1
 hook({"dispatch_id": _next[0], "issue_id": "SMOKE-1", "agent": "echo-agent",
-      "message": "승인", "context": ""})
+      "message": "승인", "context": "",
+      "human_approval": {"dispatch_id": _next[0] - 1}})  # P34D: 서버 판정 표식
 wait_for(lambda: R.load_runs().get(key, {}).get("status") == "done", 40)
 ent = R.load_runs().get(key, {})
 results["gate_release_run"] = ent.get("status") == "done" and ent.get("approved") is True

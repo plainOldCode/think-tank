@@ -186,6 +186,8 @@ def connect(path):
         con.execute("ALTER TABLE events ADD COLUMN claimed_at TEXT")
     except sqlite3.OperationalError:
         pass
+    from approval import SCHEMA as APPROVAL_SCHEMA  # P34D 사람 승인 시도 기록
+    con.executescript(APPROVAL_SCHEMA)
     for col in ("acceptance TEXT NOT NULL DEFAULT ''",  # TT 개선#3a: 완료 기준
                 "archived INTEGER NOT NULL DEFAULT 0",
                 "lease_by TEXT NOT NULL DEFAULT ''",
@@ -315,7 +317,10 @@ def connect(path):
                 "started_at TEXT",
                 "last_progress_at TEXT",
                 "last_tail TEXT NOT NULL DEFAULT ''",
-                "ended_at TEXT"):
+                "ended_at TEXT",
+                # P34D: 서버가 암구호를 확인해 발행한 승인 dispatch가 방출할 held dispatch id.
+                # 일반 dispatch는 NULL — 러너는 이 값이 실린 승인만 held를 푼다.
+                "approves_dispatch INTEGER"):
         try:
             con.execute(f"ALTER TABLE dispatches ADD COLUMN {col}")
         except sqlite3.OperationalError:

@@ -12,7 +12,8 @@ from fastapi.responses import JSONResponse
 import config
 import db as dbmod
 import service
-from models import AgentIn, AgentPatch, DispatchIn, DispatchProgress
+import approval
+from models import AgentIn, AgentPatch, ApproveIn, DispatchIn, DispatchProgress
 from service import Ctx
 
 router = APIRouter()
@@ -98,7 +99,7 @@ def _idem_key(issue_id: str, agent: str, attempt: int, message: str) -> str:
 
 
 def _dispatch_payload(issue, ag, p, did, issue_id, request, ctx, prev, tail,
-                      agent_name=None):
+                      agent_name=None, approves=None):
     return {
         "dispatch_id": did, "issue_id": issue_id, "issue_title": issue["title"],
         # 러너가 페이로드의 agent로 프로필을 정확 매칭한다 — 등록명(폴백 해석 후)을
@@ -113,6 +114,9 @@ def _dispatch_payload(issue, ag, p, did, issue_id, request, ctx, prev, tail,
         "work_contract": (p.work_contract if p.work_contract is not None else
                           (json.loads(issue["work_contract"]) if issue["work_contract"] else ctx.contract)),
         "execution_attempt": issue["execution_attempt"],
+        # P34D: 서버가 승인 암구호를 확인해 발행한 승인일 때만 실린다. 러너는 이 표식이
+        # 있고 대상 dispatch가 일치하는 승인만 held 런을 방출한다(자기신고 author 불신).
+        "human_approval": {"dispatch_id": int(approves)} if approves else None,
     }
 
 
@@ -296,6 +300,10 @@ def delete_agent(name: str, ctx: Ctx = Depends(get_ctx)):
              summary="Dispatch: deliver an instruction to a registered agent via webhook (agent needs a listening base_url; poll-only agents should use todo+comments instead)",
              description="Records message as a comment, POSTs the payload to the agent webhook (10s timeout), stores optional resume context, and files a tt-server system comment on delivery failure. Never changes issue state.")
 def dispatch(issue_id: str, p: DispatchIn, request: Request, ctx: Ctx = Depends(get_ctx)):
+    return _dispatch_impl(issue_id, p, request, ctx)
+
+
+def _dispatch_impl(issue_id, p, request, ctx, approves=None):
     """dispatch 발행 — 입출력만. 해석·멱등·행 생성·배달·투영은 service/helpers로.
 
     9PDD: 종료 카드 dispatch 차단 / W0DF: 별칭 정본 해석 / WGT4: 본명@호스트 폴백 /
@@ -345,6 +353,10 @@ def dispatch(issue_id: str, p: DispatchIn, request: Request, ctx: Ctx = Depends(
             try:
                 did = service.insert_dispatch_row(c, issue_id, p, ag, agent_name, idem,
                                                   issue["execution_attempt"], inh_ctx)
+                if approves:
+                    # P34D: 공개 API(DispatchIn)로는 설정 불가 — approve 엔드포인트 전용
+                    c.execute("UPDATE dispatches SET approves_dispatch=? WHERE id=?",
+                              (int(approves), did))
             except sqlite3.IntegrityError:
                 # 동시 중복 POST — 유니크 인덱스가 원자적으로 승자를 결정한다.
                 c.rollback()
@@ -375,9 +387,12 @@ def dispatch(issue_id: str, p: DispatchIn, request: Request, ctx: Ctx = Depends(
                 return JSONResponse(status_code=200, content=dict(row))
             prev = claimed
         tail = dbmod.comments_of(c, issue_id)[-20:]
+        # P34D: 재전달도 행에 저장된 승인 표식을 그대로 싣는다(요청 값 아님)
+        approves_row = c.execute("SELECT approves_dispatch FROM dispatches WHERE id=?",
+                                 (did,)).fetchone()["approves_dispatch"]
         c.commit()
     payload = _dispatch_payload(issue, ag, p, did, issue_id, request, ctx, prev, tail,
-                                agent_name=agent_name)
+                                agent_name=agent_name, approves=approves_row)
     # M3B5JHGP: poll 에이전트는 훅 POST가 없다 — 큐에 남고 소속 러너의 pending
     # 폴링이 꺼내 간다(단일 채널, 이중 전달 없음).
     poll_mode = (ag["receive_mode"] or "").strip().lower() == "poll"
@@ -407,6 +422,44 @@ def _resolve_dispatch_agent(c, p):
         ag = c.execute("SELECT * FROM agents WHERE name=?",
                        (p.agent.split("@", 1)[0],)).fetchone()
     return ag
+
+
+@router.post("/issues/{issue_id}/dispatches/{dispatch_id}/approve", status_code=201,
+             summary="P34D: 파괴적 게이트로 held된 dispatch를 사람 승인 암구호로 방출",
+             description="서버가 암구호 해시(TT_APPROVAL_HASH_FILE)로 판정한다. 통과 시 같은 "
+                         "에이전트에 '승인 #<id>' dispatch를 발행하고 payload에 human_approval을 "
+                         "싣는다 — 러너는 이 표식이 있는 승인만 held를 푼다. 실패는 기록되고, "
+                         "창 안 실패가 상한에 닿으면 429로 잠긴다. 암구호 미설정이면 503.")
+def approve_dispatch(issue_id: str, dispatch_id: int, p: ApproveIn, request: Request,
+                     ctx: Ctx = Depends(get_ctx)):
+    stored = approval.load_hash()
+    if not stored:
+        raise HTTPException(503, "승인 암구호 미설정 — 서버 호스트에서 scripts/tt-approval-passphrase 실행")
+    author = (p.author or "").strip() or "human"
+    with ctx.con() as c:
+        if approval.recent_fails(c) >= approval.max_fails():
+            raise HTTPException(429, "승인 잠김 — 최근 실패 %d회, %d분 뒤 재시도"
+                                % (approval.max_fails(), approval.lock_window_min()))
+        target = c.execute("SELECT * FROM dispatches WHERE id=? AND issue_id=?",
+                           (dispatch_id, issue_id)).fetchone()
+        if target is None:
+            raise HTTPException(404, f"dispatch {dispatch_id} not found on {issue_id}")
+        if target["run_state"] != "held":
+            raise HTTPException(409, f"dispatch {dispatch_id} 는 held가 아님 (run_state={target['run_state'] or '-'})")
+        ok = approval.verify(p.passphrase, stored)
+        approval.record(c, ok, issue_id, dispatch_id, author, "" if ok else "bad-passphrase")
+        if not ok:
+            service.record_comment(
+                c, issue_id, "tt-server",
+                f"[tt-approval] dispatch#{dispatch_id} 승인 거부 — 암구호 불일치 (주장 주체: {author})",
+                notify_human=False)
+        c.commit()
+        agent = target["agent"]
+    if not ok:
+        raise HTTPException(403, "승인 암구호 불일치")
+    msg = f"승인 #{dispatch_id}\n사람 승인 — 암구호 확인됨 ({dbmod.now()}, {author})"
+    return _dispatch_impl(issue_id, DispatchIn(agent=agent, message=msg, author=author),
+                          request, ctx, approves=dispatch_id)
 
 
 @router.get("/agents/{runner_name}/pending",
@@ -449,7 +502,8 @@ def pending_inbox(runner_name: str, request: Request, ctx: Ctx = Depends(get_ctx
             p = SimpleNamespace(author=d["author"], message=d["message"],
                                 fresh=False, work_contract=None)
             out.append(_dispatch_payload(issue, ag, p, d["id"], d["issue_id"], request,
-                                         ctx, d, tail, agent_name=d["agent"]))
+                                         ctx, d, tail, agent_name=d["agent"],
+                                         approves=d["approves_dispatch"]))
             # 3A0B(M54X0XDB-3A0B): 픽업 = 러너가 작업을 보유했다 — running으로 전환해
             # /agents/active·probe busy·stall 감시가 본다. started_at·이벤트 동시 기록.
             ts = dbmod.now()

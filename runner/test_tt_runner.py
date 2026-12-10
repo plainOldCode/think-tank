@@ -1038,8 +1038,9 @@ class TestCompletionTransitionRace(unittest.TestCase):
         executed = threading.Event()
         R.execute_once = lambda p, s: (self.executed.append(s), executed.set())
         approve_key = "%s#%d" % (self.issue, self.DID + 9)
-        status, ctx_200 = self._hook(self._p("승인", did=self.DID + 9,
-                                             context=R.ctx_token(s1)))
+        ap = self._p("승인", did=self.DID + 9, context=R.ctx_token(s1))
+        ap["human_approval"] = {"dispatch_id": self.DID}  # P34D: 서버 판정 표식
+        status, ctx_200 = self._hook(ap)
         self.assertEqual(status, 200)
         self.assertTrue(executed.wait(timeout=5))  # 원 메시지 실행
         self.assertIsNone(R.get_run(approve_key))  # 승인 dispatch로 선점 생성 금지
@@ -1785,7 +1786,8 @@ class Test2NHNApproval(unittest.TestCase):
     def test_첫줄_승인은_brief가_붙어도_latest_held를_해제한다(self):
         self._held("A1", 501)
         p = {"dispatch_id": 601, "issue_id": "A1",
-             "message": "승인\n\n[brief]\n- VERIFY: rm -f x"}  # 서버 첨부 시뮬레이션
+             "message": "승인\n\n[brief]\n- VERIFY: rm -f x",  # 서버 첨부 시뮬레이션
+             "human_approval": {"dispatch_id": 501}}
         self.assertTrue(R.maybe_approve_release(p))
         self.assertEqual(self.released[0][0]["message"], "rm -rf stuff")  # 원본 통과
         self.assertEqual(R.get_run("A1#501")["approved"], True)
@@ -1793,11 +1795,68 @@ class Test2NHNApproval(unittest.TestCase):
     def test_승인_ID_지정은_그_런만_해제한다(self):
         self._held("A2", 701)
         self._held("A2", 702)
-        p = {"dispatch_id": 602, "issue_id": "A2", "message": "승인 #702"}
+        p = {"dispatch_id": 602, "issue_id": "A2", "message": "승인 #702",
+             "human_approval": {"dispatch_id": 702}}
         self.assertTrue(R.maybe_approve_release(p))
         self.assertEqual([p2 for p2, _s in self.released][0]["dispatch_id"], 702)
         self.assertEqual(R.get_run("A2#701")["status"], "held")   # 다른 held 유지
         self.assertEqual(R.get_run("A2#702")["approved"], True)
+
+    def test_P34D_사람승인_표식_없으면_held_유지하고_거부를_남긴다(self):
+        # TS-04: 에이전트가 사람 이름을 author로 주장해도 서버 표식 없이는 방출 금지
+        self._held("B1", 801)
+        p = {"dispatch_id": 802, "issue_id": "B1", "message": "승인 #801",
+             "author": "human@laptop"}
+        self.assertTrue(R.maybe_approve_release(p))  # 소비(작업으로 실행 금지)
+        self.assertEqual(self.released, [])
+        self.assertEqual(R.get_run("B1#801")["status"], "held")
+        self.assertFalse(R.get_run("B1#801").get("approved"))
+        self.assertTrue(any("승인 거부" in b and "tt approve B1 801" in b
+                            for _i, b in self.comments))
+
+    def test_P34D_표식_대상이_다르면_거부한다(self):
+        self._held("B2", 901)
+        self._held("B2", 902)
+        p = {"dispatch_id": 903, "issue_id": "B2", "message": "승인 #902",
+             "human_approval": {"dispatch_id": 901}}  # 다른 held용 승인 재사용 시도
+        self.assertTrue(R.maybe_approve_release(p))
+        self.assertEqual(self.released, [])
+        self.assertEqual(R.get_run("B2#902")["status"], "held")
+        self.assertEqual(R.get_run("B2#901")["status"], "held")
+
+    def test_P34D_표식이_dict가_아니면_거부한다(self):
+        self._held("B3", 911)
+        for bad in (True, "911", 911, {"dispatch_id": "x"}, {}):
+            self.assertTrue(R.maybe_approve_release(
+                {"dispatch_id": 912, "issue_id": "B3", "message": "승인",
+                 "human_approval": bad}))
+        self.assertEqual(self.released, [])
+        self.assertEqual(R.get_run("B3#911")["status"], "held")
+
+    def test_P34D_poll_경로도_거부된_승인을_작업으로_실행하지_않는다(self):
+        self._held("B4", 921)
+        prepared = []
+        saved = R.prepare
+        R.prepare = lambda p: prepared.append(p) or ("s", True)
+        try:
+            R.deliver_item({"dispatch_id": 922, "issue_id": "B4", "message": "승인"})
+        finally:
+            R.prepare = saved
+        self.assertEqual(prepared, [])
+        self.assertEqual(self.released, [])
+        self.assertEqual(R.get_run("B4#921")["status"], "held")
+
+    def test_P34D_poll_경로_held_없는_승인도_작업으로_실행하지_않는다(self):
+        prepared = []
+        saved = R.prepare
+        R.prepare = lambda p: prepared.append(p) or ("s", True)
+        try:
+            R.deliver_item({"dispatch_id": 931, "issue_id": "B5", "message": "승인 #930",
+                            "human_approval": {"dispatch_id": 930}})
+        finally:
+            R.prepare = saved
+        self.assertEqual(prepared, [])
+        self.assertEqual(self.released, [])
 
     def test_지정_대상이_held가_아니면_해제하지_않는다(self):
         self._held("A3", 701)

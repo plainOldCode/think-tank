@@ -41,6 +41,7 @@ tt — think-tank issue tracker ($URL)
   tt agent add NAME URL [secret] | tt agent rm NAME | tt agent enable|disable NAME
   tt agent release|notify NAME on|off  # 능력 플래그: release=종지 명령, notify=blocked(human) 알림 수신
   tt dispatch ID -A AGENT "지시"   # 보드→agent webhook 발송(지시는 댓글로 기록, 회신은 comments)
+  tt approve ID [DISPATCH_ID]  # 파괴적 게이트 held 작업을 사람 승인(암구호 입력, 사람 전용)
   tt new ... --body-file F    # 다중행 본문을 파일로(셸 인용·백틱 취약 제거)
   tt version                 # cli 버전 + 서버 openapi 해시(스키마 드리프트 감지)
   tt health                  # 서버 점검
@@ -539,6 +540,34 @@ case "$cmd" in
     payload="$(jq -n --arg a "$agent" --arg m "$msg" --arg au "$author" '{agent:$a, message:$m, author:$au}')"
     out="$(curl -sf --max-time 25 -H 'content-type: application/json' -X POST "$URL/issues/$id/dispatch" -d "$payload")" || { echo "dispatch 요청 실패" >&2; exit 1; }
     echo "$out" | $JQ '"dispatch #\(.id) → \(.agent): \(.status) \(.detail)"' ;;
+
+  approve)
+    # P34D: 파괴적 게이트 held dispatch의 사람 승인. 암구호는 /dev/tty에서 화면 표시 없이
+    # 받고, curl 인자가 아니라 stdin으로 보낸다(ps·셸 기록에 남지 않게). 파일·env로 받지 않는다.
+    [[ -z "${1:-}" ]] && { echo "usage: tt approve ID [DISPATCH_ID]" >&2; exit 1; }
+    id="$1"; did="${2:-}"
+    if [[ -z "$did" ]]; then
+      held="$(req "$URL/issues/$id/dispatches" | jq -r '[.[] | select(.run_state=="held")]')" || exit 1
+      n="$(jq 'length' <<<"$held")"
+      if [[ "$n" == 0 ]]; then echo "held dispatch 없음: $id" >&2; exit 1; fi
+      if [[ "$n" != 1 ]]; then
+        echo "held dispatch가 ${n}개 — 번호를 지정: tt approve $id DISPATCH_ID" >&2
+        jq -r '.[] | "  #\(.id) \(.agent): \(.message | split("\n")[0] | .[0:80])"' <<<"$held" >&2; exit 1
+      fi
+      did="$(jq -r '.[0].id' <<<"$held")"
+    fi
+    row="$(req "$URL/issues/$id/dispatches" | jq -c --argjson d "$did" '.[] | select(.id==$d)')" || exit 1
+    [[ -z "$row" ]] && { echo "dispatch #$did 없음: $id" >&2; exit 1; }
+    echo "승인 대상: $id dispatch #$did → $(jq -r '.agent' <<<"$row") ($(jq -r '.run_state // "-"' <<<"$row"))" >&2
+    jq -r '.message | split("\n\n[")[0] | split("\n")[] | "  | " + .' <<<"$row" >&2
+    [[ -r /dev/tty ]] || { echo "터미널이 없어 암구호를 받을 수 없음 — 사람이 직접 실행해야 한다" >&2; exit 1; }
+    printf '승인 암구호: ' >/dev/tty; IFS= read -rs pw </dev/tty; printf '\n' >/dev/tty
+    [[ -z "$pw" ]] && { echo "취소" >&2; exit 1; }
+    out="$(printf '%s' "$pw" | jq -Rs --arg a "$AGENT" '{passphrase:., author:$a}' \
+      | req -X POST "$URL/issues/$id/dispatches/$did/approve" -d @-)"; rc=$?
+    unset pw
+    [[ $rc -ne 0 ]] && exit 1
+    echo "$out" | $JQ '"승인 dispatch #\(.id) → \(.agent): \(.status) (held #\(.approves_dispatch) 방출 요청)"' ;;
 
   help|*) usage ;;
 esac
