@@ -2159,6 +2159,11 @@ class TestAgentHeartbeatLiveness(unittest.TestCase):
         self.assertEqual(env["TT_AGENT_HB_FILE"], R.agent_hb_path(self.SESSION))
         self.assertEqual(R.agent_hb_env({}), {})
 
+    def test_run_agent_env_carries_dispatched_agent_identity(self):
+        # PE5K: 셸 dotfile의 TT_AGENT(오케스트레이터 이름)가 아니라 발령된 에이전트 이름으로 기록
+        self.assertEqual(R.agent_identity_env({"agent": "codex-host"}), {"TT_AGENT": "codex-host"})
+        self.assertEqual(R.agent_identity_env({}), {})
+
     def test_recent_agent_heartbeat_counts_as_progress(self):
         now = time.time()
         self._pane_silent_since(now - R.STALL_SILENCE_S - 60)      # pane만 보면 STALL

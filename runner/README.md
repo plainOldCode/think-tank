@@ -135,6 +135,7 @@ On detecting a destructive pattern (rm -rf, git push, sudo, drop, ...), GATE-HOL
   stall_notified once); after a further TT_STALL_KILL_AFTER_S (default 600 s) of silence, C-c→kill +
   a stall-killed ledger. Watching only the pane misjudges runs that write to files like codex, so file mtime is
   included in liveness. The counter resets when output resumes (fingerprint changes). The wall-clock TIMEOUT (default 1800 s) remains a separate path.
+- Agent identity (PE5K): run-agent sets `TT_AGENT` to the dispatched agent's name, so `tt note`/verdicts from the agent session are authored by that agent, not the runner or the orchestrator. Shell dotfiles on the host must only default it (`export TT_AGENT=${TT_AGENT:-name}`) — an unconditional export in `~/.zshenv` overrides it in every tool subshell.
 - Agent hook heartbeat (M9FTYX0H-KQJR): run-agent sets `TT_AGENT_HB_FILE` in the agent's env; the agent's hooks
   (`runner/tt-agent-hook.py`, registered by `runner/install-agent-hooks.py` into `~/.codex/hooks.json` and
   `~/.claude/settings.json`) write the latest hook event there. A hook event newer than the pane change counts as
