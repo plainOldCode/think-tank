@@ -176,7 +176,8 @@ def test_review_changes_dispatch_to_executor_and_resubmit(client, monkeypatch):
     assert len(deliveries) == 1
     assert "tt submit" in deliveries[0]["message"]
     current = client.get(f"/issues/{issue['id']}").json()
-    assert current["state"] == "review" and not current["reviewer"]
+    # 8DEP 16744: 수정 발령은 리뷰어를 유지한다(같은 회차 재제출 후 새 판정 바인딩)
+    assert current["state"] == "review" and current["reviewer"] == "codex"
     assert not core.decide({**s, "issues": [current]})
 
 

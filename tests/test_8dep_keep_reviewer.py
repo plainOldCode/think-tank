@@ -109,3 +109,48 @@ def test_유지된_리뷰어가_새_제출물을_점유하면_정체가_아니�
     assert r.status_code == 200, r.text
     out = client.post("/stalls/sweep").json()
     assert not [k for k in out["detected"] if k.startswith(f"review-not-issued:{issue['id']}:")]
+
+
+# ---------- 리뷰 반려(16744) — 자동 review-fix 경로 ----------
+
+def _probe_api(client, deliveries):
+    def api(url, path, method="GET", body=None):
+        if path.endswith("/dispatch"):
+            deliveries.append(body)
+            return {"id": len(deliveries), "status": "ok"}
+        r = client.request(method, path, json=body)
+        assert r.status_code < 400, r.text
+        return r.json()
+    return api
+
+
+def _with_worker(s):
+    s["agents"].append({"name": "worker", "enabled": True, "base_url": "http://x/hook",
+                        "receive_mode": "hook"})
+    return s
+
+
+def test_자동_review_fix_발령부터_재제출까지_리뷰어가_유지되고_새_판정이_완료된다(client, monkeypatch):
+    issue = approve(client, submitted(client), "request-changes")
+    acts = core.decide(_with_worker(snap(issue)))
+    fix = next(a for a in acts if a["action"] == "tt-review-fix")
+    deliveries = []
+    monkeypatch.setattr(core, "api", _probe_api(client, deliveries))
+    core.execute("http://tt", fix)
+    assert len(deliveries) == 1 and "tt submit" in deliveries[0]["message"]
+    mid = client.get(f"/issues/{issue['id']}").json()
+    assert mid["reviewer"] == "codex"                      # 수정 발령이 리뷰어를 지우지 않는다
+    assert not core.decide(_with_worker(snap(mid)))        # 수정 대기 중 재발령 없음
+    newer = _resubmit(client, mid)
+    assert newer["execution_attempt"] == issue["execution_attempt"]
+    assert newer["reviewer"] == "codex"
+    acts = core.decide(_with_worker(snap(newer)))           # 새 subject 첫 리뷰는 직전 리뷰어에게
+    rv = [a for a in acts if a["action"] == "tt-review"]
+    assert rv and rv[0]["agent"] == "codex"
+    assert verdict(newer) is None                           # 지난 subject 판정은 무효
+    cur = _say(client, newer, "codex", "approve")
+    assert verdict(cur) == "approve"
+    for a in core.decide(_with_worker(snap(cur))):        # probe의 실제 종결 경로
+        core.execute("http://tt", a)
+    done = client.get(f"/issues/{issue['id']}").json()
+    assert done["state"] == "done", done["state"]                 # verify 409 없이 종결

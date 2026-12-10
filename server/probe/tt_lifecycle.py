@@ -427,10 +427,9 @@ def _exec_review_or_fix(core, url, act, cur, decision):
             return
         message = _review_dispatch_message(act, target, repo=_review_repo(core, url, cur))
     else:
-        if cur.get("reviewer"):
-            core.api(url, f"/issues/{iid}", "PATCH", {
-                "reviewer": "", "expected_version": cur["version"],
-            })
+        # 8DEP 리뷰 16744: 수정 발령이 reviewer를 지우면 같은 회차 재제출 뒤 직전 리뷰어의
+        # 새 subject 판정이 바인딩되지 않는다(verify 409). 수정 대기 중 중복 발령은
+        # fix 마커가, 지난 판정 재사용은 review_subject 바인딩이 막는다.
         message = _fix_dispatch_message(core, url, cur, act)
     # Re-read at the dispatch boundary, not just at the planning boundary.
     fresh = core.api(url, f"/issues/{iid}")
