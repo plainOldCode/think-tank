@@ -1,0 +1,43 @@
+# TT claude 워커 어댑터 (QF89 P1 — M9FTYWMA-NEDZ)
+
+claude 대화형 세션(tmux)을 TT dispatch 워커로 쓰되, **수신·완료를 화면이 아니라 claude 훅으로 판정**한다.
+입력은 tmux를 유지한다(claude는 키 입력 없는 주입 경로가 문서상 없다 — QF89 §4.1).
+
+```
+tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ──▶ tmux pane (claude)
+                         ▲                                            │ 훅
+                         └──────── state.json ◀── hook (settings.json) ┘
+                                                  └─ progress running / finished / failed ─▶ tt-server
+```
+
+| 사건 | 판정 | TT 반영 |
+|---|---|---|
+| dispatch 수신 | 사람 입력 중(human-in-control) → 503, 훅상 작업 중 → 503 | 서버 재시도 |
+| 입력 후 `UserPromptSubmit`에 `[job:N]` | 진짜 수령 | `progress running` |
+| 입력 후 수령 훅 없음 | Enter 1회 재전송 → 그래도 없으면 `ENTER-LOST` | `progress failed` + 미제출 코멘트 |
+| 태그 없는 `UserPromptSubmit` | 사람 입력 | 자동 입력 정지 `TT_ADAPTER_HUMAN_HOLD_S`(기본 1800초) |
+| `Stop` | 작업 완료 | `progress finished` + 마지막 응답 요약 |
+| 도구 훅(`PostToolUse` 등) | 생존 신호 | 진행 중 job의 `progress running`(최대 `TT_ADAPTER_HEARTBEAT_S`=60초에 1회) |
+| `Notification`/`PermissionRequest` | 선택·권한 대기 | 상태 `waiting` 기록(선택 프로토콜은 DSZA) |
+
+훅은 `TMUX_PANE`이 대상 pane일 때만 동작한다. 같은 호스트의 다른 claude 세션에는 영향이 없다.
+
+## 설치 (워커 호스트)
+
+```bash
+adapters/claude/install.sh --target %4 --bind <워커 tailnet IP> --port 7797 \
+  --tt http://<tt-server host>:7800 --agent claude-mbp \
+  --replace <기존 수신기 launchd 라벨>
+```
+
+- 대상은 창 번호(`0:4`)가 아니라 **pane id(`%4`)** 로 준다. 창 번호는 창을 닫고 열면 바뀐다
+  (2026-12-10 MBP: 창 재배치 후 `0:4`가 사라져 dispatch #1699가 계속 `relay-fail`).
+- settings.json은 백업(`settings.json.bak-tt-adapter-<ts>`) 후 기존 hooks를 보존하고 추가한다.
+- claude는 실행 중에 바뀐 훅을 바로 쓰지 않을 수 있다 — `/hooks`에서 확인하거나 세션을 재시작한다.
+  설치 후 `curl http://<bind>:<port>/health`의 `hooks_seen`이 0이면 훅이 아직 안 붙은 것이다.
+
+## 관측
+
+- 로그 `~/.local/state/tt-claude-adapter/adapter.log`: `relayed`, `hook … -> ack:N|finished:N|human`,
+  `ENTER-RETRY`, `ENTER-LOST`, `HUMAN`, `busy`.
+- 성공 기준(카드): Enter 유실·미제출 재발 0(`ENTER-LOST` 0), hermes 릴레이 0.
