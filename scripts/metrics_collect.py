@@ -123,6 +123,7 @@ try:
             sys.path.insert(0, _rp)
             break
     from server.verdicts import first_line_verdict as _first_line_verdict
+    from server.verdicts import verdict_of as _verdict_of
 except ImportError:  # 독립 실행(레포 없음) — server/verdicts.py와 동일 규칙 폴백(71NK)
     _VERDICT_RE = re.compile(r"review:\s*(approve|request-changes)\b", re.IGNORECASE)
 
@@ -130,6 +131,13 @@ except ImportError:  # 독립 실행(레포 없음) — server/verdicts.py와 �
         lines = (body or "").strip().splitlines()
         m = _VERDICT_RE.match(lines[0].strip()) if lines else None
         return m.group(1).lower() if m else None
+
+    _MACHINE_AUTHOR = re.compile(r"^(probe|tt-server|tt-embedding-daemon|board)$|^runner@")
+
+    def _verdict_of(author, body):  # server/verdicts.verdict_of와 동일 — 기계 author(러너 에코 등) 제외
+        if author and _MACHINE_AUTHOR.match(author.strip().lower()):
+            return None
+        return _first_line_verdict(body)
 
 
 def reviewer_calibration(events, window_start):
@@ -182,6 +190,89 @@ def reviewer_calibration(events, window_start):
         "note": "별칭 미병합 — agy와 agy@m2max는 별개 리뷰어(레지스트리 aliases와 무관). "
                 "승인 후 RC는 재작업 사이클(정상 반려)과도 발생 — 결함률 낮을수록 좋으나 0이 정답은 아님.",
     }
+
+
+HUMAN_DECISION_RE = re.compile(r"^\[decision\] #\d+ 응답 .*\(human,")
+
+
+def intervention_breakdown(events, window_start):
+    """CH9J — 사람 개입 유형별(창 내). 사람 작성 코멘트를 승인·리뷰·메모로 나누고, 서버가
+    남기는 사람 decision 응답과 human-verify 전이를 더한다. 비사람 승인 시도 거부는 별도."""
+    kinds = {}
+    denied = 0
+    for e in events:
+        ts = parse_ts(e.get("ts"))
+        if not ts or ts < window_start:
+            continue
+        pl = payload_of(e)
+        kind = None
+        if e.get("kind") == "comment.added":
+            author, prev = pl.get("author") or "", pl.get("preview") or ""
+            if any(author.startswith(h) for h in HUMAN_ACTORS):
+                if prev.startswith("승인 #"):
+                    kind = "approval"
+                elif _first_line_verdict(prev):
+                    kind = "human_review"
+                else:
+                    kind = "note"
+            elif author == "tt-server" and HUMAN_DECISION_RE.match(prev):
+                kind = "decision_answer"
+            elif author == "tt-server" and prev.startswith("[tt-approval]") and "승인 거부" in prev:
+                denied += 1
+        elif e.get("kind") == "issue.updated" and pl.get("via") == "human-verify":
+            kind = "human_verify"
+        if kind:
+            kinds[kind] = kinds.get(kind, 0) + 1
+    return kinds, denied
+
+
+def per_agent(events, issues, window_start):
+    """CH9J — 에이전트별 분모. 제출·반려는 창 내 이벤트를 카드의 현재 담당자(assignee)에
+    귀속한다(근사 — 담당 변경 이력은 반영 못 함). done·재작업 카드는 스냅샷 기준."""
+    owner = {it["id"]: (it.get("assignee") or "") for it in issues}
+    rows = {}
+
+    def row(a):
+        return rows.setdefault(a, {"agent": a, "cards": 0, "done": 0, "rework_cards": 0,
+                                   "submissions": 0, "rejections": 0})
+    for it in issues:
+        a = it.get("assignee") or ""
+        if not a:
+            continue
+        r = row(a)
+        r["cards"] += 1
+        r["done"] += 1 if it.get("state") == "done" else 0
+        r["rework_cards"] += 1 if (it.get("execution_attempt") or 0) >= 2 else 0
+    for e in events:
+        ts = parse_ts(e.get("ts"))
+        a = owner.get(e.get("entity_id") or "", "")
+        if not ts or ts < window_start or not a:
+            continue
+        pl = payload_of(e)
+        if e.get("kind") == "issue.updated" and pl.get("state") == "review" and "completed_at" in (pl.get("fields") or []):
+            row(a)["submissions"] += 1
+        elif e.get("kind") == "comment.added" and _verdict_of(pl.get("author") or "", pl.get("preview") or "") == "request-changes":
+            row(a)["rejections"] += 1
+    out = []
+    for r in sorted(rows.values(), key=lambda r: (-r["submissions"], r["agent"])):
+        r["rejection_rate_pct"] = round(r["rejections"] / r["submissions"] * 100.0, 1) if r["submissions"] else None
+        out.append(r)
+    return {"definition": "에이전트별 분모(CH9J): 담당 카드·done·재작업(attempt≥2) 카드는 스냅샷, "
+                          "제출·반려는 창 내 이벤트를 현재 담당자에 귀속(근사)", "rows": out}
+
+
+def resubmit_reasons(base, window_start, now):
+    """CH9J — 재제출(반려) 사유: 서버 /rejections/summary(본문 전체로 분류 — 이벤트 미리보기는 120자)."""
+    days = max(1, int((now - window_start).total_seconds() // 86400) + 1)
+    try:
+        d = get(base, "/rejections/summary?days=%d" % days)
+    except Exception as e:  # noqa: BLE001 — 조회 실패가 다른 지표를 막지 않는다
+        return {"days": days, "error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    if not isinstance(d, dict):
+        return {"days": days, "error": "예상 밖 응답(서버가 /rejections/summary 미지원?)"}
+    return {"days": days, "buckets": d.get("buckets") or [], "labels": d.get("labels") or [],
+            "total": d.get("total"), "explicit": d.get("explicit"),
+            "note": "서버 분류(verdicts) — 창 시작일 기준 일 단위(창보다 약간 넓다)"}
 
 
 def collect(base: str, state_file: str, window_start: datetime,
@@ -370,8 +461,9 @@ def collect(base: str, state_file: str, window_start: datetime,
                 else:
                     human_messages += 1
 
+    iv_kinds, iv_denied = intervention_breakdown(events, window_start)
     return {
-        "collector_version": "v5",
+        "collector_version": "v6",
         "generated_at": now.isoformat(timespec="seconds"),
         "window_start": window_start.isoformat(timespec="seconds"),
         "window_note": f"이벤트 로그 seq 1~{events[-1]['seq'] if events else 0} (로그 시작 이전 이력은 원시 근거 없음 — 집계 제외·별도 표기)",
@@ -408,7 +500,15 @@ def collect(base: str, state_file: str, window_start: datetime,
                   "note": "복구=해소 시 in_progress/review/done. returned/blocked/missing/other는 미복구 분류. 120분 집계가 §5-4 판정 기준"},
         "intervention": {"human_comments": human_comments, "human_messages": human_messages,
                          "blocked_entries": blocked_entries,
-                         "note": "자동 blocked vs 사람 개입 구분 불가 — v1 proxy"},
+                         "by_kind": iv_kinds, "total": sum(iv_kinds.values()),
+                         "non_human_approval_denied": iv_denied,
+                         "note": "by_kind(CH9J): approval·human_review·note(사람 코멘트), decision_answer(L2 사람 응답), "
+                                 "human_verify. blocked_entries는 자동/사람 구분 불가 proxy"},
+        # W098 고정 컷(max_seq·issues_file) 재현 모드에서는 라이브 서버 집계를 섞지 않는다(리뷰 16880)
+        "resubmit_reasons": resubmit_reasons(base, window_start, now) if (max_seq is None and not issues_file)
+        else {"reproducible": False,
+              "note": "고정 컷 재현 모드 — /rejections/summary는 라이브 집계라 컷과 일치하지 않아 생략"},
+        "per_agent": per_agent(events, issues, window_start),
         "reviewers": reviewer_calibration(events, window_start),
     }
 
@@ -432,6 +532,10 @@ def dashboard(m: dict) -> str:
         f"| stall복구율 전체 (해소분 기준) | {str(stl['recovery_rate_pct']) + '%' if stl['recovery_rate_pct'] is not None else '-'} | 상태 파일 누적 |",
         f"| stall복구율 120분 이내 (판정 기준) | {str(stl['recovery_rate_120m_pct']) + '%' if stl['recovery_rate_120m_pct'] is not None else '-'} | 시간 유효 해소분 n={stl['timed_resolved_n']} |",
         f"| 개입: 사람 코멘트/메시지/blocked 진입 | {iv['human_comments']}/{iv['human_messages']}/{iv['blocked_entries']} | events (v1 proxy) |",
+        f"| 사람 개입 유형 (CH9J) | {iv.get('total', 0)} | {json.dumps(iv.get('by_kind', {}), ensure_ascii=False)} · 비사람 승인 거부 {iv.get('non_human_approval_denied', 0)} |",
+        f"| 재제출 사유 상위 (서버 분류) | {', '.join(str(b['bucket']) + ' ' + str(b['count']) for b in (m.get('resubmit_reasons') or {}).get('buckets', [])[:4]) or (m.get('resubmit_reasons') or {}).get('error', '-')} | /rejections/summary |",
+        *(f"| 에이전트 분모 | {r['agent']}: 제출 {r['submissions']} · 반려 {r['rejections']} ({r['rejection_rate_pct'] if r['rejection_rate_pct'] is not None else '-'}%) · done {r['done']}/{r['cards']} · 재작업 {r['rework_cards']} | 스냅샷+이벤트 (CH9J) |"
+          for r in (m.get("per_agent") or {}).get("rows", [])[:6]),
         *(f"| 리뷰어 보정 (approve/RC, 승인 후 결함) | {r['reviewer']}: {r['approve']}/{r['request_changes']} (결함 {r['post_approval_defects']}, 카드 {r['cards_judged']}) | 이벤트 (X7DG) |"
           for r in sorted(m["reviewers"]["rows"], key=lambda x: -x["total"])[:6]),
         "",

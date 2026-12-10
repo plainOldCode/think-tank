@@ -217,3 +217,104 @@ def test_issues_file_reads_frozen_snapshot(tmp_path):
     out = mc.collect("http://test", None, ws, issues_file=str(f))
     assert out["rework"]["started"] == 2
     assert out["rework"]["attempt_ge2"] == 2
+
+
+# ── M9FTYX92-CH9J: 사람 개입 유형·재제출 사유·에이전트별 분모 ──────────────────
+
+def _cm(eid, m, author, preview):
+    return _ev(eid, m, "comment.added", {"author": author, "preview": preview})
+
+
+def test_사람_개입을_유형별로_센다(monkeypatch):
+    monkeypatch.setattr(mc, "HUMAN_ACTORS", ("operator",))
+    ev = [_cm("A", 50, "operator@host", "승인 #12\n사람 승인 — 암구호 확인됨"),
+          _cm("A", 40, "tt-server", "[decision] #3 응답 '보류' (human, operator@host)"),
+          _cm("A", 39, "tt-server", "[decision] #4 응답 '예' (hermes, hermes)"),
+          _cm("B", 30, "operator@host", "review: approve\nTT#B@a1/x"),
+          _cm("B", 20, "operator@host", "이건 이렇게 하자"),
+          _cm("B", 10, "tt-server", "[tt-approval] dispatch#9 승인 거부 — 암구호 불일치 (주장 주체: hermes)"),
+          _ev("C", 5, "issue.updated", {"state": "done", "via": "human-verify", "verifier": "operator"}),
+          _cm("A", 500, "operator@host", "창 밖")]
+    iv = _run(ev, [])["intervention"]
+    assert iv["by_kind"] == {"approval": 1, "decision_answer": 1, "human_review": 1,
+                             "human_verify": 1, "note": 1}
+    assert iv["total"] == 5
+    assert iv["non_human_approval_denied"] == 1
+
+
+def test_재제출_사유는_서버_반려_집계를_싣는다():
+    calls = []
+    ev = [_sub("A", 50)]
+
+    def fake_get(base, path):
+        calls.append(path)
+        if path.startswith("/events"):
+            return {"events": ev}
+        if path.startswith("/rejections/summary"):
+            return {"days": 1, "buckets": [{"bucket": "head", "count": 2, "cards": 2, "last_ts": "x"}],
+                    "labels": [{"label": "head", "count": 2}, {"label": "evidence", "count": 1}],
+                    "total": 2, "explicit": 1}
+        return []
+    mc.get = fake_get
+    m = mc.collect("http://test", None, NOW - timedelta(minutes=180))
+    rs = m["resubmit_reasons"]
+    assert rs["buckets"][0]["bucket"] == "head" and rs["total"] == 2 and rs["explicit"] == 1
+    assert any(p.startswith("/rejections/summary?days=") for p in calls)
+
+
+def test_재제출_사유_조회_실패는_지표를_막지_않는다():
+    def fake_get(base, path):
+        if path.startswith("/events"):
+            return {"events": []}
+        if path.startswith("/rejections"):
+            raise OSError("down")
+        return []
+    mc.get = fake_get
+    m = mc.collect("http://test", None, NOW - timedelta(minutes=180))
+    assert m["resubmit_reasons"]["error"]
+
+
+def test_에이전트별_분모():
+    issues = [{"id": "A", "assignee": "codex-a", "state": "done", "execution_attempt": 2},
+              {"id": "B", "assignee": "codex-a", "state": "review", "execution_attempt": 1},
+              {"id": "C", "assignee": "claude-b", "state": "done", "execution_attempt": 1},
+              {"id": "D", "assignee": "", "state": "todo", "execution_attempt": 0}]
+    ev = [_sub("A", 60), _sub("A", 40), _done("A", 30), _sub("B", 20), _sub("C", 25), _done("C", 15),
+          _cm("A", 45, "codex-a", "x"), _cm("A", 44, "rev", "review: request-changes\nTT#A")]
+    per = {r["agent"]: r for r in _run(ev, issues)["per_agent"]["rows"]}
+    assert per["codex-a"]["submissions"] == 3 and per["codex-a"]["done"] == 1
+    assert per["codex-a"]["rework_cards"] == 1 and per["codex-a"]["rejections"] == 1
+    assert per["codex-a"]["rejection_rate_pct"] == round(1 / 3 * 100, 1)
+    assert per["claude-b"]["submissions"] == 1 and per["claude-b"]["rejections"] == 0
+    assert "" not in per
+
+
+# ── CH9J 리뷰 반영(16880) ─────────────────────────────────────────────────
+
+def test_에이전트_분모는_러너_판정_에코를_세지_않는다():
+    issues = [{"id": "A", "assignee": "codex-a", "state": "review", "execution_attempt": 1}]
+    ev = [_sub("A", 60),
+          _cm("A", 50, "rev", "review: request-changes\nTT#A"),
+          _cm("A", 49, "runner@hostx", "review: request-changes\nTT#A (판정 복사)"),
+          _cm("A", 48, "tt-server", "review: request-changes\nTT#A")]
+    per = {r["agent"]: r for r in _run(ev, issues)["per_agent"]["rows"]}
+    assert per["codex-a"]["rejections"] == 1 and per["codex-a"]["rejection_rate_pct"] == 100.0
+
+
+def test_고정_컷_재현_모드는_라이브_사유를_섞지_않는다(tmp_path):
+    calls = []
+    snap = tmp_path / "issues.json"
+    snap.write_text("[]")
+
+    def fake_get(base, path):
+        calls.append(path)
+        if path.startswith("/events"):
+            return {"events": [_sub("A", 10)]}
+        return {"buckets": [{"bucket": "head", "count": 9}], "labels": [], "total": 9, "explicit": 0}
+    mc.get = fake_get
+    ws = NOW - timedelta(minutes=180)
+    for kw in ({"max_seq": 10**9}, {"issues_file": str(snap)}):
+        calls.clear()
+        rs = mc.collect("http://test", None, ws, **kw)["resubmit_reasons"]
+        assert rs.get("reproducible") is False and "buckets" not in rs
+        assert not any(p.startswith("/rejections") for p in calls)
