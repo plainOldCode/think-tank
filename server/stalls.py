@@ -18,6 +18,7 @@ TT는 정체 신호(판정은 보였는데 상태 불변 등)를 이미 갖고 �
   resolved_at  조건이 사라진 시각(= stall.resolved 이벤트)
 감지 지연 = notified_at − stall_at, 해소 지연 = resolved_at − onset_at.
 """
+import hashlib
 import json
 import os
 import re
@@ -105,6 +106,16 @@ def _review_markers(issue):
         if m:
             out.append((m[1], m[2], c.get("ts")))
     return out
+
+
+def _last_entry_ts(issue):
+    """review 진입 시각 — 유효 보고 접수(SUBMIT_MARK) 또는 DONE_GATE(비성공 보고) 안내 중 최신."""
+    gate = config.DONE_GATE_MSG.split(" — ")[0]
+    for c in reversed(issue["comments"]):
+        b = c.get("body") or ""
+        if c.get("author") == "tt-server" and (b.startswith(SUBMIT_MARK) or b.startswith(gate)):
+            return c.get("ts")
+    return issue.get("updated_at")
 
 
 def _last_submit_ts(issue):
@@ -279,6 +290,47 @@ def rule_reviewer_unreachable(issue, ctx):
                     d.get("last_fail_at") or d.get("ts"), diag, cmds)]
 
 
+def _not_reviewable_reason(issue):
+    """review 카드가 probe 리뷰 대상(eligible)이 아닌 이유 — 사람이 읽는 한 줄."""
+    rep = issue.get("completion_report")
+    if not rep:
+        return "제출 보고 없음"
+    if not isinstance(rep, dict):
+        return "보고 형식 해석 불가"
+    res = rep.get("result")
+    if res != "passed":
+        return f"result={res}"
+    if rep.get("attempt") != issue.get("execution_attempt"):
+        return f"보고 회차 a{rep.get('attempt')} ≠ 현재 회차 a{issue.get('execution_attempt')}"
+    cv = (issue.get("work_contract") or {}).get("version")
+    if rep.get("contract_version") != cv:
+        return "보고 계약 버전이 카드 계약과 다름"
+    return "보고 검증 실패(형식)"
+
+
+def rule_submission_not_reviewable(issue, ctx):
+    """N5NX — review에 있지만 probe가 리뷰를 발령할 수 없는 제출(비성공·지난 회차·계약 불일치).
+
+    서버는 비성공 보고도 review로 옮기고 안내 코멘트만 남긴다. probe와 다른 규칙은
+    eligible 카드만 보므로, 제출자가 다시 오지 않으면 주인 없이 남는다(실측 최대 246분)."""
+    if issue["state"] != "review" or issue.get("archived") or ctx["eligible"](issue):
+        return []
+    reason = _not_reviewable_reason(issue)
+    rep = issue.get("completion_report")
+    target = subject(issue) or (
+        "r" + hashlib.sha256(json.dumps(rep, sort_keys=True, ensure_ascii=False).encode()
+                             ).hexdigest()[:12] if rep else f"a{issue.get('execution_attempt')}")
+    iid = issue["id"]
+    who = issue.get("assignee") or issue.get("lease_by") or "-"
+    diag = (f"review에 있지만 리뷰를 발령할 수 없는 제출이다({reason}) — probe도 리뷰어도 "
+            f"맡지 않는다. 제출자({who})가 성공 보고로 재제출하거나, 재작업으로 돌리거나, "
+            f"사람이 판정해야 한다.")
+    return [Finding("submission-not-reviewable", iid, target, _last_entry_ts(issue), diag,
+                    [f"tt submit {iid} --report report.json",
+                     f"tt edit {iid} --state todo",
+                     f"tt verify {iid} --human \"<판정 근거>\""])]
+
+
 def rule_zombie_in_progress(issue, ctx):
     """in_progress인데 lease가 만료됐고 실행 중 dispatch도 없음."""
     if issue["state"] != "in_progress" or _occupying(issue):
@@ -356,6 +408,9 @@ RULES = [
           "제출 후 리뷰 발령 없음", rule_review_not_issued),
     _rule("reviewer-unreachable", "high", 0,
           "리뷰어 hook 연속 전달 실패", rule_reviewer_unreachable),
+    _rule("submission-not-reviewable", "medium", 15,
+          "review에 있지만 리뷰 발령 불가 제출(비성공·지난 회차·계약 불일치)",
+          rule_submission_not_reviewable),
     _rule("zombie-in-progress", "medium", 10,
           "lease 만료 + 실행 dispatch 없는 in_progress", rule_zombie_in_progress),
     # 후속 카드를 일부러 done 부모 아래 두는 운영 관행이 있어(실측 7건 전부 후속·결정

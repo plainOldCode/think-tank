@@ -1,4 +1,4 @@
-"""DKSH(M8XW3NR8-DKSH): 정체 감지 — 규칙 7종 재현·즉시 알림·중복 억제·해소.
+"""DKSH(M8XW3NR8-DKSH): 정체 감지 — 규칙 7종(+N5NX submission-not-reviewable) 재현·즉시 알림·중복 억제·해소.
 
 각 규칙마다: 정체 조건 생성 → 한 번의 sweep(= probe 한 주기)으로 stall.detected 이벤트 +
 카드 코멘트(진단·권장 명령) → 다시 sweep해도 중복 없음 → 권장 조치로 조건 해소 →
