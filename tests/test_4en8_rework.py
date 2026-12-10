@@ -301,3 +301,14 @@ def test_cli_precheck은_지정한_base로_충돌을_검사한다(repo):
     assert r.returncode == 0, r.stderr
     r = tt("submit", "X-1", "--report", str(rep), "--pr", "o/r#1", "--head", head, "--base", "develop")
     assert r.returncode != 0 and "precheck 실패" in r.stderr
+
+
+# ── 리뷰 17004 반영 ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("args", [["--report"], ["--head"], ["--base"],
+                                  ["--report", "r.json", "--head"], ["--bogus"]])
+def test_cli_precheck_옵션_값_누락은_즉시_사용법_오류(tmp_path, args):
+    env = {**os.environ, "TT_URL": "http://127.0.0.1:9", "TT_PRECHECK_SCRIPT": str(PRECHECK)}
+    r = subprocess.run(["bash", str(ROOT / "cli" / "tt"), "precheck", *args], cwd=tmp_path, env=env,
+                       text=True, capture_output=True, timeout=5)
+    assert r.returncode != 0 and "usage: tt precheck" in r.stderr

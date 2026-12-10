@@ -118,13 +118,18 @@ cmd="${1:-help}"; shift || true
 case "$cmd" in
   precheck)
     rf=""; hs=""; bs=""
-    while [[ $# -gt 0 ]]; do case "$1" in
-      --report) rf="${2:-}"; shift 2 ;;
-      --head) hs="${2:-}"; shift 2 ;;
-      --base) bs="${2:-}"; shift 2 ;;
-      *) echo "usage: tt precheck --report FILE [--head SHA] [--base NAME]" >&2; exit 1 ;;
-    esac; done
-    [[ -n "$rf" ]] || { echo "usage: tt precheck --report FILE [--head SHA] [--base NAME]" >&2; exit 1; }
+    pu="usage: tt precheck --report FILE [--head SHA] [--base NAME]"
+    while [[ $# -gt 0 ]]; do
+      # 값이 필요한 옵션은 값 존재를 먼저 확인 — shift 2 실패로 무한 반복하지 않게(리뷰 17004)
+      case "$1" in --report|--head|--base) [[ $# -ge 2 && -n "$2" ]] || { echo "$pu" >&2; exit 1; } ;; esac
+      case "$1" in
+        --report) rf="$2"; shift 2 ;;
+        --head) hs="$2"; shift 2 ;;
+        --base) bs="$2"; shift 2 ;;
+        *) echo "$pu" >&2; exit 1 ;;
+      esac
+    done
+    [[ -n "$rf" ]] || { echo "$pu" >&2; exit 1; }
     precheck_run "$rf" "$hs" "$bs"; exit $? ;;
   contract)
     req "$URL/work-contract" | $JQ '"[TT contract \(.version)]\n\(.instructions)"' ;;
