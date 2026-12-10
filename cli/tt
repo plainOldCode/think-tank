@@ -41,7 +41,7 @@ tt — think-tank issue tracker ($URL)
   tt agent add NAME URL [secret] | tt agent rm NAME | tt agent enable|disable NAME
   tt agent release|notify NAME on|off  # 능력 플래그: release=종지 명령, notify=blocked(human) 알림 수신
   tt dispatch ID -A AGENT "지시"   # 보드→agent webhook 발송(지시는 댓글로 기록, 회신은 comments)
-  tt decisions [ID]          # 작업 중 선택(DSZA) — 열린 것 / 카드별
+  tt decisions [ID]          # 작업 중 선택(DSZA) — 대기 중(미응답·반영 전) / 카드별
   tt decide ID DECISION_ID 선택지  # 응답(L2는 사람 암구호, 대리 응답 금지)
   tt approve ID [DISPATCH_ID]  # 파괴적 게이트 held 작업을 사람 승인(암구호 입력, 사람 전용)
   tt new ... --body-file F    # 다중행 본문을 파일로(셸 인용·백틱 취약 제거)
@@ -581,9 +581,9 @@ case "$cmd" in
   decisions)
     # DSZA: 작업 중 선택 목록 — 인자 없으면 열린 것 전체, ID면 그 카드
     if [[ -n "${1:-}" ]]; then out="$(req "$URL/issues/$1/decisions")" || exit 1
-    else out="$(req "$URL/decisions?status=open")" || exit 1; fi
+    else out="$(req "$URL/decisions?status=pending")" || exit 1; fi
     if [[ "${JSON:-0}" == 1 ]]; then echo "$out" | jq .; exit 0; fi
-    echo "$out" | jq -r '.[] | "#\(.id) [\(.level) \(.status)] \(.issue_id) \(.agent) \(.kind): \(.question | .[0:100])\n    선택지: \(.options | join(" | "))\(if .answer then "  → " + .answer + " (" + (.answered_via // "-") + ")" else "" end)"' ;;
+    echo "$out" | jq -r '.[] | "#\(.id) [\(.level) \(.status)] \(.issue_id) \(.agent) \(.kind): \(.question | .[0:100])\n    선택지: \(.options | join(" | "))\(if .answer then "  → " + .answer + " (" + (.answered_via // "-") + ", 전달 " + (.delivery // "-") + ")" else "" end)"' ;;
 
   decide)
     # DSZA: decision 응답. L2는 사람 암구호(approve와 같은 방식: /dev/tty 무에코, stdin 전송).
@@ -594,7 +594,8 @@ case "$cmd" in
     lvl="$(jq -r .level <<<"$row")"
     echo "decision #$xid [$lvl] $(jq -r .question <<<"$row")" >&2
     pw=""
-    if [[ "$lvl" == L2 ]]; then
+    # answered(반영 전) + 같은 응답 = 재전달 — 이미 승인된 응답이라 암구호를 다시 받지 않는다
+    if [[ "$lvl" == L2 && "$(jq -r .status <<<"$row")" == open ]]; then
       { : </dev/tty; } 2>/dev/null || { echo "L2 decision — 사람이 터미널에서 직접 답해야 한다(대리 응답 금지)" >&2; exit 1; }
       _tty_save="$(stty -g </dev/tty)"; stty -echo </dev/tty
       trap 'stty "$_tty_save" </dev/tty 2>/dev/null' EXIT INT TERM

@@ -47,15 +47,22 @@ def _agent_auth(c, name, request):
 
 
 def _deliver(c, d):
-    """응답을 에이전트 수신기로 전달(best-effort) — 어댑터가 반영 후 applied를 보낸다."""
+    """응답을 에이전트 수신기로 전달하고 결과를 행에 남긴다 — 실패해도 answered로 남아
+    pending 목록·why-blocked에 보이고, 같은 응답 재시도나 /redeliver로 다시 보낸다(리뷰 16879).
+    어댑터가 반영 후 applied를 보낸다."""
     ag = c.execute("SELECT * FROM agents WHERE name=?", (d["agent"],)).fetchone()
     if ag is None or not ag["base_url"]:
-        return "no-receiver"
-    status, detail = service.send_command(
-        ag, "decision", d["issue_id"], "decision:%s" % d["level"], dispatch_id=d.get("dispatch_id"),
-        extra={"decision_id": d["id"], "answer": d["answer"], "kind": d["kind"],
-               "options": d["options"], "level": d["level"]})
-    return status if status == "ok" else "error: " + detail[:80]
+        res = "no-receiver"
+    else:
+        status, detail = service.send_command(
+            ag, "decision", d["issue_id"], "decision:%s" % d["level"], dispatch_id=d.get("dispatch_id"),
+            extra={"decision_id": d["id"], "answer": d["answer"], "kind": d["kind"],
+                   "options": d["options"], "level": d["level"]})
+        res = status if status == "ok" else "error: " + (detail or "")[:80]
+    c.execute("UPDATE decisions SET delivery=?, delivery_attempts=delivery_attempts+1 WHERE id=?",
+              (res, d["id"]))
+    c.commit()
+    return _get(c, d["issue_id"], d["id"])
 
 
 def _notify(c, d):
@@ -111,7 +118,7 @@ def raise_decision(issue_id: str, p: DecisionIn, request: Request, ctx: Ctx = De
                                notify_human=False)
         c.commit()
         if auto:
-            d["delivery"] = _deliver(c, d)
+            d = _deliver(c, d)
         else:
             d["notified"] = _notify(c, d)
     return d
@@ -124,6 +131,9 @@ def answer_decision(issue_id: str, xid: int, p: AnswerIn, ctx: Ctx = Depends(get
     with ctx.con() as c:
         decisions.ensure(c)
         d = _get(c, issue_id, xid)
+        if d["status"] == "answered" and p.answer == d["answer"]:
+            # 같은 응답 재시도 = 멱등 재전달. 이미 승인된 응답이라 암구호를 다시 받지 않는다
+            return d if d.get("delivery") == "ok" else _deliver(c, d)
         if d["status"] != "open":
             raise HTTPException(409, f"decision {xid} 는 이미 {d['status']}")
         if p.answer not in d["options"]:
@@ -154,9 +164,19 @@ def answer_decision(issue_id: str, xid: int, p: AnswerIn, ctx: Ctx = Depends(get
                                "[decision] #%d 응답 %r (%s, %s)" % (xid, p.answer, via, author),
                                notify_human=False)
         c.commit()
-        d = _get(c, issue_id, xid)
-        d["delivery"] = _deliver(c, d)
+        d = _deliver(c, _get(c, issue_id, xid))
     return d
+
+
+@router.post("/issues/{issue_id}/decisions/{xid}/redeliver",
+             summary="DSZA: 답했지만 반영 전인 decision 응답을 다시 전달(수신기 일시 장애 복구)")
+def redeliver_decision(issue_id: str, xid: int, ctx: Ctx = Depends(get_ctx)):
+    with ctx.con() as c:
+        decisions.ensure(c)
+        d = _get(c, issue_id, xid)
+        if d["status"] != "answered":
+            raise HTTPException(409, f"decision {xid} 는 {d['status']} — 재전달은 answered(반영 전)만")
+        return _deliver(c, d)
 
 
 @router.post("/issues/{issue_id}/decisions/{xid}/applied",
@@ -186,7 +206,10 @@ def list_decisions(status: str = "", limit: int = 100, ctx: Ctx = Depends(get_ct
     with ctx.con() as c:
         decisions.ensure(c)
         q, args = "SELECT * FROM decisions", []
-        if status:
+        if status == "pending":
+            q += " WHERE status IN (%s)" % ",".join("?" * len(decisions.PENDING))
+            args = list(decisions.PENDING)
+        elif status:
             q, args = q + " WHERE status=?", [status]
         return [decisions.to_dict(r) for r in c.execute(q + " ORDER BY id DESC LIMIT ?",
                                                          (*args, max(1, min(limit, 500)))).fetchall()]

@@ -39,7 +39,9 @@ CREATE TABLE IF NOT EXISTS decisions (
   answered_via TEXT,
   created_at TEXT NOT NULL,
   answered_at TEXT,
-  applied_at TEXT
+  applied_at TEXT,
+  delivery TEXT,
+  delivery_attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS decisions_issue ON decisions(issue_id);
 CREATE INDEX IF NOT EXISTS decisions_status ON decisions(status);
@@ -53,8 +55,17 @@ DESTRUCTIVE = re.compile(
     r"|결제|비용|과금|billing|되돌릴 수 없|irreversible|비가역", re.IGNORECASE)
 
 
+# 대기 중 = 답이 없거나, 답했지만 어댑터 반영(applied) 전 — 전달 실패도 여기서 보인다(리뷰 16879)
+PENDING = ("open", "answered")
+
+
 def ensure(c):
     c.executescript(DDL)
+    cols = {r[1] for r in c.execute("PRAGMA table_info(decisions)")}
+    if "delivery" not in cols:
+        c.execute("ALTER TABLE decisions ADD COLUMN delivery TEXT")
+    if "delivery_attempts" not in cols:
+        c.execute("ALTER TABLE decisions ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0")
 
 
 def fingerprint(kind, question, options):

@@ -170,6 +170,51 @@ def test_열린_decision_목록과_why에_표시(client, hook_server):
     assert any(x["id"] == d["id"] for x in why.get("open_decisions", []))
 
 
+# ── 리뷰 16879 반영 ─────────────────────────────────────────────────────────
+
+def test_전달_실패한_응답은_같은_응답_재시도로_재전달된다(client, hook_server, hashfile):
+    _agent(client, hook_server)
+    iid = mk(client)["id"]
+    d = _raise(client, iid, "운영 배포할까요?", options=("예", "아니오")).json()
+    Hook.mode = "fail"
+    a = client.post(f"/issues/{iid}/decisions/{d['id']}/answer",
+                    json={"answer": "아니오", "passphrase": PASS}).json()
+    assert a["status"] == "answered" and a["delivery"].startswith("error")
+    # 전달 실패 + 미반영 = 여전히 대기 — 목록과 why-blocked에서 보인다
+    assert [x["id"] for x in client.get("/decisions", params={"status": "pending"}).json()] == [d["id"]]
+    why = client.get(f"/issues/{iid}/why-blocked")
+    assert why.status_code == 200 and why.json()["open_decisions"][0]["delivery"].startswith("error")
+    Hook.mode = "ok"
+    Hook.received.clear()
+    r = client.post(f"/issues/{iid}/decisions/{d['id']}/answer", json={"answer": "아니오"})
+    assert r.status_code == 200, r.text                 # 같은 응답 = 멱등 재전달(암구호 재입력 불요)
+    assert r.json()["delivery"] == "ok" and r.json()["delivery_attempts"] == 2
+    assert _received("decision")[-1]["answer"] == "아니오"
+    assert client.post(f"/issues/{iid}/decisions/{d['id']}/answer",
+                       json={"answer": "예", "passphrase": PASS}).status_code == 409   # 다른 응답은 불가
+    r = client.post(f"/issues/{iid}/decisions/{d['id']}/redeliver")
+    assert r.status_code == 200 and r.json()["delivery_attempts"] == 3
+    client.post(f"/issues/{iid}/decisions/{d['id']}/applied", headers=AUTH, json={})
+    assert client.get("/decisions", params={"status": "pending"}).json() == []
+    assert client.post(f"/issues/{iid}/decisions/{d['id']}/redeliver").status_code == 409
+
+
+def test_이미_blocked인_카드의_why에도_decision이_실린다(client, hook_server):
+    _agent(client, hook_server)
+    iid = mk(client)["id"]
+    r = client.patch(f"/issues/{iid}", json={"state": "blocked", "waiting_for": "human",
+                                              "blocked_detail": "다른 사유",
+                                              "blocked_question": "진행할까?",
+                                              "blocked_options": ["예", "아니오"], "blocked_default": "아니오"})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/issues/{iid}").json()["state"] == "blocked"
+    d = _raise(client, iid, "어느 쪽으로 갈까요?").json()
+    why = client.get(f"/issues/{iid}/why-blocked").json()
+    assert why["waiting_for"] == "human"
+    assert [x["id"] for x in why["open_decisions"]] == [d["id"]]
+    assert f"tt decide {iid} {d['id']} <선택지>" in why["next_commands"]
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
 
 def test_cli_decisions와_decide(tmp_path, monkeypatch, policy, hook_server):
@@ -194,9 +239,9 @@ def test_cli_decisions와_decide(tmp_path, monkeypatch, policy, hook_server):
     env = {**os.environ, "TT_URL": url, "TT_AGENT": "hermes"}
 
     def run(*a):
-        # setsid: 제어 터미널 없음 — /dev/tty를 열 수 없는 에이전트 환경과 같다
-        return subprocess.run(["setsid", "bash", str(cli), *a], env=env, capture_output=True,
-                              text=True, timeout=15, stdin=subprocess.DEVNULL)
+        # start_new_session(setsid 시스템콜, macOS 포함): 제어 터미널 없음 — /dev/tty를 열 수 없는 에이전트 환경과 같다
+        return subprocess.run(["bash", str(cli), *a], env=env, capture_output=True, text=True,
+                              timeout=15, stdin=subprocess.DEVNULL, start_new_session=True)
     import urllib.request
 
     def post(path, body, headers=None):

@@ -965,7 +965,11 @@ def why_blocked(issue_id: str, ctx: Ctx = Depends(get_ctx)):
         # DSZA — 작업 중 선택 대기도 같은 투영에 싣는다(열린 decision = 에이전트가 답을 기다림)
         import decisions as _dec
         open_decisions = [_dec.to_dict(r) for r in c.execute(
-            "SELECT * FROM decisions WHERE issue_id=? AND status='open' ORDER BY id", (issue_id,)).fetchall()]
+            "SELECT * FROM decisions WHERE issue_id=? AND status IN ('open','answered') ORDER BY id",
+            (issue_id,)).fetchall()]
+        dec_cmds = [f"tt decide {issue_id} {x['id']} <선택지>" if x["status"] == "open"
+                    else f"tt decide {issue_id} {x['id']} {x['answer']}  # 재전달(delivery={x.get('delivery')})"
+                    for x in open_decisions]
         if row["state"] != "blocked":
             if not open_stalls and not open_decisions:
                 raise HTTPException(409, f"state is {row['state']} — blocked가 아님")
@@ -974,11 +978,11 @@ def why_blocked(issue_id: str, ctx: Ctx = Depends(get_ctx)):
                 return {
                     "issue_id": issue_id, "gate": {"kind": "decision", "issue": issue_id,
                                                    "level": top["level"], "decision_id": top["id"]},
-                    "waiting_for": "human" if top["level"] == "L2" else "agent",
+                    "waiting_for": ("human" if top["level"] == "L2" else "agent") if top["status"] == "open" else "agent",
                     "waiting_actor": None, "state": row["state"],
                     "criteria": "; ".join(f"[decision {x['level']}] {x['question'][:120]}" for x in open_decisions),
                     "dependencies": [], "missing": [], "release_ready": False, "evidence": "",
-                    "next_commands": [f"tt decide {issue_id} {x['id']} <선택지>" for x in open_decisions],
+                    "next_commands": dec_cmds,
                     "stalls": [], "open_decisions": open_decisions,
                 }
             top = open_stalls[0]
@@ -990,7 +994,7 @@ def why_blocked(issue_id: str, ctx: Ctx = Depends(get_ctx)):
                 "criteria": "; ".join(f"[{s['rule']}] {s['title']}" for s in open_stalls),
                 "dependencies": [], "missing": [], "release_ready": False,
                 "evidence": " / ".join(s["diagnosis"] for s in open_stalls),
-                "next_commands": [x for s in open_stalls for x in s["commands"]],
+                "next_commands": [x for s in open_stalls for x in s["commands"]] + dec_cmds,
                 "stalls": open_stalls,
             }
         d = dbmod.to_dict(row)
@@ -1037,6 +1041,6 @@ def why_blocked(issue_id: str, ctx: Ctx = Depends(get_ctx)):
             "waiting_actor": d["waiting_actor"], "blocked_detail": d["blocked_detail"],
             "criteria": crit, "dependencies": deps, "missing": missing,
             "release_ready": bool(deps) and not missing,
-            "evidence": evidence, "next_commands": cmds,
-            "stalls": open_stalls,
+            "evidence": evidence, "next_commands": cmds + dec_cmds,
+            "stalls": open_stalls, "open_decisions": open_decisions,
         }
