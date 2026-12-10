@@ -1362,6 +1362,7 @@ def run_agent(key):
     # (M3BZS1G3 ④) credential 격리: 이 프로세스 env 자체를 거른 뒤 자식/pane 셸로 승계.
     filtered = agent_env(prof)
     filtered.update(agent_hb_env(ent))  # KQJR: 에이전트 훅 → 세션 heartbeat 위치
+    filtered.update(agent_identity_env(ent))  # PE5K: 코멘트 작성자 = 발령된 에이전트
     os.environ.clear()
     os.environ.update(filtered)
     try:
@@ -1561,6 +1562,14 @@ def agent_hb_env(ent):
     """run_agent가 에이전트 env에 넣는 훅 기록 위치. 세션 없으면 없음."""
     session = (ent or {}).get("session")
     return {"TT_AGENT_HB_FILE": agent_hb_path(session)} if session else {}
+
+
+def agent_identity_env(ent):
+    """PE5K: 에이전트 세션의 TT_AGENT는 발령된 에이전트 이름 — 러너 이름(runner@…)이나
+    셸 dotfile의 오케스트레이터 이름이 코멘트 작성자로 남지 않게. dotfile은
+    ${TT_AGENT:-…}처럼 기본값으로만 둬야 덮어쓰지 않는다(README)."""
+    agent = (ent or {}).get("agent")
+    return {"TT_AGENT": str(agent)} if agent else {}
 
 
 def read_agent_hb(cur):
