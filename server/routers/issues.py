@@ -962,11 +962,28 @@ def why_blocked(issue_id: str, ctx: Ctx = Depends(get_ctx)):
         # DKSH — 정체 규칙 결과를 함께 투영한다. blocked가 아니어도 열린 정체가 있으면
         # gate=stall로 진단·권장 명령을 돌려준다(없으면 기존대로 409).
         open_stalls = stalls.listing(c, issue_id=issue_id)["items"]
+        # DSZA — 작업 중 선택 대기도 같은 투영에 싣는다(열린 decision = 에이전트가 답을 기다림)
+        import decisions as _dec
+        open_decisions = [_dec.to_dict(r) for r in c.execute(
+            "SELECT * FROM decisions WHERE issue_id=? AND status='open' ORDER BY id", (issue_id,)).fetchall()]
         if row["state"] != "blocked":
-            if not open_stalls:
+            if not open_stalls and not open_decisions:
                 raise HTTPException(409, f"state is {row['state']} — blocked가 아님")
+            if not open_stalls:
+                top = open_decisions[0]
+                return {
+                    "issue_id": issue_id, "gate": {"kind": "decision", "issue": issue_id,
+                                                   "level": top["level"], "decision_id": top["id"]},
+                    "waiting_for": "human" if top["level"] == "L2" else "agent",
+                    "waiting_actor": None, "state": row["state"],
+                    "criteria": "; ".join(f"[decision {x['level']}] {x['question'][:120]}" for x in open_decisions),
+                    "dependencies": [], "missing": [], "release_ready": False, "evidence": "",
+                    "next_commands": [f"tt decide {issue_id} {x['id']} <선택지>" for x in open_decisions],
+                    "stalls": [], "open_decisions": open_decisions,
+                }
             top = open_stalls[0]
             return {
+                "open_decisions": open_decisions,
                 "issue_id": issue_id, "gate": {"kind": "stall", "issue": issue_id,
                                                "rule": top["rule"]},
                 "waiting_for": None, "waiting_actor": None, "state": row["state"],

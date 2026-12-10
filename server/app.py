@@ -84,6 +84,8 @@ def create_app(db_path: str) -> FastAPI:
     app.include_router(stalls_router.router)
     from routers import settings as settings_router
     app.include_router(settings_router.router)
+    from routers import decisions as decisions_router  # DSZA
+    app.include_router(decisions_router.router)
 
     # probe 내장화 (M3ZW8E8A-ZK3G): TT_PROBE_INTERVAL>0 → 데몬 스레드로 자율 스케줄러 구동.
     # 미설정이면 off(테스트·로컬 안전). mini 운영은 서버 내장 스레드 — 단일 프로세스.
