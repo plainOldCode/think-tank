@@ -1,6 +1,7 @@
 """이슈 라우터 — 생성/조회/claim/pull/patch/verify/comments/why-blocked."""
 import json
 import re
+import shlex
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -968,7 +969,7 @@ def why_blocked(issue_id: str, ctx: Ctx = Depends(get_ctx)):
             "SELECT * FROM decisions WHERE issue_id=? AND status IN ('open','answered') ORDER BY id",
             (issue_id,)).fetchall()]
         dec_cmds = [f"tt decide {issue_id} {x['id']} <선택지>" if x["status"] == "open"
-                    else f"tt decide {issue_id} {x['id']} {x['answer']}  # 재전달(delivery={x.get('delivery')})"
+                    else f"tt decide {issue_id} {x['id']} {shlex.quote(x['answer'])}  # 재전달(delivery={x.get('delivery')})"
                     for x in open_decisions]
         if row["state"] != "blocked":
             if not open_stalls and not open_decisions:

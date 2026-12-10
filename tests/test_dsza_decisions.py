@@ -215,6 +215,48 @@ def test_이미_blocked인_카드의_why에도_decision이_실린다(client, hoo
     assert f"tt decide {iid} {d['id']} <선택지>" in why["next_commands"]
 
 
+# ── 리뷰 17006 반영 ─────────────────────────────────────────────────────────
+
+def test_상대경로_알림_수신기도_TT_NOTIFY_BASE로_해석되고_실패가_생성을_막지_않는다(
+        client, hook_server, monkeypatch):
+    base, path = hook_server.rsplit("/", 1)
+    monkeypatch.setenv("TT_NOTIFY_BASE", base)
+    _agent(client, hook_server)
+    # 이름순으로 먼저 오는 상대경로 수신기 + 깨진 수신기 + 정상 수신기
+    client.post("/agents", json={"name": "a-rel", "base_url": "/" + path, "receive_mode": "hook",
+                                 "notify_hook": True})
+    client.post("/agents", json={"name": "b-hermes", "base_url": hook_server, "receive_mode": "hook",
+                                 "notify_hook": True})
+    monkeypatch.delenv("TT_NOTIFY_BASE")          # 등록 후 접두어가 사라져도 생성은 성공해야 한다
+    iid = mk(client)["id"]
+    Hook.received.clear()
+    r = _raise(client, iid, "운영 배포할까요?", options=("예", "아니오"))
+    assert r.status_code == 201, r.text
+    assert any(n.startswith("a-rel:") and not n.endswith(":ok") for n in r.json()["notified"])
+    assert "b-hermes:ok" in r.json()["notified"]
+    monkeypatch.setenv("TT_NOTIFY_BASE", base)
+    Hook.received.clear()
+    r = _raise(client, iid, "운영 배포할까요?", options=("예", "아니오"))
+    assert "a-rel:ok" in r.json()["notified"]
+    assert len([p for p in _received("notify") if p.get("kind") == "decision"]) == 2
+
+
+def test_재전달_권장_명령은_공백·인용부호_선택지를_보존한다(client, hook_server, policy):
+    import shlex
+    _agent(client, hook_server)
+    _hermes(client, hook_server)
+    iid = mk(client)["id"]
+    opt = "keep \"working\" now"
+    d = _raise(client, iid, "lint 경고를 고칠까요?", options=(opt, "stop")).json()
+    Hook.mode = "fail"
+    client.post(f"/issues/{iid}/decisions/{d['id']}/answer", json={"answer": opt, "author": "hermes"})
+    Hook.mode = "ok"
+    cmds = [c for c in client.get(f"/issues/{iid}/why-blocked").json()["next_commands"]
+            if c.startswith("tt decide")]
+    argv = shlex.split(cmds[0], comments=True)
+    assert argv[:4] == ["tt", "decide", iid, str(d["id"])] and argv[4] == opt
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
 
 def test_cli_decisions와_decide(tmp_path, monkeypatch, policy, hook_server):
