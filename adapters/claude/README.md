@@ -20,7 +20,8 @@ tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ─�
 | 태그 없는 `UserPromptSubmit` | 사람 입력 | 자동 입력 정지 `TT_ADAPTER_HUMAN_HOLD_S`(기본 1800초) |
 | `Stop` | 작업 완료 | `progress finished` + 마지막 응답 요약 |
 | 도구 훅(`PostToolUse` 등) | 생존 신호 | 진행 중 job의 `progress running`(최대 `TT_ADAPTER_HEARTBEAT_S`=60초에 1회) |
-| `Notification`/`PermissionRequest` | 선택·권한 대기 | 상태 `waiting` 기록(선택 프로토콜은 DSZA) |
+| `Notification` | 선택 대기 | 상태 `waiting` 기록 |
+| `PermissionRequest` | 권한 요청 | 작업(job) 중이면 TT decision(`kind=permission`, allow/deny)을 올리고 답을 기다려 훅 출력으로 허용·거부를 반영한 뒤 `applied` 보고(DSZA). 등급은 서버가 정한다 — L0 정책은 즉시, L1은 hermes, L2(기본·파괴적 표현)는 사람이 `tt decide ID XID allow|deny` + 암구호. 사람 입력 중이거나 `TT_ADAPTER_DECISION_WAIT_S`(기본 540s, 훅 timeout 600s) 안에 답이 없거나 TT 오류면 아무것도 출력하지 않아 평소 권한 프롬프트가 뜬다(기본값 진행 없음) |
 
 훅은 `TMUX_PANE`이 대상 pane일 때만 동작한다. 같은 호스트의 다른 claude 세션에는 영향이 없다.
 

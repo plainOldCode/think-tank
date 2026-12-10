@@ -17,7 +17,9 @@
          - UserPromptSubmit: [job:N] → progress running(진짜 수령 ack). 태그 없음 → 사람 입력,
            TT_ADAPTER_HUMAN_HOLD_S(기본 1800초) 동안 자동 입력 정지.
          - Stop: 진행 중 job → progress finished + 마지막 응답 요약 코멘트.
-         - Notification/PermissionRequest/PreCompact 등: 상태 기록(선택 프로토콜은 DSZA).
+         - Notification/PreCompact 등: 상태 기록.
+         - PermissionRequest(작업 중): TT decision(kind=permission)을 올리고 답을 훅 출력
+           (allow/deny)으로 반영 → applied 보고. 사람 입력 중·답 없음·TT 오류면 평소 프롬프트(DSZA).
          - 모든 훅 = heartbeat(last_hook_at). 진행 중 job이 있으면 서버 last_progress_at 갱신
            (생존 판정 KQJR — pane 무음이 아니라 에이전트 이벤트).
 
@@ -545,6 +547,79 @@ def on_hook(ev, pane=None):
     return action
 
 
+# ── 작업 중 선택(DSZA) — PermissionRequest 훅 ↔ TT decision ─────────────────
+
+def _tt_json(method, path, body=None, timeout=10):
+    headers = {"content-type": "application/json"}
+    auth = bearer()
+    if auth:
+        headers["authorization"] = auth
+    req = urllib.request.Request(TT.rstrip("/") + path, method=method, headers=headers,
+                                 data=json.dumps(body, ensure_ascii=False).encode() if body is not None else None)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"null")
+
+
+def _permission_question(ev):
+    tool = ev.get("tool_name") or "?"
+    ti = ev.get("tool_input") or {}
+    main = ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("pattern") or ""
+    rest = json.dumps(ti, ensure_ascii=False)[:600]
+    return ("%s 권한 요청: %s" % (tool, main))[:400], rest
+
+
+def permission_decision(ev, pane=None):
+    """작업(job) 중 PermissionRequest → TT decision(kind=permission)을 올리고 답을 기다려
+    훅 출력 dict로 돌려준다. 키 입력 없이 훅 출력으로 반영하므로 pane 잠금이 필요 없다.
+
+    None(관여 안 함 → claude 평소 권한 프롬프트): 다른 pane, 진행 중 job 없음(사람 입력),
+    TT 오류, 기다림 초과(TT_ADAPTER_DECISION_WAIT_S — 훅 timeout보다 짧게). L2는 사람
+    암구호로만 답이 나므로 기다림이 끝나면 사람이 화면에서 직접 고른다(기본값 진행 없음)."""
+    pane = pane if pane is not None else os.environ.get("TMUX_PANE", "")
+    with state() as st:
+        mine = st.get("pane_id") or target_pane_id()
+        cur = st.get("current")
+        job = st["jobs"].get(str(cur)) if cur else None
+        if not pane or pane != mine or not job or job.get("finished_at"):
+            return None
+        issue_id = job["issue_id"]
+    question, context = _permission_question(ev)
+    try:
+        d = _tt_json("POST", "/issues/%s/decisions" % issue_id,
+                     {"agent": AGENT, "kind": "permission", "question": question,
+                      "options": ["allow", "deny"], "dispatch_id": int(cur), "context": context})
+    except Exception as e:  # noqa: BLE001
+        log("decision-fail #%s: %s" % (cur, e))
+        return None
+    xid = d.get("id")
+    with state() as st:
+        st["waiting"] = {"hook": "PermissionRequest", "at": now(), "decision_id": xid,
+                         "level": d.get("level"), "type": ev.get("tool_name") or ""}
+    deadline = now() + _f("TT_ADAPTER_DECISION_WAIT_S", 540)
+    poll = _f("TT_ADAPTER_DECISION_POLL_S", 2)
+    while d.get("status") == "open" and now() < deadline:
+        time.sleep(poll)
+        try:
+            rows = _tt_json("GET", "/issues/%s/decisions" % issue_id)
+            d = next((r for r in rows if r.get("id") == xid), d)
+        except Exception as e:  # noqa: BLE001 — 일시 오류는 다음 폴링에서
+            log("decision-poll-fail #%s: %s" % (xid, e))
+    if d.get("status") not in ("answered", "applied") or d.get("answer") not in ("allow", "deny"):
+        log("decision #%s 답 없음(%s) — 평소 권한 프롬프트로" % (xid, d.get("status")))
+        return None
+    try:
+        _tt_json("POST", "/issues/%s/decisions/%s/applied" % (issue_id, xid), {})
+    except Exception as e:  # noqa: BLE001 — 반영은 훅 출력으로 이미 됨, 보고만 실패
+        log("decision-applied-fail #%s: %s" % (xid, e))
+    with state() as st:
+        st["waiting"] = None
+    dec = {"behavior": d["answer"]}
+    if d["answer"] == "deny":
+        dec["message"] = "TT decision #%s: 거부됨(%s, %s)" % (xid, d.get("level"), d.get("answered_via") or "-")
+    log("decision #%s -> %s" % (xid, d["answer"]))
+    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": dec}}
+
+
 def adopt_config():
     """훅 프로세스: 환경변수로 주지 않은 설정은 수신기가 상태에 남긴 값을 쓴다."""
     global TT, TARGET, AGENT, MACHINE, TMUX, SECRET_FILE
@@ -565,6 +640,11 @@ def hook_main():
     adopt_config()
     try:
         on_hook(ev)
+        if ev.get("hook_event_name") == "PermissionRequest":
+            out = permission_decision(ev)
+            if out:
+                sys.stdout.write(json.dumps(out, ensure_ascii=False))
+                sys.stdout.flush()
     except Exception as e:  # noqa: BLE001 — 훅 실패가 claude를 막으면 안 된다
         log("hook-error %s: %s" % (ev.get("hook_event_name"), e))
     return 0

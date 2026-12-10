@@ -47,9 +47,14 @@ hooks = d.setdefault("hooks", {})
 for ev in ("UserPromptSubmit", "Stop", "Notification", "PermissionRequest",
            "PostToolUse", "PreCompact"):
     groups = hooks.setdefault(ev, [])
-    if any(h.get("command") == cmd for g in groups for h in g.get("hooks", [])):
+    # PermissionRequest는 TT decision 답을 기다린다(DSZA) — 어댑터 대기(540s)보다 긴 timeout
+    tmo = 600 if ev == "PermissionRequest" else 15
+    mine = [h for g in groups for h in g.get("hooks", []) if h.get("command") == cmd]
+    if mine:
+        for h in mine:
+            h["timeout"] = tmo
         continue
-    entry = {"hooks": [{"type": "command", "command": cmd, "timeout": 15}]}
+    entry = {"hooks": [{"type": "command", "command": cmd, "timeout": tmo}]}
     if ev in ("PostToolUse", "PermissionRequest"):
         entry["matcher"] = "*"
     groups.append(entry)
