@@ -2032,3 +2032,148 @@ class TestNotifyCommand(unittest.TestCase):
             self.assertEqual(R.accept_notify(self._cmd(stall_key="q2"))[0], 200)
         finally:
             gate.set()
+
+
+class TestAgentHeartbeatLiveness(unittest.TestCase):
+    """M9FTYX0H-KQJR — 생존 판정을 에이전트 훅 heartbeat로(pane 무음은 보조).
+
+    TS-06~08: 에이전트가 생각·긴 도구 실행 중이라 pane이 정지해도 살아 있는데 pane 무음
+    만으로 STALL/kill 했다. 에이전트 훅이 세션별 heartbeat 파일을 쓰면 러너는 그 신호를
+    진행으로 인정하고, 도구 실행 중(PreToolUse 후 PostToolUse 전)이면 무음을 STALL로
+    세지 않는다(상한 TT_AGENT_TOOL_MAX_S)."""
+
+    KEY, SESSION = "T-9#901", "tt-x-901"
+    HOOK = os.path.join(_HERE, "tt-agent-hook.py")
+
+    def setUp(self):
+        self._saved_sleep = R.time.sleep
+        R.time.sleep = lambda _s: None
+        self._saved = (R.tmux_run, R.tt_comment, R.progress_projection, R.session_work_state,
+                       R.pane_fingerprint)
+        self.comments = []
+        R.tmux_run = lambda *a, **k: subprocess.CompletedProcess(a, 0)
+        R.tt_comment = lambda issue, body: self.comments.append(body)
+        R.progress_projection = lambda ent, state, **k: None
+        R.session_work_state = lambda s: "busy"
+        R.pane_fingerprint = lambda name, key=None: "fixedfp"
+        self.started = time.time() - 4000
+        R.save_runs({self.KEY: {"status": "running", "issue_id": "T-9", "dispatch_id": 901,
+                                "session": self.SESSION, "round": 1, "started": self.started}})
+        try:
+            os.remove(R.agent_hb_path(self.SESSION))
+        except OSError:
+            pass
+
+    def tearDown(self):
+        R.time.sleep = self._saved_sleep
+        (R.tmux_run, R.tt_comment, R.progress_projection, R.session_work_state,
+         R.pane_fingerprint) = self._saved
+
+    def _agent(self, event, ts, tool=""):
+        os.makedirs(R.HEARTBEAT_DIR, exist_ok=True)
+        with open(R.agent_hb_path(self.SESSION), "w") as f:
+            json.dump({"ts": ts, "event": event, "tool": tool,
+                       "in_tool": event == "PreToolUse"}, f)
+
+    def _pane_silent_since(self, t):
+        R.write_heartbeat(self.KEY, {"ts": time.time(), "round": 1, "dispatch_id": 901,
+                                     "session": self.SESSION, "pane_fp": "fixedfp", "pane_ts": t})
+
+    def test_hook_script_writes_session_heartbeat(self):
+        path = os.path.join(TMP, "hb-hook.json")
+        env = {**os.environ, "TT_AGENT_HB_FILE": path}
+        for ev, tool, in_tool in (("PreToolUse", "Bash", True), ("PostToolUse", "Bash", False),
+                                  ("Stop", "", False)):
+            r = subprocess.run([sys.executable, self.HOOK], env=env, text=True, capture_output=True,
+                               input=json.dumps({"hook_event_name": ev, "tool_name": tool}))
+            self.assertEqual((r.returncode, r.stdout), (0, ""))
+            with open(path) as f:
+                rec = json.load(f)
+            self.assertEqual((rec["event"], rec["in_tool"]), (ev, in_tool))
+        env.pop("TT_AGENT_HB_FILE")
+        r = subprocess.run([sys.executable, self.HOOK], env=env, text=True, capture_output=True,
+                           input="not json")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))   # 러너 밖·잘못된 입력 = 무동작
+
+    def test_run_agent_env_points_hooks_at_session_file(self):
+        env = R.agent_hb_env({"session": self.SESSION})
+        self.assertEqual(env["TT_AGENT_HB_FILE"], R.agent_hb_path(self.SESSION))
+        self.assertEqual(R.agent_hb_env({}), {})
+
+    def test_recent_agent_heartbeat_counts_as_progress(self):
+        now = time.time()
+        self._pane_silent_since(now - R.STALL_SILENCE_S - 60)      # pane만 보면 STALL
+        self._agent("PostToolUse", now - 30, "Edit")
+        R.heartbeat_pass()
+        hb = R.read_heartbeat(self.KEY)
+        self.assertGreaterEqual(hb["pane_ts"], now - 31)
+        self.assertEqual(hb["signal"], "agent")
+        self.assertFalse(R.stall_check(self.KEY, R.get_run(self.KEY), now))
+        self.assertEqual(R.get_run(self.KEY)["status"], "running")
+
+    def test_long_tool_run_is_not_a_stall(self):
+        now = time.time()
+        self._pane_silent_since(now - R.STALL_SILENCE_S - R.STALL_KILL_AFTER_S - 60)
+        self._agent("PreToolUse", now - R.STALL_SILENCE_S - R.STALL_KILL_AFTER_S - 60, "Bash")
+        R.heartbeat_pass()
+        self.assertFalse(R.stall_check(self.KEY, R.get_run(self.KEY), now))
+        self.assertEqual(R.get_run(self.KEY)["status"], "running")
+        self.assertFalse(self.comments)
+
+    def test_tool_run_past_cap_still_stalls(self):
+        now = time.time()
+        old = now - R.AGENT_TOOL_MAX_S - 60
+        self._pane_silent_since(old)
+        self._agent("PreToolUse", old, "Bash")
+        R.heartbeat_pass()
+        self.assertTrue(R.stall_check(self.KEY, R.get_run(self.KEY), now))
+
+    def test_previous_round_agent_heartbeat_is_ignored(self):
+        now = time.time()
+        self._pane_silent_since(now - R.STALL_SILENCE_S - 60)
+        self._agent("PreToolUse", self.started - 100, "Bash")       # 이 회차 시작 전 기록
+        R.heartbeat_pass()
+        self.assertTrue(R.stall_check(self.KEY, R.get_run(self.KEY), now))
+        self.assertEqual(R.get_run(self.KEY)["status"], "stalled")
+
+    def test_without_agent_heartbeat_pane_silence_still_decides(self):
+        now = time.time()
+        self._pane_silent_since(now - R.STALL_SILENCE_S - 60)
+        R.heartbeat_pass()
+        self.assertTrue(R.stall_check(self.KEY, R.get_run(self.KEY), now))
+
+    def test_stalled_run_recovers_on_new_agent_heartbeat(self):
+        now = time.time()
+        self._pane_silent_since(now - R.STALL_SILENCE_S - 60)
+        R.heartbeat_pass()
+        R.stall_check(self.KEY, R.get_run(self.KEY), now)
+        self.assertEqual(R.get_run(self.KEY)["status"], "stalled")
+        self._agent("PostToolUse", time.time(), "Read")
+        R.heartbeat_pass()
+        self.assertEqual(R.get_run(self.KEY)["status"], "running")
+
+
+class TestInstallAgentHooks(unittest.TestCase):
+    """KQJR: 훅 등록기 — 기존 훅 보존·중복 없음·두 에이전트 모두."""
+
+    def test_merge_preserves_and_is_idempotent(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        codex, claude = os.path.join(d, "hooks.json"), os.path.join(d, "settings.json")
+        with open(claude, "w") as f:
+            json.dump({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command",
+                                                                    "command": "other"}]}]}}, f)
+        script = os.path.join(_HERE, "install-agent-hooks.py")
+        for _ in range(2):
+            r = subprocess.run([sys.executable, script, "--codex", codex, "--claude", claude],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        with open(claude) as f:
+            c = json.load(f)
+        self.assertEqual(c["model"], "x")
+        self.assertEqual([h["command"] for g in c["hooks"]["Stop"] for h in g["hooks"]][0], "other")
+        for path in (codex, claude):
+            with open(path) as f:
+                hooks = json.load(f)["hooks"]
+            for ev in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"):
+                cmds = [h["command"] for g in hooks[ev] for h in g["hooks"]]
+                self.assertEqual(sum("tt-agent-hook.py" in c for c in cmds), 1, (path, ev))

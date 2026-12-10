@@ -135,6 +135,14 @@ On detecting a destructive pattern (rm -rf, git push, sudo, drop, ...), GATE-HOL
   stall_notified once); after a further TT_STALL_KILL_AFTER_S (default 600 s) of silence, C-c→kill +
   a stall-killed ledger. Watching only the pane misjudges runs that write to files like codex, so file mtime is
   included in liveness. The counter resets when output resumes (fingerprint changes). The wall-clock TIMEOUT (default 1800 s) remains a separate path.
+- Agent hook heartbeat (M9FTYX0H-KQJR): run-agent sets `TT_AGENT_HB_FILE` in the agent's env; the agent's hooks
+  (`runner/tt-agent-hook.py`, registered by `runner/install-agent-hooks.py` into `~/.codex/hooks.json` and
+  `~/.claude/settings.json`) write the latest hook event there. A hook event newer than the pane change counts as
+  progress (heartbeat `signal: agent`) and recovers a stalled run; while a tool is in flight (PreToolUse without a
+  later hook) pane silence is not a STALL, up to TT_AGENT_TOOL_MAX_S (default 3600 s). Records older than the
+  current run's start are ignored. Without hooks the pane rule above decides unchanged. The hook is a no-op
+  outside runner sessions. codex runs a new hook only after a human trusts it (`/hooks` in the codex TUI) — do
+  not automate or bypass that trust.
 - Three workspace invariants (Symphony SPEC §9.5): ① dispatch override values are sanitized
   (control chars/NUL/newlines/RTL/OVERLENGTH → OVERRIDE-REJECT, falling back to the profile defaults)
   ② the allowed roots (allowed_workspaces∪workspace, or ~ if none) are realpath-checked — once in execute_once
