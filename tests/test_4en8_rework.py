@@ -312,3 +312,28 @@ def test_cli_precheck_옵션_값_누락은_즉시_사용법_오류(tmp_path, arg
     r = subprocess.run(["bash", str(ROOT / "cli" / "tt"), "precheck", *args], cwd=tmp_path, env=env,
                        text=True, capture_output=True, timeout=5)
     assert r.returncode != 0 and "usage: tt precheck" in r.stderr
+
+
+# ── 리뷰 17016 반영 ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("line,labels", [
+    ("사유: 완료 기준", ["acceptance"]),
+    ("사유: 완료  기준, 충돌", ["acceptance", "conflict"]),
+    ("사유: 완료기준", ["acceptance"]),
+    ("사유: head conflict", ["head", "conflict"]),
+    ("사유: 완료 기준 테스트", ["acceptance", "test"]),
+])
+def test_공백_포함_별칭도_한_사유로(line, labels):
+    assert verdicts.rejection_labels(_rc(line, "본문")) == labels
+
+
+def test_공백_별칭_반려가_summary와_반복_체크에_acceptance로(client):
+    from probe import markers
+    iid = mk(client)["id"]
+    for _ in range(2):
+        client.post(f"/issues/{iid}/comments", json={"author": "rev", "body": _rc("사유: 완료 기준", "기준 미충족")})
+    s = client.get("/rejections/summary", params={"days": 30}).json()
+    assert [b["bucket"] for b in s["buckets"]] == ["acceptance"]
+    assert {x["label"] for x in s["labels"]} == {"acceptance"}
+    cur = {"comments": [{"author": "rev", "body": _rc("사유: 완료 기준", "기준 미충족")}] * 2}
+    assert any("acceptance" in sec for sec in markers._correct_loop_sections(cur))

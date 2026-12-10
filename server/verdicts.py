@@ -81,14 +81,22 @@ def _explicit_labels(body):
     if not m:
         return None
     out = []
-    for tok in re.split(r"[,·/|;\s]+", m.group(1).strip()):
-        t = tok.strip().lower()
-        if not t:
-            continue
-        lab = REASON_ALIASES.get(t, t)
-        lab = lab if lab in REJECT_BUCKETS else "general"
-        if lab not in out:
-            out.append(lab)
+    # 구분자(쉼표 등)로 나눈 뒤 공백 토큰은 가장 긴 다중 단어 별칭부터 맞춘다 —
+    # "완료 기준"이 "완료"+"기준"으로 쪼개져 general이 섞이지 않게(리뷰 17016)
+    longest = max(len(k.split()) for k in REASON_ALIASES)
+    for seg in re.split(r"[,·/|;]+", m.group(1).strip()):
+        words = seg.lower().split()
+        i = 0
+        while i < len(words):
+            for n in range(min(longest, len(words) - i), 0, -1):
+                t = " ".join(words[i:i + n])
+                if n == 1 or t in REASON_ALIASES:
+                    break
+            i += n
+            lab = REASON_ALIASES.get(t, t)
+            lab = lab if lab in REJECT_BUCKETS else "general"
+            if lab not in out:
+                out.append(lab)
     return out or None
 
 
