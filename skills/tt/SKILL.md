@@ -76,7 +76,10 @@ commits/documents are artifact references, not prerequisites for a TT lifecycle.
 
 1. `tt claim` → implement → verify against the card's criteria. Follow the project's branch,
    integration and deployment rules; TT itself grants none of those permissions.
-2. `tt submit ID --report report.json` stores the report and enters review. Include immutable
+2. `tt submit ID --report report.json` first runs `tt precheck` (head = HEAD, committed, no base
+   conflict, evidence exit codes honest, api.md copies equal, no new lines in the frozen
+   `docs/API.md` changelog — use `docs/changelog.d/`) and refuses to submit on failure; fix rather
+   than `--no-precheck`. Then it stores the report and enters review. Include immutable
    commit/artifact references and accessible evidence. The CLI fills `delivery` before sending:
    `--delivery report` when the reviewed report is the deliverable, or
    `--pr owner/repo#N --head <full SHA> --base main` for GitHub PR integration.

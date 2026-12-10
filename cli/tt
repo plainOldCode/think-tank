@@ -5,8 +5,24 @@ URL="${TT_URL:-http://127.0.0.1:7800}"  # serve-time 주입 계약 — 설치본
 AGENT="${TT_AGENT:-$USER@$(hostname -s)}"
 JQ="jq -r"
 # TT 개선#3f: CLI 버전 — 서버 openapi 해시와 함께 `tt version`으로 표기(드리프트 감지)
-TT_CLI_VERSION="2.7.2"
+TT_CLI_VERSION="2.7.3"
 jfilter() { if [[ "${JSON:-0}" == 1 ]]; then jq .; else jq -r "$@"; fi; }
+
+# 4EN8: 제출 전 사전 체크 — 서버가 제공하는 tt-precheck.py(표준 라이브러리)를 받아 실행.
+# TT_PRECHECK_SCRIPT로 로컬 사본 지정 가능. 서버가 구버전이라 못 받으면 경고 후 생략.
+precheck_run() {  # $1 report [$2 head]
+  local script="${TT_PRECHECK_SCRIPT:-}" tmp="" rc
+  if [[ -z "$script" ]]; then
+    tmp="$(mktemp "${TMPDIR:-/tmp}/tt-precheck.XXXXXX")"
+    if curl -sf -m 10 "$URL/tt-precheck.py" -o "$tmp"; then script="$tmp"
+    else rm -f "$tmp"; echo "precheck: 서버($URL)에서 스크립트를 받지 못해 생략" >&2; return 0; fi
+  fi
+  local args=(--report "$1" --repo "${TT_REPO:-$PWD}")
+  [[ -n "${2:-}" ]] && args+=(--head "$2")
+  python3 -I "$script" "${args[@]}" >&2; rc=$?   # stdout은 --json 결과 전용
+  [[ -n "$tmp" ]] && rm -f "$tmp"
+  return $rc
+}
 
 usage() {
   cat <<EOF
@@ -28,7 +44,8 @@ tt — think-tank issue tracker ($URL)
   tt ... --json                 # (어디든) 서버 원 JSON 그대로 — 스크립트/파이프라인용
   tt note ID "로그"          # 진행 로그 코멘트
   tt contract                # 현재 공통 방법론 조회
-  tt submit ID ["로그"] [--report FILE] [--delivery report] [--pr owner/repo#N --head SHA --base NAME]
+  tt submit ID ["로그"] [--report FILE] [--delivery report] [--pr owner/repo#N --head SHA --base NAME] [--no-precheck]
+  tt precheck --report FILE [--head SHA]  # 제출 전 사전 체크(head·커밋·base 충돌·증거·api.md 사본·변경 기록)
   tt done ID ["로그"] [--report FILE]  # (submit의 구별칭 — 기존 스크립트 호환)
   tt verify ID ["테스트 결과"] [--report FILE] [--human]  # review → done. --human=사람 자기선언 승인. 자기 카드(assignee)는 verify 불가(409)
   tt state ID STATE          # 상태 이동 (상태 가드 있음)
@@ -98,6 +115,15 @@ set -- ${argv[@]+"${argv[@]}"}
 cmd="${1:-help}"; shift || true
 [[ $JSON -eq 1 ]] && JQ="jfilter"
 case "$cmd" in
+  precheck)
+    rf=""; hs=""
+    while [[ $# -gt 0 ]]; do case "$1" in
+      --report) rf="${2:-}"; shift 2 ;;
+      --head) hs="${2:-}"; shift 2 ;;
+      *) echo "usage: tt precheck --report FILE [--head SHA]" >&2; exit 1 ;;
+    esac; done
+    [[ -n "$rf" ]] || { echo "usage: tt precheck --report FILE [--head SHA]" >&2; exit 1; }
+    precheck_run "$rf" "$hs"; exit $? ;;
   contract)
     req "$URL/work-contract" | $JQ '"[TT contract \(.version)]\n\(.instructions)"' ;;
 
@@ -265,8 +291,9 @@ case "$cmd" in
 
   done|submit|verify)
     [[ $# -lt 1 ]] && { echo "usage: tt $cmd ID [text] [--report FILE] [--delivery report] [--pr owner/repo#N --head SHA --base NAME]" >&2; exit 1; }
-    id="$1"; shift; summary=""; report_file=""; delivery_mode=""; pr_ref=""; head_sha=""; base_ref=""; human_flag=""
+    id="$1"; shift; summary=""; report_file=""; delivery_mode=""; pr_ref=""; head_sha=""; base_ref=""; human_flag=""; no_precheck=""
     while [[ $# -gt 0 ]]; do case "$1" in
+      --no-precheck) no_precheck=1; shift ;;
       --human)
         [[ "$cmd" != verify ]] && { echo "--human은 verify 전용" >&2; exit 1; }
         human_flag=1; shift ;;
@@ -298,6 +325,9 @@ case "$cmd" in
         [[ "$pr_ref" =~ ^[^[:space:]#]+/[^[:space:]#]+#[0-9]+$ ]] || { echo "--pr은 owner/repo#번호" >&2; exit 1; }
         [[ "$head_sha" =~ ^[0-9a-fA-F]{40}$ || "$head_sha" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "--head는 전체 SHA(40 또는 64 hex)" >&2; exit 1; }
         [[ -n "$base_ref" ]] || { echo "--base 필요" >&2; exit 1; }
+      fi
+      if [[ -n "$report_file" && -z "$no_precheck" ]]; then
+        precheck_run "$report_file" "$head_sha" || { echo "precheck 실패 — 제출하지 않았다(건너뛰기: --no-precheck)" >&2; exit 1; }
       fi
       existing=""
       if [[ -n "$report_file" ]]; then

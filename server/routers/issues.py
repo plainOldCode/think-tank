@@ -931,10 +931,16 @@ def rejections_summary(days: int = 30, ctx: Ctx = Depends(get_ctx)):
             (cutoff,)).fetchall()
         from collections import defaultdict
         agg = defaultdict(lambda: {"count": 0, "cards": set(), "last_ts": ""})
+        labels = defaultdict(int)   # 4EN8: 다중 분류(한 반려에 여러 원인) 집계
+        total = explicit = 0
         for r in rows:
             # 9WWK: 첫 줄 판정 + 기계 author 제외 — 본문 인용·에코는 집계에서 뺀다
             if verdicts.verdict_of(r["author"], r["body"]) != "request-changes":
                 continue
+            total += 1
+            explicit += 1 if verdicts.has_explicit_reason(r["body"]) else 0
+            for lab in verdicts.rejection_labels(r["body"]):
+                labels[lab] += 1
             b = _classify_rejection_body(r["body"])
             agg[b]["count"] += 1
             agg[b]["cards"].add(r["issue_id"])
@@ -944,13 +950,14 @@ def rejections_summary(days: int = 30, ctx: Ctx = Depends(get_ctx)):
             ({"bucket": b, "count": v["count"], "cards": len(v["cards"]), "last_ts": v["last_ts"]}
              for b, v in agg.items()),
             key=lambda x: (-x["count"], x["bucket"]))
-    return {"days": days, "buckets": buckets}
+    return {"days": days, "buckets": buckets, "total": total, "explicit": explicit,
+            "labels": sorted(({"label": k, "count": v} for k, v in labels.items()),
+                             key=lambda x: (-x["count"], x["label"]))}
 
 
 def _classify_rejection_body(body: str) -> str:
-    text = body.strip().splitlines()
-    # 첫 줄 판정 헤더를 제외한 본문으로 분류 — 헤더의 키워드 오분류 방지
-    return verdicts.classify_rejection("\n".join(text[1:]) if len(text) > 1 else body)
+    # 4EN8: 판정 헤더·검증 절 제외와 명시 '사유:' 줄은 verdicts가 처리한다
+    return verdicts.classify_rejection(body)
 
 
 @router.get("/issues/{issue_id}/why-blocked")
