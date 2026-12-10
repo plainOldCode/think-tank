@@ -239,3 +239,11 @@ def test_head_일치_확인_문장은_head_반려가_아니다():
                "## 판정 근거", "1. [P1] 수신 인증이 없다 — Bearer를 비교하지 않는다")
     assert verdicts.classify_rejection(body) == "security"
     assert "head" not in verdicts.rejection_labels(body)
+
+
+def test_변경_기록_절의_안내문_수정은_항목_추가가_아니다(repo):
+    p = repo / "docs" / "API.md"
+    p.write_text(p.read_text().replace("## Changelog (append-only)\n", "## Changelog (append-only)\n> frozen\n"))
+    git(repo, "commit", "-qam", "note")
+    rc, out = precheck(repo, report(repo))
+    assert rc == 0, out

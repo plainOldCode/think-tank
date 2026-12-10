@@ -113,7 +113,8 @@ def check(report_path, repo, base_ref, head_override=None):
         if old.returncode == 0 and os.path.exists(os.path.join(repo, "docs", "API.md")):
             with open(os.path.join(repo, "docs", "API.md")) as f:
                 new_lines = changelog_section(f.read())
-            added = [l for l in new_lines if l not in set(changelog_section(old.stdout))]
+            prev = set(changelog_section(old.stdout))
+            added = [l for l in new_lines if l not in prev and l.lstrip().startswith("- ")]  # 항목만(안내문 제외)
             if added:
                 fails.append("docs/API.md Changelog 절에 %d줄 추가 — 공유 기록은 rebase마다 충돌한다(TS-21). "
                              "docs/changelog.d/<날짜>-<카드>.md 조각 파일로 옮길 것" % len(added))
