@@ -62,6 +62,13 @@ immediately after their own step**. Do not wait for, poll, or watch CI results, 
 - If you genuinely cannot proceed without a human decision, use `tt block ID human` (waiting_for=human)
   instead of idling in a live session.
 
+**Orchestrators (hermes) watch cards through one consumer (11PK).** Do not spawn background watcher
+scripts, `sleep`/`tt show` loops or per-card pollers from the main session — their exit notices land
+in the session as machine turns. Register the card instead: `tt-watch.py add CARD [--until done]
+[--note why]` (`rm`/`list`). One resident `tt-watch.py serve` consumes `GET /events/stream` and sends
+a digest of state changes, review verdicts and server/runner alerts to Telegram via `hermes send`
+(no LLM, no session) when things go quiet. Act when the user or the event bridge asks.
+
 ## Lifecycle — TT is authoritative; PRs are optional
 
 The TT card owns acceptance, evidence and review decisions. GitHub/Gitea PRs and local
