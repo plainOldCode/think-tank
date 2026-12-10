@@ -134,6 +134,8 @@ INPUT_SIGNATURES = [
 HEARTBEAT_DIR = os.path.join(RUNTIME_DIR, "heartbeats")
 STALL_SILENCE_S = int(os.environ.get("TT_STALL_SILENCE_S", "600"))
 STALL_KILL_AFTER_S = int(os.environ.get("TT_STALL_KILL_AFTER_S", "600"))
+# KQJR: 에이전트 도구 실행 중(PreToolUse 후 PostToolUse 전) pane 무음을 STALL로 세지 않는 상한
+AGENT_TOOL_MAX_S = int(os.environ.get("TT_AGENT_TOOL_MAX_S", "3600"))
 # credential 격리 (M3BZS1G3-VNQH ④): agent CLI 자식 env에서 제거할 이름 패턴 —
 # 기본값 초안. 특정 CLI가 실제로 필요로 하는 키는 레지스트리 env_extra로 opt-in.
 SECRET_ENV_RE = re.compile(r"(SECRET|TOKEN|PASSWORD|CREDENTIAL|API_?KEY|ACCESS_KEY|PRIVATE_KEY)", re.I)
@@ -1332,6 +1334,7 @@ def run_agent(key):
     driver = prof.get("driver", "codex")
     # (M3BZS1G3 ④) credential 격리: 이 프로세스 env 자체를 거른 뒤 자식/pane 셸로 승계.
     filtered = agent_env(prof)
+    filtered.update(agent_hb_env(ent))  # KQJR: 에이전트 훅 → 세션 heartbeat 위치
     os.environ.clear()
     os.environ.update(filtered)
     try:
@@ -1520,6 +1523,35 @@ def read_heartbeat(key):
         return None
 
 
+def agent_hb_path(session):
+    """KQJR: 에이전트 훅(tt-agent-hook.py)이 쓰는 세션별 heartbeat — 세션 이름 기준
+    (계속 지시는 같은 세션을 다른 key로 재사용한다)."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session or "")
+    return os.path.join(HEARTBEAT_DIR, "agent-%s.json" % safe)
+
+
+def agent_hb_env(ent):
+    """run_agent가 에이전트 env에 넣는 훅 기록 위치. 세션 없으면 없음."""
+    session = (ent or {}).get("session")
+    return {"TT_AGENT_HB_FILE": agent_hb_path(session)} if session else {}
+
+
+def read_agent_hb(cur):
+    """현재 회차(started 이후)의 에이전트 훅 기록만. 없거나 이전 회차면 None."""
+    session = cur.get("session") or ""
+    if not session:
+        return None
+    try:
+        with open(agent_hb_path(session)) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    ts = rec.get("ts") or 0
+    if ts < (cur.get("started") or cur.get("ts") or 0):
+        return None
+    return rec
+
+
 def heartbeat_pass():
     """상태파일 heartbeat 캡처 (TT 개선#1 요구 4) — 관찰과 판정의 분리.
 
@@ -1569,7 +1601,17 @@ def heartbeat_pass():
         rec = {"ts": time.time(), "round": _round_id(cur), "ok": True,
                "dispatch_id": cur.get("dispatch_id"), "session": session,
                "pane_fp": fp,
-               "pane_ts": time.time() if changed else (prev.get("pane_ts") or time.time())}
+               "pane_ts": time.time() if changed else (prev.get("pane_ts") or time.time()),
+               "signal": "pane" if changed else prev.get("signal", "pane")}
+        # KQJR: 에이전트 훅 heartbeat가 pane보다 새로우면 그것이 진행 신호다(주 신호).
+        agent = read_agent_hb(cur)
+        if agent:
+            rec["agent_ts"], rec["agent_event"] = agent.get("ts"), agent.get("event")
+            rec["in_tool"] = bool(agent.get("in_tool"))
+            if (agent.get("ts") or 0) > (rec["pane_ts"] or 0):
+                if (agent.get("ts") or 0) > (prev.get("agent_ts") or 0) and same_round:
+                    changed = True
+                rec["pane_ts"], rec["signal"] = agent["ts"], "agent"
         write_heartbeat(key, rec)
         if changed and cur.get("status") == "stalled":
             # 복구: 진행 신호 재관찰 → running 복귀 (전이표 stalled→running, 회차 가드)
@@ -1621,6 +1663,10 @@ def stall_check(key, ent, now):
         return False
     session = hb.get("session") or ent.get("session") or ""
     silent_for = now - (hb.get("pane_ts") or ent.get("started") or now)
+    if hb.get("in_tool") and now - (hb.get("agent_ts") or 0) < AGENT_TOOL_MAX_S:
+        # KQJR: 에이전트가 도구 실행 중(훅상 PreToolUse 이후 PostToolUse 없음) — 화면 정지는
+        # 진행 중단이 아니다(TS-06~08). 상한을 넘으면 기존 무음 판정으로 돌아간다.
+        return False
     if silent_for > STALL_SILENCE_S + STALL_KILL_AFTER_S:
         try:
             tmux_run("send-keys", "-t", session, "C-c", capture_output=True)
