@@ -238,7 +238,13 @@ def rule_review_not_issued(issue, ctx):
     token = subject(issue)
     if not token or verdict(issue) or _verdict_comments(issue, token):
         return []
-    if issue.get("reviewer") or any(t == token for t, _, _ in _review_markers(issue)):
+    if any(t == token for t, _, _ in _review_markers(issue)):
+        return []
+    # 8DEP: 같은 회차 재제출은 reviewer를 유지하므로 reviewer만으로는 '발령됨'이 아니다 —
+    # 현재 제출물 마커(claim-review가 남김) 또는 그 리뷰어의 유효 lease가 있어야 한다.
+    rv = issue.get("reviewer")
+    exp = parse_ts(issue.get("lease_expires"))
+    if rv and issue.get("lease_by") == rv and exp and exp > ctx["now"]:
         return []
     if rule_reviewer_unreachable(issue, ctx):
         return []  # 원인이 더 구체적인 reviewer-unreachable이 맡는다(같은 정체 중복 알림 방지)
@@ -404,7 +410,7 @@ RULES = [
     _rule("verdict-unbound", "high", 0,
           "판정 코멘트가 바인딩되지 않음", rule_verdict_unbound),
     _rule("reviewer-cleared", "high", 0,
-          "재제출로 reviewer가 비어 직전 리뷰어 판정이 무시됨", rule_reviewer_cleared),
+          "reviewer가 비어 직전 리뷰어 판정이 무시됨(8DEP 이후 같은 회차 재제출은 유지)", rule_reviewer_cleared),
     _rule("review-not-issued", "high", 5,
           "제출 후 리뷰 발령 없음", rule_review_not_issued),
     _rule("reviewer-unreachable", "high", 0,

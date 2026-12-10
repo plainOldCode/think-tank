@@ -138,8 +138,12 @@ def test_reviewer_cleared_감지_재바인딩으로_해소(client):
     _verdict(client, issue, "codex", "request-changes")
     r = client.patch(base, json={"state": "done",
                                  "completion_report": issue["completion_report"]})
+    assert r.status_code == 200
+    # 8DEP 이후 같은 회차 재제출은 reviewer를 유지한다 — 다른 경로(수동 해제 등)로
+    # 비워진 경우를 재현한다.
+    assert client.patch(base, json={"reviewer": ""}).status_code == 200
     newer = client.get(base).json()
-    assert r.status_code == 200 and not newer["reviewer"]
+    assert not newer["reviewer"]
     _verdict(client, newer, "codex")                        # 직전 리뷰어가 새 제출물에 승인
     key = assert_lifecycle_detect(client, issue["id"], "reviewer-cleared",
                                   cmd_part="TT_AGENT=codex tt claim-review")

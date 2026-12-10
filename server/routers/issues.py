@@ -501,7 +501,16 @@ def _patch_state_transition(c, row, p, fields, issue_id, effective):
             fields["completion_report"] = proof.model_dump_json()
             fields["submission_revision"] = row["submission_revision"] + 1
             fields["delivery_receipt"] = ""
-            fields["reviewer"] = None
+            # 8DEP(M9FTYWAG-8DEP): 같은 회차 재제출은 직전 리뷰어를 유지한다 — 비우면
+            # 그 리뷰어가 새 제출물에 남긴 판정이 바인딩되지 않고 다른 리뷰어가 다시
+            # 점유했다(AHQX 2026-12-10, 공백 약 20분). 새 회차(claim)는 R6대로 비운다.
+            # 판정은 review_subject로 묶이므로 지난 제출물 판정은 재사용되지 않는다.
+            prev_report = json.loads(row["completion_report"]) if row["completion_report"] else None
+            same_round = (prev_report is not None
+                          and prev_report.get("attempt") == proof.attempt
+                          and proof.attempt == row["execution_attempt"])
+            if not same_round:
+                fields["reviewer"] = None
             if proof.result == "passed":
                 fields.update(service.reported_fields(proof.evidence))
             # 제출의 종착지는 review. 현재 TT 판정에 연결된 probe verify
