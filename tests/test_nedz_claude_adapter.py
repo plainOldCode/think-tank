@@ -31,6 +31,8 @@ class TT(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"{}")
 
+    do_PATCH = do_POST
+
     def log_message(self, *a):
         pass
 
@@ -323,3 +325,55 @@ def test_상태_파일은_0600_디렉터리는_0700이고_Bearer를_저장하지
     assert "s3" not in open(mod.STATE).read()
     auth = [h for p, h, b in TT.posts if b.get("state") == "running"][0]
     assert auth.get("Authorization") == "Bearer s3"          # 보고는 비밀값 파일에서
+
+
+# ── 리뷰 16812 반영: 최초 주입 경로의 사람 제어 경계, secret 등록 재시도 ──────
+
+def _human_at(mod, monkeypatch, trigger):
+    """가짜 tmux 호출 직전(trigger가 인자에 있으면) 사람 훅을 같은 프로세스에서 처리한다."""
+    real = mod.tmux
+    fired = []
+
+    def tmux(*args, **kw):
+        if not fired and trigger(args):
+            fired.append(args)
+            mod.on_hook({"hook_event_name": "UserPromptSubmit", "prompt": "사람 입력"}, pane=PANE)
+        return real(*args, **kw)
+    monkeypatch.setattr(mod, "tmux", tmux)
+    return fired
+
+
+def test_예약_후_최초_키_직전에_사람이_오면_키를_보내지_않는다(env, monkeypatch):
+    mod, url, calls = env
+    fired = _human_at(mod, monkeypatch, lambda a: a[:1] == ("send-keys",) and "C-u" in a)
+    code, body = _deliver(url, did=71)
+    assert fired and code == 503 and body["error"] == "human-in-control"
+    assert not _sends(calls)
+    assert "71" not in read_jobs(mod)
+
+
+def test_본문_후_최초_Enter_직전에_사람이_오면_Enter를_보내지_않는다(env, monkeypatch):
+    mod, url, calls = env
+    fired = _human_at(mod, monkeypatch, lambda a: a[-1:] == ("Enter",))
+    code, body = _deliver(url, did=72)
+    assert fired and code == 503
+    sends = _sends(calls)
+    assert any("-l [job:72]" in l for l in sends)
+    assert not any(l.endswith(" Enter") for l in sends)
+
+
+def test_secret_등록이_실패하면_재실행에서_기존_값을_유지하며_다시_등록한다(env, tmp_path):
+    mod, url, calls = env
+    sec = tmp_path / "cfg" / "secret"
+    tt = mod.TT
+    TT.posts = []
+    bad = mod.register_secret(str(sec), "http://127.0.0.1:9", "claude-mbp")   # 서버 불가
+    assert bad != 0 and sec.exists()
+    first = sec.read_text()
+    assert mod.register_secret(str(sec), tt, "claude-mbp") == 0
+    assert sec.read_text() == first                                              # 값 유지
+    patches = [(p, b) for p, h, b in TT.posts if p == "/agents/claude-mbp"]
+    assert len(patches) == 1 and patches[0][1]["secret"] == first.strip()
+    assert mod.register_secret(str(sec), tt, "claude-mbp") == 0                # 등록 완료 — 재전송 없음
+    assert len([p for p, h, b in TT.posts if p == "/agents/claude-mbp"]) == 1
+    assert stat.S_IMODE(os.stat(sec).st_mode) == 0o600

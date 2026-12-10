@@ -31,6 +31,7 @@ pane 예약(리뷰 16800): 바쁨·사람 제어 확인과 예약을 한 잠금 
 Enter 재전송은 직전에 예약 소유와 사람 제어를 다시 확인하고, 사람이 끼어들면 취소 보고한다.
 """
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -116,9 +117,19 @@ EMPTY = {"jobs": {}, "current": None, "busy": False, "last_hook_at": None,
          "pane_id": None, "config": {}, "reserved": None}
 
 
+_TL = threading.local()
+
+
 @contextmanager
 def state():
-    """상태 파일을 잠그고 읽어 dict를 내준다 — 블록 종료 시 원자 저장."""
+    """상태 파일을 잠그고 읽어 dict를 내준다 — 블록 종료 시 원자 저장.
+
+    같은 스레드 안에서는 재진입(같은 dict를 공유하고 바깥 블록이 저장) — 잠금을 쥔 채
+    키를 보내는 중에 같은 프로세스에서 훅을 처리해도 교착하지 않는다. 다른 스레드·
+    프로세스(실제 claude 훅)는 flock에서 기다린다."""
+    if getattr(_TL, "st", None) is not None:
+        yield _TL.st
+        return
     _private_dir()
     with _open_private(STATE + ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
@@ -127,7 +138,11 @@ def state():
                 st = {**EMPTY, **json.load(f)}
         except (OSError, ValueError):
             st = json.loads(json.dumps(EMPTY))
-        yield st
+        _TL.st = st
+        try:
+            yield st
+        finally:
+            _TL.st = None
         tmp = STATE + ".tmp"
         with _open_private(tmp, "w") as f:
             json.dump(st, f, ensure_ascii=False)
@@ -141,7 +156,13 @@ def read_state():
 
 # ── tmux ────────────────────────────────────────────────────────────────────
 
-def tmux(*args, timeout=10):
+GUARD_RC = 199   # guard 거부 — 키를 보내지 않았다
+
+
+def tmux(*args, timeout=10, guard=None):
+    """guard가 있으면 실제 실행 직전에 평가해 거짓이면 보내지 않는다(사람 제어 경계)."""
+    if guard is not None and not guard():
+        return subprocess.CompletedProcess([TMUX, *args], GUARD_RC, "", "guard")
     return subprocess.run([TMUX, *args], capture_output=True, text=True, timeout=timeout)
 
 
@@ -155,20 +176,29 @@ def pane_text_busy():
     return r.returncode == 0 and any(h in r.stdout for h in BUSY_HINTS)
 
 
-def send_prompt(text):
-    """입력줄 비우고(C-u) 문자 그대로 입력 후 Enter. 실패는 예외."""
-    for args in (("send-keys", "-t", TARGET, "C-u"), ("send-keys", "-t", TARGET, "-l", text)):
-        r = tmux(*args, timeout=15)
+def send_prompt(text, guard=None):
+    """입력줄 비우고(C-u) 문자 그대로 입력 후 Enter. 키마다 직전에 guard 확인.
+    반환 True = 전송, False = guard 거부(이후 키 미전송). tmux 실패는 예외."""
+    for args in (("send-keys", "-t", TARGET, "C-u"), ("send-keys", "-t", TARGET, "-l", text), None,
+                 ("send-keys", "-t", TARGET, "Enter")):
+        if args is None:
+            time.sleep(_f("TT_ADAPTER_ENTER_DELAY_S", 0.3))
+            continue
+        r = tmux(*args, timeout=15, guard=guard)
+        if r.returncode == GUARD_RC:
+            return False
         if r.returncode != 0:
-            raise RuntimeError("tmux %s: %s" % (args[0], r.stderr.strip()[:200]))
-    time.sleep(_f("TT_ADAPTER_ENTER_DELAY_S", 0.3))
-    send_enter()
+            raise RuntimeError("tmux %s: %s" % (args[-1], r.stderr.strip()[:200]))
+    return True
 
 
-def send_enter():
-    r = tmux("send-keys", "-t", TARGET, "Enter")
+def send_enter(guard=None):
+    r = tmux("send-keys", "-t", TARGET, "Enter", guard=guard)
+    if r.returncode == GUARD_RC:
+        return False
     if r.returncode != 0:
         raise RuntimeError("tmux Enter: %s" % r.stderr.strip()[:200])
+    return True
 
 
 # ── TT ──────────────────────────────────────────────────────────────────────
@@ -192,6 +222,47 @@ def progress(issue_id, did, state_name, comment=None):
     except Exception as e:  # noqa: BLE001 — 보고 실패는 기록만, 훅은 claude를 막지 않는다
         log("progress-fail #%s %s: %s" % (did, state_name, e))
         return False
+
+
+def register_secret(path, tt, agent):
+    """수신 secret 준비·TT 등록(리뷰 16812). 파일이 없으면 만들고(0600), 등록 표식
+    (<path>.registered = sha256(secret)@tt/agent)이 현재 값과 맞지 않으면 PATCH /agents/<agent>.
+    등록 실패 시 파일은 유지하고 1 반환 — 재실행하면 같은 값으로 다시 등록한다."""
+    import secrets as _secrets
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(path) or ".", 0o700)
+    try:
+        with open(path) as f:
+            val = f.read().strip()
+    except OSError:
+        val = ""
+    if not val:
+        val = _secrets.token_urlsafe(32)
+        with _open_private(path, "w") as f:
+            f.write(val + "\n")
+    os.chmod(path, 0o600)
+    mark = "%s@%s/%s" % (hashlib.sha256(val.encode()).hexdigest(), tt.rstrip("/"), agent)
+    try:
+        with open(path + ".registered") as f:
+            if f.read().strip() == mark:
+                print("secret: 등록 완료 상태 — 유지")
+                return 0
+    except OSError:
+        pass
+    req = urllib.request.Request("%s/agents/%s" % (tt.rstrip("/"), agent), method="PATCH",
+                                 data=json.dumps({"secret": val}).encode(),
+                                 headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            r.read()
+    except Exception as e:  # noqa: BLE001
+        print("secret: TT 등록 실패(%s) — 값은 유지, 설치를 다시 실행하면 재등록" % type(e).__name__,
+              file=sys.stderr)
+        return 1
+    with _open_private(path + ".registered", "w") as f:
+        f.write(mark + "\n")
+    print("secret: TT 등록 %s" % agent)
+    return 0
 
 
 # ── serve ───────────────────────────────────────────────────────────────────
@@ -247,12 +318,13 @@ def watch_ack(did):
             time.sleep(0.2)
         if attempt == "first":
             with state() as st:
-                ok = owns(st, did) and not human_in_control(st) and \
-                    not (st["jobs"].get(str(did)) or {}).get("acked_at")
-                if ok:
+                def ok(st=st):
+                    return owns(st, did) and not human_in_control(st) and \
+                        not (st["jobs"].get(str(did)) or {}).get("acked_at")
+                if ok():
                     log("ENTER-RETRY #%s — %.0fs 동안 수령 훅 없음, Enter 재전송" % (did, wait))
                     try:
-                        send_enter()   # 잠금 안에서 — 확인과 키 입력 사이에 소유권이 바뀌지 않게
+                        send_enter(guard=ok)   # 잠금 안·키 직전 재확인
                     except Exception as e:  # noqa: BLE001
                         log("enter-retry-fail #%s: %s" % (did, e))
     if _cancel(did, "ENTER-LOST", "adapter:%s dispatch#%s 미제출 — 입력 후 수령 훅(UserPromptSubmit) 없음, "
@@ -325,15 +397,26 @@ class Handler(BaseHTTPRequestHandler):
                 log("busy #%s %s — 503" % (did, iid))
                 return self._json(503, {"error": "claude busy"})
             time.sleep(0.2)
-        try:
-            send_prompt("[job:%s] %s" % (did, msg))
-        except Exception as e:  # noqa: BLE001
-            log("relay-fail #%s: %s" % (did, e))
-            with state() as st:
+        # 최초 입력도 잠금 안에서, 키마다 직전에 예약 소유·사람 제어 재확인(리뷰 16812).
+        # 실제 claude 훅(다른 프로세스)은 입력이 끝날 때까지 잠금에서 기다린다.
+        err = None
+        with state() as st:
+            def ok(st=st):
+                return owns(st, did) and not human_in_control(st)
+            try:
+                sent = ok() and send_prompt("[job:%s] %s" % (did, msg), guard=ok)
+            except Exception as e:  # noqa: BLE001
+                sent, err = False, e
+            if not sent:
                 st["jobs"].pop(str(did), None)
                 if owns(st, did):
                     st["reserved"] = None
+        if err is not None:
+            log("relay-fail #%s: %s" % (did, err))
             return self._json(500, {"error": "tmux relay failed"})
+        if not sent:
+            log("HUMAN #%s %s — 입력 중 사람 제어로 전환, 키 중단·503" % (did, iid))
+            return self._json(503, {"error": "human-in-control"})
         log("relayed #%s %s -> %s (%dB)" % (did, iid, TARGET, len(msg)))
         if read_state().get("hooks_seen"):
             threading.Thread(target=watch_ack, args=(did,), daemon=True).start()
@@ -491,4 +574,6 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if mode == "hook":
         sys.exit(hook_main())
+    if mode == "register-secret":     # register-secret FILE TT_URL AGENT
+        sys.exit(register_secret(*sys.argv[2:5]))
     serve()

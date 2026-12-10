@@ -36,6 +36,9 @@ adapters/claude/install.sh --target %4 --bind <워커 tailnet IP> --port 7797 \
   (2026-12-10 MBP: 창 재배치 후 `0:4`가 사라져 dispatch #1699가 계속 `relay-fail`).
 - 수신 secret은 `~/.config/tt-claude-adapter/secret`(0600). 없으면 설치기가 만들고 TT 에이전트
   secret으로 등록한다(PATCH `/agents/<agent>`) — 서버가 dispatch에 같은 값을 Bearer로 싣는다.
+  등록 표식(`secret.registered`)이 현재 값과 맞지 않으면 재실행 때 같은 값으로 다시 등록한다.
+- 최초 입력(C-u·본문·Enter)과 Enter 재전송은 상태 잠금 안에서, 키마다 직전에 예약 소유·사람
+  제어를 확인한다. 실제 claude 훅은 입력이 끝날 때까지 잠금에서 기다린다.
   상태 디렉터리 0700, 상태·로그 0600. 요청 Bearer는 저장하지 않는다.
 - pane 예약: 바쁨 확인과 예약이 한 잠금 안에서 이뤄지고, 수령 훅·미제출 판정·만료
   (`TT_ADAPTER_RESERVE_S`, 기본 ack 대기×2+5초)까지 다른 dispatch는 503.

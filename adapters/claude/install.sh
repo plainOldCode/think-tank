@@ -7,8 +7,9 @@
 # 1) 어댑터를 ~/.local/share/tt-claude-adapter/ 로 복사
 # 2) ~/.claude/settings.json 에 훅 등록(백업 후, 기존 hooks 보존·중복 등록 방지)
 #    훅은 지정 pane(TMUX_PANE)에서만 동작 — 같은 호스트의 다른 claude 세션은 무동작.
-# 3) 수신 secret(~/.config/tt-claude-adapter/secret, 0600) — 없으면 생성해 TT 에이전트에 등록
-#    (PATCH /agents/<agent>). 값은 화면·argv에 나오지 않는다. 어댑터는 secret 없으면 모두 거절.
+# 3) 수신 secret(~/.config/tt-claude-adapter/secret, 0600) — 없으면 생성, TT 에이전트 등록
+#    (PATCH /agents/<agent>)이 끝나지 않았으면 같은 값으로 재등록. 값은 화면·argv에 나오지 않는다.
+#    어댑터는 secret 없으면 모두 거절.
 # 4) launchd com.tt.claude-adapter 등록(--replace로 기존 수신기 라벨을 내리고 대체)
 set -euo pipefail
 TARGET="" BIND="127.0.0.1" PORT=7797 TTURL="" AGENT="claude-mbp" REPLACE=""
@@ -30,22 +31,8 @@ install -d -m 700 "$HOME/.local/state/tt-claude-adapter" "$HOME/.config/tt-claud
 cp "$SRC" "$DEST/tt_claude_adapter.py"
 
 SECRET="$HOME/.config/tt-claude-adapter/secret"
-"$PY" - "$SECRET" "$TTURL" "$AGENT" <<'EOF'
-import json, os, secrets, sys, urllib.request
-path, tt, agent = sys.argv[1:4]
-if os.path.exists(path) and open(path).read().strip():
-    os.chmod(path, 0o600)
-    print("secret: 기존 파일 유지")
-    sys.exit(0)
-fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-val = secrets.token_urlsafe(32)
-os.write(fd, (val + "\n").encode()); os.close(fd)
-req = urllib.request.Request("%s/agents/%s" % (tt.rstrip("/"), agent), method="PATCH",
-                             data=json.dumps({"secret": val}).encode(),
-                             headers={"content-type": "application/json"})
-with urllib.request.urlopen(req, timeout=10) as r:
-    print("secret: 생성·TT 등록 %s (HTTP %d)" % (agent, r.status))
-EOF
+# 값 유지·미완료 등록 재시도(등록 실패면 설치 중단 — 다시 실행하면 같은 값으로 재등록)
+"$PY" "$DEST/tt_claude_adapter.py" register-secret "$SECRET" "$TTURL" "$AGENT" || exit 1
 
 SETTINGS="$HOME/.claude/settings.json"
 [[ -f "$SETTINGS" ]] && cp "$SETTINGS" "$SETTINGS.bak-tt-adapter-$TS"
