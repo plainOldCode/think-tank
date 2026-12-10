@@ -310,6 +310,11 @@ def _dispatch_impl(issue_id, p, request, ctx, approves=None):
     TT 개선#1: 기수락 멱등키 / R4·R5: 재전달 단일 선점 경로 / TPRQ: 실패 카운터."""
     if not p.message.strip():
         raise HTTPException(422, "message 비어 있음")
+    _rm = service.reserved_marker_in(p.message)
+    if _rm:
+        # P34D 리뷰 16797: 첨부 표식은 서버 전용 — 사용자 입력에 있으면 게이트 판정 대상이
+        # 표식 앞에서 잘려 뒷부분(예: rm -rf)이 판정을 피한다.
+        raise HTTPException(422, f"message에 서버 예약 첨부 표식 {_rm} 사용 불가 — 문단 앞 빈 줄을 없애거나 다른 제목을 쓰세요")
     with ctx.con() as c:
         issue = service.get_issue(c, issue_id)
         if issue["state"] in ("done", "cancelled") or issue["archived"]:

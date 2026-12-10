@@ -340,7 +340,6 @@ def rule_submission_not_reviewable(issue, ctx):
 
 APPROVAL_MARK = "[tt-approval]"
 APPROVAL_DENIED = "승인 거부"
-APPROVAL_RELEASED = re.compile(r"dispatch#\d+ 승인 — 원 메시지 실행 시작")
 
 
 def _approval_window_h():
@@ -364,10 +363,13 @@ def rule_approval_denied(issue, ctx):
     if not denials:
         return []
     last = max(denials, key=lambda c: c.get("id") or 0)
-    if any((c.get("id") or 0) > (last.get("id") or 0)
-           and APPROVAL_RELEASED.search(c.get("body") or "") for c in cs):
-        return []
     t = parse_ts(last.get("ts"))
+    # 해소는 서버 상태로만(리뷰 16797): 거부 이후 서버가 암구호를 확인해 발행한 승인
+    # dispatch(approves_dispatch)가 있어야 한다. 코멘트 문구는 누구나 쓸 수 있어 근거가 아니다.
+    # 시각은 초 단위 — 같은 초면 선후를 알 수 없으므로 알림을 유지한다(안전 쪽).
+    if t is not None and any(d.get("approves_dispatch") and (parse_ts(d.get("ts")) or t) > t
+                             for d in issue.get("dispatches") or []):
+        return []
     if t is None or (ctx["now"] - t).total_seconds() >= _approval_window_h() * 3600:
         return []
     iid = issue["id"]
