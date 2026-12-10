@@ -123,6 +123,7 @@ try:
             sys.path.insert(0, _rp)
             break
     from server.verdicts import first_line_verdict as _first_line_verdict
+    from server.verdicts import verdict_of as _verdict_of
 except ImportError:  # 독립 실행(레포 없음) — server/verdicts.py와 동일 규칙 폴백(71NK)
     _VERDICT_RE = re.compile(r"review:\s*(approve|request-changes)\b", re.IGNORECASE)
 
@@ -130,6 +131,13 @@ except ImportError:  # 독립 실행(레포 없음) — server/verdicts.py와 �
         lines = (body or "").strip().splitlines()
         m = _VERDICT_RE.match(lines[0].strip()) if lines else None
         return m.group(1).lower() if m else None
+
+    _MACHINE_AUTHOR = re.compile(r"^(probe|tt-server|tt-embedding-daemon|board)$|^runner@")
+
+    def _verdict_of(author, body):  # server/verdicts.verdict_of와 동일 — 기계 author(러너 에코 등) 제외
+        if author and _MACHINE_AUTHOR.match(author.strip().lower()):
+            return None
+        return _first_line_verdict(body)
 
 
 def reviewer_calibration(events, window_start):
@@ -243,7 +251,7 @@ def per_agent(events, issues, window_start):
         pl = payload_of(e)
         if e.get("kind") == "issue.updated" and pl.get("state") == "review" and "completed_at" in (pl.get("fields") or []):
             row(a)["submissions"] += 1
-        elif e.get("kind") == "comment.added" and _first_line_verdict(pl.get("preview") or "") == "request-changes":
+        elif e.get("kind") == "comment.added" and _verdict_of(pl.get("author") or "", pl.get("preview") or "") == "request-changes":
             row(a)["rejections"] += 1
     out = []
     for r in sorted(rows.values(), key=lambda r: (-r["submissions"], r["agent"])):
@@ -496,7 +504,10 @@ def collect(base: str, state_file: str, window_start: datetime,
                          "non_human_approval_denied": iv_denied,
                          "note": "by_kind(CH9J): approval·human_review·note(사람 코멘트), decision_answer(L2 사람 응답), "
                                  "human_verify. blocked_entries는 자동/사람 구분 불가 proxy"},
-        "resubmit_reasons": resubmit_reasons(base, window_start, now),
+        # W098 고정 컷(max_seq·issues_file) 재현 모드에서는 라이브 서버 집계를 섞지 않는다(리뷰 16880)
+        "resubmit_reasons": resubmit_reasons(base, window_start, now) if (max_seq is None and not issues_file)
+        else {"reproducible": False,
+              "note": "고정 컷 재현 모드 — /rejections/summary는 라이브 집계라 컷과 일치하지 않아 생략"},
         "per_agent": per_agent(events, issues, window_start),
         "reviewers": reviewer_calibration(events, window_start),
     }

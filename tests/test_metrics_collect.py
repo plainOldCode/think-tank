@@ -287,3 +287,34 @@ def test_에이전트별_분모():
     assert per["codex-a"]["rejection_rate_pct"] == round(1 / 3 * 100, 1)
     assert per["claude-b"]["submissions"] == 1 and per["claude-b"]["rejections"] == 0
     assert "" not in per
+
+
+# ── CH9J 리뷰 반영(16880) ─────────────────────────────────────────────────
+
+def test_에이전트_분모는_러너_판정_에코를_세지_않는다():
+    issues = [{"id": "A", "assignee": "codex-a", "state": "review", "execution_attempt": 1}]
+    ev = [_sub("A", 60),
+          _cm("A", 50, "rev", "review: request-changes\nTT#A"),
+          _cm("A", 49, "runner@hostx", "review: request-changes\nTT#A (판정 복사)"),
+          _cm("A", 48, "tt-server", "review: request-changes\nTT#A")]
+    per = {r["agent"]: r for r in _run(ev, issues)["per_agent"]["rows"]}
+    assert per["codex-a"]["rejections"] == 1 and per["codex-a"]["rejection_rate_pct"] == 100.0
+
+
+def test_고정_컷_재현_모드는_라이브_사유를_섞지_않는다(tmp_path):
+    calls = []
+    snap = tmp_path / "issues.json"
+    snap.write_text("[]")
+
+    def fake_get(base, path):
+        calls.append(path)
+        if path.startswith("/events"):
+            return {"events": [_sub("A", 10)]}
+        return {"buckets": [{"bucket": "head", "count": 9}], "labels": [], "total": 9, "explicit": 0}
+    mc.get = fake_get
+    ws = NOW - timedelta(minutes=180)
+    for kw in ({"max_seq": 10**9}, {"issues_file": str(snap)}):
+        calls.clear()
+        rs = mc.collect("http://test", None, ws, **kw)["resubmit_reasons"]
+        assert rs.get("reproducible") is False and "buckets" not in rs
+        assert not any(p.startswith("/rejections") for p in calls)
