@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS stalls (
   stall_at TEXT NOT NULL,
   detected_at TEXT NOT NULL,
   notified_at TEXT,
+  notify_tried_at TEXT,
   resolved_at TEXT,
   last_seen_at TEXT NOT NULL,
   diagnosis TEXT NOT NULL DEFAULT '',
@@ -547,6 +548,32 @@ def notify_text(f):
             f"{f['elapsed_min']}분째)\n진단: {f['diagnosis']}\n권장:\n{cmds}")
 
 
+def _renotify_retry_s():
+    try:
+        return max(0.0, float(os.environ.get("TT_STALL_NOTIFY_RETRY_MIN", "10"))) * 60
+    except ValueError:
+        return 600.0
+
+
+def _needs_renotify(c, row, now):
+    """N5NX 리뷰 16739 — 열린 정체의 알림이 아무에게도 도착하지 않았으면 다시 보낸다.
+
+    notify 워커는 수신 성공과 무관하게 이벤트를 처리 완료로 마감하므로, 첫 감지 때
+    수신기가 없거나 모두 실패한 정체는 그대로 묻혔다. 조건: notified_at 없음 · 활성
+    notify_hook 수신기 있음 · 이 정체의 전송 대기 이벤트 없음 · (수신 시도 실패 기록이
+    있으면) 재시도 간격 경과. 수신기가 없어 시도조차 없었던 경우는 복구 즉시 보낸다.
+    한 번 도착하면(notified_at) 끝."""
+    if row.get("notified_at"):
+        return False
+    if not c.execute("SELECT 1 FROM agents WHERE enabled=1 AND notify_hook=1 LIMIT 1").fetchone():
+        return False
+    if c.execute("SELECT 1 FROM events WHERE kind='stall.detected' AND notified<>1 "
+                 "AND json_extract(payload, '$.stall_id')=? LIMIT 1", (row["id"],)).fetchone():
+        return False
+    tried = parse_ts(row.get("notify_tried_at"))
+    return not tried or (now - tried).total_seconds() >= _renotify_retry_s()
+
+
 def sweep(c, now=None):
     """판정 → stalls 테이블 동기화. 새 정체 = 행 추가 + stall.detected 이벤트(notify 대상)
     + 카드 코멘트, 사라진 정체 = resolved_at + stall.resolved 이벤트. 같은 키의 열린
@@ -560,9 +587,15 @@ def sweep(c, now=None):
     detected, resolved = [], []
     for key, f in found.items():
         if key in open_rows:
+            row = open_rows[key]
             c.execute("UPDATE stalls SET last_seen_at=?, diagnosis=?, commands=? WHERE id=?",
                       (ts, f["diagnosis"], json.dumps(f["commands"], ensure_ascii=False),
-                       open_rows[key]["id"]))
+                       row["id"]))
+            if f["notify"] and _needs_renotify(c, row, now):
+                log_event(c, "stall.detected", "issue", f["issue_id"],
+                          {"stall_id": row["id"], "key": key, "rule": f["rule"],
+                           "severity": f["severity"], "onset_at": f["onset_at"],
+                           "notify": f["notify"], "text": notify_text(f), "renotify": True})
             continue
         cur = c.execute(
             "INSERT INTO stalls (key, rule, issue_id, severity, onset_at, stall_at, detected_at, "

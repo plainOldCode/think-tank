@@ -360,6 +360,11 @@ def _notify_event(c, kind, entity_id, payload):
         if sent and payload.get("stall_id"):
             stalls.mark_notified(c, payload["stall_id"])
             c.commit()
+        elif rows and payload.get("stall_id"):
+            # 수신기는 있었으나 전부 실패 — sweep이 재시도 간격 뒤 다시 보낸다(N5NX 16739)
+            c.execute("UPDATE stalls SET notify_tried_at=? WHERE id=?",
+                      (stalls.fmt_ts(stalls.datetime.now(stalls.timezone.utc)), payload["stall_id"]))
+            c.commit()
     elif kind == "comment.added":
         body = payload.get("preview") or ""
         if "[release-ready]" not in body:

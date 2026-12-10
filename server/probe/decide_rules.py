@@ -457,12 +457,20 @@ def _decide_evidence_rejected(ctx):
         edt = _iso(_comment_ts(ec)) if ec else None
         if not edt:
             continue
-        if (datetime.fromisoformat(now) - edt).total_seconds() \
+        # N5NX 리뷰 16739: 독려는 회차당 1회지만 같은 회차 재실패(독려 뒤 새 done 거부)는
+        # 새 제출물이다 — 독려 뒤 작업자 활동이 승격을 영구히 막지 않게, 타이머·활동
+        # 판정 기준을 최신 거부 시점으로 옮긴다(제출물 단위 정체와 같은 단위).
+        base = max((x for x in cs if x.get("author") == "tt-server"
+                    and "done 증거 없음" in (x.get("body") or "")
+                    and _comment_after(x, edt, ec.get("id") or 0)),
+                   key=lambda x: (_comment_ts(x), x.get("id") or 0), default=ec)
+        bdt = _iso(_comment_ts(base)) or edt
+        if (datetime.fromisoformat(now) - bdt).total_seconds() \
                 <= _relay_timer_s(i.get("assignee") or "", agents):
             continue
         if any((x.get("author") or "") not in _RELAY_OBSERVERS
                and not str(x.get("author") or "").startswith("runner")
-               and _comment_after(x, edt, ec.get("id") or 0) for x in cs):
+               and _comment_after(x, bdt, base.get("id") or 0) for x in cs):
             continue  # 응답·활동 중
         _escalate(actions, i, "evidence_rejected", i["id"], 0)
 
