@@ -555,6 +555,15 @@ def _renotify_retry_s():
         return 600.0
 
 
+def _claim_stale_s():
+    """notify 선점(notified=2)이 이 시간 넘게 마감되지 않으면 전송 직전 종료로 본다.
+    정상 전송은 수신기당 HTTP 타임아웃 안에 끝난다(기본 10분 — 느린 전송 중복 억제)."""
+    try:
+        return max(0.0, float(os.environ.get("TT_STALL_NOTIFY_CLAIM_STALE_MIN", "10"))) * 60
+    except ValueError:
+        return 600.0
+
+
 def _needs_renotify(c, row, now):
     """N5NX 리뷰 16739 — 열린 정체의 알림이 아무에게도 도착하지 않았으면 다시 보낸다.
 
@@ -562,16 +571,30 @@ def _needs_renotify(c, row, now):
     수신기가 없거나 모두 실패한 정체는 그대로 묻혔다. 조건: notified_at 없음 · 활성
     notify_hook 수신기 있음 · 이 정체의 전송 대기 이벤트 없음 · (수신 시도 실패 기록이
     있으면) 재시도 간격 경과. 수신기가 없어 시도조차 없었던 경우는 복구 즉시 보낸다.
-    한 번 도착하면(notified_at) 끝."""
+    한 번 도착하면(notified_at) 끝.
+
+    전송 대기 판정(16764): notified=0은 대기, notified=2는 선점 시각(claimed_at)이
+    TT_STALL_NOTIFY_CLAIM_STALE_MIN 안이면 전송 중, 넘었거나 시각이 없으면 워커가 전송
+    직전에 죽은 버려진 선점이다 — 재발행하면서 조건부로 퇴역시킨다."""
     if row.get("notified_at"):
         return False
     if not c.execute("SELECT 1 FROM agents WHERE enabled=1 AND notify_hook=1 LIMIT 1").fetchone():
         return False
-    if c.execute("SELECT 1 FROM events WHERE kind='stall.detected' AND notified<>1 "
-                 "AND json_extract(payload, '$.stall_id')=? LIMIT 1", (row["id"],)).fetchone():
-        return False
+    stale = []
+    for e in c.execute("SELECT seq, notified, claimed_at FROM events WHERE kind='stall.detected' "
+                       "AND notified<>1 AND json_extract(payload, '$.stall_id')=?", (row["id"],)):
+        if e["notified"] == 0:
+            return False                                   # 워커가 곧 가져간다
+        claimed = parse_ts(e["claimed_at"])
+        if claimed and (now - claimed).total_seconds() < _claim_stale_s():
+            return False                                   # 전송 중 — 중복 억제
+        stale.append(e["seq"])                             # 선점 후 종료(16764) — 회수 대상
     tried = parse_ts(row.get("notify_tried_at"))
-    return not tried or (now - tried).total_seconds() >= _renotify_retry_s()
+    if tried and (now - tried).total_seconds() < _renotify_retry_s():
+        return False
+    for seq in stale:                                      # 버려진 선점 퇴역(조건부 — 경합 안전)
+        c.execute("UPDATE events SET notified=1 WHERE seq=? AND notified=2", (seq,))
+    return True
 
 
 def sweep(c, now=None):

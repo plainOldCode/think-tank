@@ -182,6 +182,10 @@ def connect(path):
         con.execute("ALTER TABLE stalls ADD COLUMN notify_tried_at TEXT")
     except sqlite3.OperationalError:
         pass
+    try:  # N5NX 리뷰 16764: notify 선점 시각 — 전송 직전 종료로 버려진 선점 판별
+        con.execute("ALTER TABLE events ADD COLUMN claimed_at TEXT")
+    except sqlite3.OperationalError:
+        pass
     for col in ("acceptance TEXT NOT NULL DEFAULT ''",  # TT 개선#3a: 완료 기준
                 "archived INTEGER NOT NULL DEFAULT 0",
                 "lease_by TEXT NOT NULL DEFAULT ''",

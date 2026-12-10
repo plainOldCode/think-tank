@@ -225,3 +225,102 @@ def test_probe_같은_회차_재실패는_그_시점부터_타이머를_다시_�
     card2 = _card(*card["comments"][2:], {"author": "codex", "id": 15,
                                           "ts": "2026-10-11T16:00:00+0900", "body": "다시 보는 중"})
     assert not _nh(card2)
+
+
+# ---------- 리뷰 반려(16764) — 전송 직전 워커 종료로 남은 선점(notified=2) ----------
+
+def _db(client):
+    import sqlite3
+    con = sqlite3.connect(client.app.state.db_path)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _abandon_claim(client, stall_id, claimed_at):
+    """워커가 선점(0→2)을 커밋한 뒤 전송 전에 죽은 상태를 DB에 재현한다."""
+    con = _db(client)
+    seq = con.execute("SELECT max(seq) FROM events WHERE kind='stall.detected' "
+                      "AND json_extract(payload,'$.stall_id')=?", (stall_id,)).fetchone()[0]
+    con.execute("UPDATE events SET notified=2, claimed_at=? WHERE seq=?", (claimed_at, seq))
+    con.commit()
+    con.close()
+    return seq
+
+
+def _crashed_card(client):
+    issue = _submit(client, _claimed(client), "failed")
+    sweep(client)                                        # 수신기 없음 — 시도 없이 마감
+    _pending_stall_events(client)
+    row = _stall_row(client, issue["id"])
+    assert row and not row["notified_at"]
+    return issue, row
+
+
+def test_선점_후_종료된_전송은_재시작_뒤_회수되어_한_번_전달된다(client, hook_server):
+    issue, row = _crashed_card(client)
+    seq = _abandon_claim(client, row["id"], "2026-01-01 00:00:00")   # 오래된 선점
+    client.post("/agents", json={"name": "hermes", "base_url": hook_server,
+                                 "receive_mode": "hook", "notify_hook": True})
+    Hook.received.clear()
+    sweep(client)
+    row = _settle(client, issue["id"], lambda r: r and r["notified_at"])
+    assert row["notified_at"]
+    got = [p for h, p in Hook.received if p.get("kind") == "stall" and p.get("rule") == RULE]
+    assert len(got) == 1
+    con = _db(client)
+    assert con.execute("SELECT notified FROM events WHERE seq=?", (seq,)).fetchone()[0] == 1  # 회수
+    con.close()
+    Hook.received.clear()
+    for _ in range(3):
+        sweep(client)
+    time.sleep(0.5)
+    assert not [p for h, p in Hook.received if p.get("kind") == "stall"]
+
+
+def test_최근_선점은_전송_중으로_보고_중복_발행하지_않는다(client, hook_server):
+    from stalls import fmt_ts
+    from datetime import datetime, timezone
+    issue, row = _crashed_card(client)
+    _abandon_claim(client, row["id"], fmt_ts(datetime.now(timezone.utc)))   # 방금 선점(전송 중)
+    client.post("/agents", json={"name": "hermes", "base_url": hook_server,
+                                 "receive_mode": "hook", "notify_hook": True})
+    Hook.received.clear()
+    for _ in range(3):
+        sweep(client)
+    time.sleep(0.5)
+    assert not [p for h, p in Hook.received if p.get("kind") == "stall"]
+    assert not _stall_row(client, issue["id"])["notified_at"]
+
+
+def test_notify_워커는_선점_시각을_기록한다(client, hook_server):
+    client.post("/agents", json={"name": "hermes", "base_url": hook_server,
+                                 "receive_mode": "hook", "notify_hook": True})
+    issue = _submit(client, _claimed(client), "failed")
+    sweep(client)
+    _settle(client, issue["id"], lambda r: r and r["notified_at"])
+    con = _db(client)
+    r = con.execute("SELECT notified, claimed_at FROM events WHERE kind='stall.detected' "
+                    "ORDER BY seq DESC LIMIT 1").fetchone()
+    con.close()
+    assert r["notified"] == 1 and r["claimed_at"]
+
+
+def test_재시작한_서버에서도_버려진_선점이_회수되어_전달된다(tmp_path, hook_server):
+    """앱(=notify 워커) 종료 → 같은 DB로 재기동 → sweep — 리뷰어 재현 순서."""
+    from fastapi.testclient import TestClient
+    from conftest import create_app
+    db = str(tmp_path / "restart.db")
+    with TestClient(create_app(db)) as c1:
+        issue, row = _crashed_card(c1)
+        _abandon_claim(c1, row["id"], "2026-01-01 00:00:00")
+        c1.post("/agents", json={"name": "hermes", "base_url": hook_server,
+                                 "receive_mode": "hook", "notify_hook": True})
+    Hook.received.clear()
+    with TestClient(create_app(db)) as c2:                 # 재시작
+        for _ in range(3):
+            sweep(c2)
+        row = _settle(c2, issue["id"], lambda r: r and r["notified_at"])
+        assert row["notified_at"]
+        time.sleep(0.3)
+        got = [p for h, p in Hook.received if p.get("kind") == "stall" and p.get("rule") == RULE]
+        assert len(got) == 1                               # 세 번 sweep해도 한 번

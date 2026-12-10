@@ -308,8 +308,8 @@ def notify_loop(db_path, entry, interval=0.3):
                                    "WHERE notified=0 ORDER BY seq LIMIT ?", (200,)).fetchall()
                 for r in rows:
                     # 선점 CAS — 같은 행을 두 워커가 잡지 못한다
-                    cur = con.execute("UPDATE events SET notified=2 WHERE seq=? AND notified=0",
-                                      (r["seq"],))
+                    cur = con.execute("UPDATE events SET notified=2, claimed_at=? "
+                                      "WHERE seq=? AND notified=0", (dbmod.now(), r["seq"]))
                     con.commit()
                     if cur.rowcount != 1:
                         continue  # 남이 이미 전송 중
