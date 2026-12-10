@@ -205,15 +205,22 @@ def _run_tty(args, env, answer):
         if proc.poll() is not None:
             break
     os.write(master, answer.encode() + b"\n")
+    # 입력 이후 tty 출력(에코 여부)을 자식이 끝날 때까지 계속 읽는다 — 실제 터미널처럼.
+    # macOS는 stty/read -s의 터미널 복원(tcsetattr TCSADRAIN)이 출력이 읽힐 때까지
+    # 기다리므로, 읽지 않고 communicate부터 하면 자식이 영원히 멈춘다(리뷰 16758).
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.1)
+        chunk = b""
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                chunk = b""
+            seen += chunk
+        if not chunk and proc.poll() is not None:
+            break
     out, err = proc.communicate(timeout=15)
-    while select.select([master], [], [], 0.1)[0]:  # 입력 이후 tty 출력(에코 여부) 수집
-        try:
-            chunk = os.read(master, 4096)
-        except OSError:
-            break
-        if not chunk:
-            break
-        seen += chunk
     os.close(master)
     return proc.returncode, out.decode(), err.decode(), seen.decode(errors="replace")
 
