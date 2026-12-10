@@ -83,6 +83,23 @@ def _pick(core, issue, agents, busy, rmap, fallback):
     return target
 
 
+def _kept_reviewer(core, issue, agents, busy, now):
+    """8DEP — 같은 회차 재제출로 유지된 직전 리뷰어. 새 제출물의 첫 리뷰는 그에게 먼저.
+
+    등록·활성(스냅샷 해석 가능)·한가함·이 카드에서 최근 전달 실패 아님·리뷰 자격을
+    모두 만족할 때만. 아니면 None — 라우팅(_pick)이 고른다."""
+    kept = issue.get("reviewer")
+    if not kept:
+        return None
+    name = core._resolve_agent(kept, agents)
+    avoid = set(busy or ()) | set(issue.get("unreachable_agents") or ())
+    if not name or name in avoid:
+        return None
+    if not core.policy.review_eligible(issue, now=now, agent=name)[0]:
+        return None
+    return name
+
+
 def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
          discovered=None, patch_ids=None, rmap=None, fallback=None):
     """No gh dependency. Only the stored submission and its TT verdict authorize done."""
@@ -187,7 +204,8 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
             if marked(issue, notice):
                 return []
             return [{**common, "action": "tt-review-stalled", "marker": notice}]
-    target = _pick(core, issue, agents, busy, rmap, fallback)
+    target = None if previous else _kept_reviewer(core, issue, agents, busy, now)
+    target = target or _pick(core, issue, agents, busy, rmap, fallback)
     if not target:
         return []
     if not core.policy.review_eligible(issue, now=now, agent=target)[0]:
@@ -409,10 +427,9 @@ def _exec_review_or_fix(core, url, act, cur, decision):
             return
         message = _review_dispatch_message(act, target, repo=_review_repo(core, url, cur))
     else:
-        if cur.get("reviewer"):
-            core.api(url, f"/issues/{iid}", "PATCH", {
-                "reviewer": "", "expected_version": cur["version"],
-            })
+        # 8DEP 리뷰 16744: 수정 발령이 reviewer를 지우면 같은 회차 재제출 뒤 직전 리뷰어의
+        # 새 subject 판정이 바인딩되지 않는다(verify 409). 수정 대기 중 중복 발령은
+        # fix 마커가, 지난 판정 재사용은 review_subject 바인딩이 막는다.
         message = _fix_dispatch_message(core, url, cur, act)
     # Re-read at the dispatch boundary, not just at the planning boundary.
     fresh = core.api(url, f"/issues/{iid}")
