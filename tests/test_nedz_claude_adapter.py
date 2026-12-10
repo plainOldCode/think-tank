@@ -45,6 +45,9 @@ def env(tmp_path, monkeypatch):
                     "if [[ \"$1\" == capture-pane ]]; then echo '> '; fi\n")
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     TT.posts = []
+    secret = tmp_path / "secret"
+    secret.write_text("s3\n")
+    secret.chmod(0o600)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), TT)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     for k, v in {"TT_ADAPTER_TMUX": str(fake), "TT_ADAPTER_TARGET": "0:3",
@@ -52,7 +55,8 @@ def env(tmp_path, monkeypatch):
                  "TT_URL": f"http://127.0.0.1:{srv.server_address[1]}",
                  "TT_ADAPTER_PORT": "0", "TT_ADAPTER_AGENT": "claude-mbp",
                  "TT_ADAPTER_ACK_WAIT_S": "0.6", "TT_ADAPTER_ENTER_DELAY_S": "0",
-                 "TT_ADAPTER_BUSY_WAIT_S": "0.3"}.items():
+                 "TT_ADAPTER_BUSY_WAIT_S": "0.3",
+                 "TT_ADAPTER_SECRET_FILE": str(secret)}.items():
         monkeypatch.setenv(k, v)
     spec = importlib.util.spec_from_file_location("tt_claude_adapter", SRC)
     mod = importlib.util.module_from_spec(spec)
@@ -235,3 +239,87 @@ def test_훅이_아직_연결되지_않았으면_기존처럼_running을_보고�
     time.sleep(1.8)                                      # ack 대기(0.6s×2)보다 길게
     assert not _progress("failed")
     assert sum(1 for l in calls.read_text().splitlines() if l == "send-keys -t 0:3 Enter") == 1
+
+
+
+# ── 리뷰 16800 반영 ────────────────────────────────────────────
+
+def _sends(calls):
+    return [l for l in calls.read_text().splitlines() if l.startswith("send-keys")] if calls.exists() else []
+
+
+def test_비밀값이_틀린_요청은_키_입력_전에_401로_거절한다(env):
+    mod, url, calls = env
+    for auth in ("Bearer wrong", "", "s3"):
+        code, body = _deliver(url, auth=auth)
+        assert code == 401, (auth, body)
+    assert not _sends(calls)
+    assert not read_jobs(mod)
+
+
+def read_jobs(mod):
+    return mod.read_state()["jobs"]
+
+
+def test_비밀값_파일이_없으면_모든_dispatch를_거절한다_fail_closed(env, tmp_path, monkeypatch):
+    mod, url, calls = env
+    monkeypatch.setattr(mod, "SECRET_FILE", str(tmp_path / "absent"))
+    code, body = _deliver(url)
+    assert code == 503 and "secret" in body["error"]
+    assert not _sends(calls)
+
+
+def test_수령_전_두번째_dispatch는_pane을_예약한_첫_작업_때문에_503이고_입력은_1회다(env):
+    mod, url, calls = env
+    assert _deliver(url, did=21)[0] == 200
+    code, body = _deliver(url, did=22)
+    assert code == 503 and body["error"] == "claude busy"
+    assert sum("-l [job:" in l for l in _sends(calls)) == 1
+    mod.on_hook({"hook_event_name": "UserPromptSubmit", "prompt": "[job:21] x"}, pane=PANE)
+    mod.on_hook({"hook_event_name": "Stop"}, pane=PANE)
+    assert _deliver(url, did=23)[0] == 200                    # 수령·완료 후에는 다시 받는다
+
+
+def test_동시_dispatch도_하나만_주입된다(env):
+    mod, url, calls = env
+    out = []
+    ts = [threading.Thread(target=lambda d=d: out.append(_deliver(url, did=d)[0])) for d in (31, 32, 33)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted(out) == [200, 503, 503]
+    assert sum("-l [job:" in l for l in _sends(calls)) == 1
+
+
+def test_사람이_입력하면_Enter_재전송을_하지_않고_작업을_취소_보고한다(env):
+    mod, url, calls = env
+    assert _deliver(url, did=41)[0] == 200
+    mod.on_hook({"hook_event_name": "UserPromptSubmit", "prompt": "사람이 직접 입력"}, pane=PANE)
+    time.sleep(1.8)                                           # ack 대기(0.6s×2)보다 길게
+    assert sum(l == "send-keys -t 0:3 Enter" for l in _sends(calls)) == 1
+    failed = _progress("failed")
+    assert len(failed) == 1 and "사람" in failed[0]["comment"]
+
+
+def test_예약이_만료되면_다시_받는다(env, monkeypatch):
+    mod, url, calls = env
+    monkeypatch.setenv("TT_ADAPTER_RESERVE_S", "0.2")
+    with mod.state() as st:
+        st["reserved"] = {"did": "99", "until": mod.now() - 1}
+    assert _deliver(url, did=51)[0] == 200
+
+
+def test_상태_파일은_0600_디렉터리는_0700이고_Bearer를_저장하지_않는다(env):
+    mod, url, calls = env
+    old = os.umask(0o022)
+    try:
+        os.chmod(mod.STATE_DIR, 0o755)
+        assert _deliver(url, did=61)[0] == 200
+        mod.on_hook({"hook_event_name": "UserPromptSubmit", "prompt": "[job:61] x"}, pane=PANE)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(mod.STATE_DIR).st_mode) == 0o700
+    for f in os.listdir(mod.STATE_DIR):
+        assert stat.S_IMODE(os.stat(os.path.join(mod.STATE_DIR, f)).st_mode) == 0o600, f
+    assert "s3" not in open(mod.STATE).read()
+    auth = [h for p, h, b in TT.posts if b.get("state") == "running"][0]
+    assert auth.get("Authorization") == "Bearer s3"          # 보고는 비밀값 파일에서

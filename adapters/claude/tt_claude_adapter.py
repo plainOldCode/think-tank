@@ -22,9 +22,16 @@
            (생존 판정 KQJR — pane 무음이 아니라 에이전트 이벤트).
 
 서버 계약 재사용: POST /issues/{id}/dispatches/{did}/progress {state, machine, session, ts,
-comment}. 인증은 deliver()가 보낸 Bearer를 그대로 되돌려 쓴다(빈 secret 에이전트는 생략).
+comment}. 인증(리뷰 16800): 수신은 TT_ADAPTER_SECRET_FILE(0600, TT 에이전트 등록 secret과 같은 값)
+과 Bearer를 비교해 키 입력 전에 거절하고, 파일이 없으면 모든 dispatch를 거절한다(fail-closed).
+보고도 같은 파일 값으로 인증한다 — 요청의 Bearer를 상태 파일에 저장하지 않는다.
+
+pane 예약(리뷰 16800): 바쁨·사람 제어 확인과 예약을 한 잠금 안에서 하고, 예약은 수령 훅
+(ack)·미제출 판정·만료(TT_ADAPTER_RESERVE_S)까지 유지한다 — 수령 전 두 번째 입력 없음.
+Enter 재전송은 직전에 예약 소유와 사람 제어를 다시 확인하고, 사람이 끼어들면 취소 보고한다.
 """
 import fcntl
+import hmac
 import json
 import os
 import re
@@ -45,6 +52,8 @@ MACHINE = os.environ.get("TT_ADAPTER_MACHINE", os.uname().nodename)
 AGENT = os.environ.get("TT_ADAPTER_AGENT", "claude-mbp")
 STATE_DIR = os.path.expanduser(os.environ.get("TT_ADAPTER_STATE_DIR", "~/.local/state/tt-claude-adapter"))
 STATE = os.path.join(STATE_DIR, "state.json")
+SECRET_FILE = os.path.expanduser(os.environ.get("TT_ADAPTER_SECRET_FILE",
+                                                "~/.config/tt-claude-adapter/secret"))
 LOG = os.path.join(STATE_DIR, "adapter.log")
 JOB_RE = re.compile(r"\[job:(\d+)\]")
 BUSY_HINTS = ("esc to interrupt", "Enter to select")
@@ -65,27 +74,53 @@ def iso(t=None):
     return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t or now()))
 
 
+def _private_dir():
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+
+
+def _open_private(path, mode):
+    """0600으로 열기(기존 파일도 0600으로 맞춘다)."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, mode)
+
+
 def log(msg):
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(LOG, "a") as f:
+        _private_dir()
+        with _open_private(LOG, "a") as f:
             f.write(time.strftime("%F %T ") + msg + "\n")
     except OSError:
         pass
+
+
+def read_secret():
+    try:
+        with open(SECRET_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def bearer():
+    sec = read_secret()
+    return "Bearer " + sec if sec else ""
 
 
 # ── 상태 ────────────────────────────────────────────────────────────────────
 
 EMPTY = {"jobs": {}, "current": None, "busy": False, "last_hook_at": None,
          "last_hook": None, "human_until": 0, "hooks_seen": 0, "waiting": None,
-         "pane_id": None, "config": {}}
+         "pane_id": None, "config": {}, "reserved": None}
 
 
 @contextmanager
 def state():
     """상태 파일을 잠그고 읽어 dict를 내준다 — 블록 종료 시 원자 저장."""
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with open(STATE + ".lock", "a+") as lk:
+    _private_dir()
+    with _open_private(STATE + ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         try:
             with open(STATE) as f:
@@ -94,7 +129,7 @@ def state():
             st = json.loads(json.dumps(EMPTY))
         yield st
         tmp = STATE + ".tmp"
-        with open(tmp, "w") as f:
+        with _open_private(tmp, "w") as f:
             json.dump(st, f, ensure_ascii=False)
         os.replace(tmp, STATE)
 
@@ -138,12 +173,13 @@ def send_enter():
 
 # ── TT ──────────────────────────────────────────────────────────────────────
 
-def progress(issue_id, did, state_name, auth="", comment=None):
+def progress(issue_id, did, state_name, comment=None):
     body = {"state": state_name, "machine": MACHINE, "session": "%s@%s" % (AGENT, TARGET),
             "ts": iso()}
     if comment:
         body.update(comment=comment[:4000], author="adapter:%s" % AGENT)
     headers = {"content-type": "application/json", "x-tt-dispatch": str(did)}
+    auth = bearer()
     if auth:
         headers["authorization"] = auth
     req = urllib.request.Request("%s/issues/%s/dispatches/%s/progress" % (TT.rstrip("/"), issue_id, did),
@@ -170,32 +206,59 @@ def busy(st):
     return pane_text_busy()  # 훅 미연결(설치 전) — 기존 휴리스틱으로 보조
 
 
+def reserved_by_other(st, did=None):
+    r = st.get("reserved") or {}
+    return bool(r) and r.get("until", 0) > now() and r.get("did") != (str(did) if did else None)
+
+
+def owns(st, did):
+    r = st.get("reserved") or {}
+    return r.get("did") == str(did)
+
+
+def _cancel(did, why, comment):
+    """예약 해제 + 미수령 job 실패 보고(서버가 재발령)."""
+    with state() as st:
+        job = st["jobs"].get(str(did)) or {}
+        if job.get("acked_at"):
+            return False
+        job["lost_at"] = now()
+        if owns(st, did):
+            st["reserved"] = None
+    log("%s #%s" % (why, did))
+    progress(job.get("issue_id"), did, "failed", comment=comment)
+    return True
+
+
 def watch_ack(did):
-    """응답 뒤 수령 확인 대기 — 없으면 Enter 1회 재전송, 그래도 없으면 미제출 보고."""
+    """응답 뒤 수령 확인 대기 — 없으면 Enter 1회 재전송, 그래도 없으면 미제출 보고.
+    키를 보내기 직전마다 예약 소유·사람 제어를 확인한다(사람이 끼어들면 취소)."""
     wait = _f("TT_ADAPTER_ACK_WAIT_S", 8)
     for attempt in ("first", "enter-retry"):
         deadline = now() + wait
         while now() < deadline:
-            job = read_state()["jobs"].get(str(did)) or {}
-            if job.get("acked_at"):
+            st = read_state()
+            if (st["jobs"].get(str(did)) or {}).get("acked_at"):
                 return "acked"
+            if human_in_control(st) or not owns(st, did):
+                _cancel(did, "HUMAN-CANCEL", "adapter:%s dispatch#%s 취소 — 수령 전에 사람이 입력해 "
+                        "pane 소유권이 사람에게 넘어감(자동 키 입력 중단). 서버 재발령 필요." % (AGENT, did))
+                return "cancelled"
             time.sleep(0.2)
         if attempt == "first":
-            log("ENTER-RETRY #%s — %.0fs 동안 수령 훅 없음, Enter 재전송" % (did, wait))
-            try:
-                send_enter()
-            except Exception as e:  # noqa: BLE001
-                log("enter-retry-fail #%s: %s" % (did, e))
-    with state() as st:
-        job = st["jobs"].get(str(did)) or {}
-        if job.get("acked_at"):
-            return "acked"
-        job["lost_at"] = now()
-    log("ENTER-LOST #%s — 재전송 뒤에도 수령 훅 없음(미제출)" % did)
-    progress(job.get("issue_id"), did, "failed", job.get("auth", ""),
-             comment="adapter:%s dispatch#%s 미제출 — 입력 후 수령 훅(UserPromptSubmit) 없음, "
-                     "Enter 재전송 후에도 없음. 서버 재발령 필요." % (AGENT, did))
-    return "lost"
+            with state() as st:
+                ok = owns(st, did) and not human_in_control(st) and \
+                    not (st["jobs"].get(str(did)) or {}).get("acked_at")
+                if ok:
+                    log("ENTER-RETRY #%s — %.0fs 동안 수령 훅 없음, Enter 재전송" % (did, wait))
+                    try:
+                        send_enter()   # 잠금 안에서 — 확인과 키 입력 사이에 소유권이 바뀌지 않게
+                    except Exception as e:  # noqa: BLE001
+                        log("enter-retry-fail #%s: %s" % (did, e))
+    if _cancel(did, "ENTER-LOST", "adapter:%s dispatch#%s 미제출 — 입력 후 수령 훅(UserPromptSubmit) 없음, "
+               "Enter 재전송 후에도 없음. 서버 재발령 필요." % (AGENT, did)):
+        return "lost"
+    return "acked"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -228,34 +291,48 @@ class Handler(BaseHTTPRequestHandler):
         did, iid, msg = p.get("dispatch_id"), p.get("issue_id"), p.get("message") or ""
         if not did or not iid or not msg:
             return self._json(422, {"error": "dispatch_id/issue_id/message 필수"})
+        sec = read_secret()
+        if not sec:
+            log("REJECT #%s — secret 미설정(%s), fail-closed" % (did, SECRET_FILE))
+            return self._json(503, {"error": "adapter secret not configured"})
+        got = self.headers.get("authorization") or ""
+        if not hmac.compare_digest(got.encode(), ("Bearer " + sec).encode()):
+            log("REJECT 401 #%s from %s" % (did, self.client_address[0]))
+            return self._json(401, {"error": "bad secret"})
         if "dry=1" in self.path:
             return self._json(200, {"context": "dry-run", "would_relay": True})
-        auth = self.headers.get("authorization") or ""
         wait_s = _f("TT_ADAPTER_BUSY_WAIT_S", 5)
         deadline = now() + wait_s
+        hooks = bool(read_state().get("hooks_seen"))
+        pane_busy = (lambda: False) if hooks else pane_text_busy
         while True:
-            st = read_state()
-            if human_in_control(st):
-                log("HUMAN #%s %s — 사람 입력 중, 503" % (did, iid))
-                return self._json(503, {"error": "human-in-control",
-                                        "until": iso(st["human_until"])})
-            if not busy(st):
-                break
+            pb = pane_busy()                     # tmux 조회는 잠금 밖에서
+            with state() as st:
+                if human_in_control(st):
+                    log("HUMAN #%s %s — 사람 입력 중, 503" % (did, iid))
+                    return self._json(503, {"error": "human-in-control",
+                                            "until": iso(st["human_until"])})
+                free = not reserved_by_other(st) and not (st.get("busy") if hooks else pb)
+                if free:
+                    # 확인과 예약을 한 잠금 안에서 — 동시 요청은 하나만 통과
+                    reserve_s = _f("TT_ADAPTER_RESERVE_S", 2 * _f("TT_ADAPTER_ACK_WAIT_S", 8) + 5)
+                    st["reserved"] = {"did": str(did), "until": now() + reserve_s}
+                    st["jobs"][str(did)] = {"issue_id": iid, "sent_at": now()}
+                    for k in sorted(st["jobs"], key=lambda k: st["jobs"][k].get("sent_at") or 0)[:-50]:
+                        st["jobs"].pop(k, None)
+                    break
             if now() >= deadline:
                 log("busy #%s %s — 503" % (did, iid))
                 return self._json(503, {"error": "claude busy"})
-            time.sleep(0.5)
-        with state() as st:
-            st["jobs"][str(did)] = {"issue_id": iid, "sent_at": now(), "auth": auth}
-            # 오래된 job 정리(마지막 50개)
-            for k in sorted(st["jobs"], key=lambda k: st["jobs"][k].get("sent_at") or 0)[:-50]:
-                st["jobs"].pop(k, None)
+            time.sleep(0.2)
         try:
             send_prompt("[job:%s] %s" % (did, msg))
         except Exception as e:  # noqa: BLE001
             log("relay-fail #%s: %s" % (did, e))
             with state() as st:
                 st["jobs"].pop(str(did), None)
+                if owns(st, did):
+                    st["reserved"] = None
             return self._json(500, {"error": "tmux relay failed"})
         log("relayed #%s %s -> %s (%dB)" % (did, iid, TARGET, len(msg)))
         if read_state().get("hooks_seen"):
@@ -264,7 +341,7 @@ class Handler(BaseHTTPRequestHandler):
             # 훅 미연결(설치 직후 claude 미재시작) — 수령 판정 불가. 기존 수신기와 같이
             # 입력 직후 running을 보고하고, 미제출 오판(failed)은 하지 않는다.
             log("NO-HOOKS #%s — 훅 미연결, 입력 직후 running(기존 방식)" % did)
-            progress(iid, did, "running", auth)
+            progress(iid, did, "running")
         return self._json(200, {"context": "%s@%s" % (AGENT, TARGET)})
 
     def log_message(self, *a):
@@ -284,7 +361,7 @@ def serve():
         st["pane_id"] = pid
         # 훅은 claude 프로세스 환경에서 돈다 — 수신기 설정을 상태로 넘겨준다
         st["config"] = {"tt": TT, "target": TARGET, "agent": AGENT, "machine": MACHINE,
-                        "tmux": TMUX}
+                        "tmux": TMUX, "secret_file": SECRET_FILE}
     log("listening %s:%d target=%s pane=%s" % (BIND, PORT, TARGET, pid))
     srv.serve_forever()
 
@@ -345,12 +422,15 @@ def on_hook(ev, pane=None):
                 j["acked_at"] = now()
                 st["current"] = did
                 st["human_until"] = 0
-                post = (j["issue_id"], did, "running", j.get("auth", ""), None)
+                if owns(st, did):
+                    st["reserved"] = None        # 수령 확인 — 이후 바쁨은 훅 busy가 담당
+                post = (j["issue_id"], did, "running", None)
                 action = "ack:%s" % did
             else:
                 hold = _f("TT_ADAPTER_HUMAN_HOLD_S", 1800)
                 st["human_until"] = now() + hold
                 st["current"] = None
+                st["reserved"] = None            # 소유권이 사람에게 — 대기 중 watcher는 취소
                 action = "human"
         elif name == "Stop":
             st["busy"] = False
@@ -358,7 +438,7 @@ def on_hook(ev, pane=None):
             if job and not job.get("finished_at"):
                 job["finished_at"] = now()
                 text = last_assistant_text(ev).strip()
-                post = (job["issue_id"], cur, "finished", job.get("auth", ""),
+                post = (job["issue_id"], cur, "finished",
                         "adapter:%s dispatch#%s 완료(Stop 훅)\n\n%s" % (AGENT, cur, text[:3000] or "(응답 본문 없음)"))
                 action = "finished:%s" % cur
             st["current"] = None
@@ -368,24 +448,25 @@ def on_hook(ev, pane=None):
                              "message": (ev.get("message") or "")[:500]}
             action = "waiting"
             if job:
-                post = (job["issue_id"], cur, "running", job.get("auth", ""), None)
+                post = (job["issue_id"], cur, "running", None)
         elif job:
             # PreToolUse/PostToolUse/PreCompact 등 — 진행 중 job의 생존 신호(KQJR)
             last = job.get("hb_at") or 0
             if now() - last >= _f("TT_ADAPTER_HEARTBEAT_S", 60):
                 job["hb_at"] = now()
-                post = (job["issue_id"], cur, "running", job.get("auth", ""), None)
+                post = (job["issue_id"], cur, "running", None)
                 action = "heartbeat:%s" % cur
     if post:
-        progress(*post[:4], comment=post[4])
+        progress(*post[:3], comment=post[3])
     log("hook %s -> %s" % (name, action))
     return action
 
 
 def adopt_config():
     """훅 프로세스: 환경변수로 주지 않은 설정은 수신기가 상태에 남긴 값을 쓴다."""
-    global TT, TARGET, AGENT, MACHINE, TMUX
+    global TT, TARGET, AGENT, MACHINE, TMUX, SECRET_FILE
     cfg = read_state().get("config") or {}
+    SECRET_FILE = os.environ.get("TT_ADAPTER_SECRET_FILE") or cfg.get("secret_file") or SECRET_FILE
     TT = os.environ.get("TT_URL") or cfg.get("tt") or TT
     TARGET = os.environ.get("TT_ADAPTER_TARGET") or cfg.get("target") or TARGET
     AGENT = os.environ.get("TT_ADAPTER_AGENT") or cfg.get("agent") or AGENT
