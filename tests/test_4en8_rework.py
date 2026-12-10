@@ -247,3 +247,57 @@ def test_변경_기록_절의_안내문_수정은_항목_추가가_아니다(rep
     git(repo, "commit", "-qam", "note")
     rc, out = precheck(repo, report(repo))
     assert rc == 0, out
+
+
+# ── 리뷰 16837 반영 ─────────────────────────────────────────────────────────
+
+def test_Markdown_검증_제목도_절_경계다():
+    body = _rc("동시 요청 두 건이 모두 주입되는 경합(race)이 있다",
+               "## 검증", "- pytest -q tests/test_x.py → 3 passed")
+    assert verdicts.rejection_labels(body) == ["correctness"]
+    body = _rc("수신 인증이 없다", "**독립 검증**", "- tests 12 passed")
+    assert verdicts.rejection_labels(body) == ["security"]
+
+
+@pytest.mark.parametrize("snippet,ok", [
+    ("12 passed, 0 failed", True),
+    ("3 passed, 0 errors in 1.2s", True),
+    ("All tests passed; no failures", True),
+    ("2 failed, 10 passed", False),
+    ("1 error in 0.3s", False),
+    ("FAILED tests/test_x.py::test_y", False),
+    ("Traceback (most recent call last):", False),
+])
+def test_성공_출력의_0_failed는_실패가_아니다(repo, snippet, ok):
+    rep = report(repo, verification={"commands": "pytest", "evidence": [
+        {"command": "pytest -q", "exit_code": 0, "output_snippet": snippet}]})
+    rc, out = precheck(repo, rep)
+    assert (rc == 0) is ok, out
+
+
+def _develop_conflict(repo):
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-qb", "develop")
+    (repo / "a.txt").write_text("develop changed\n")
+    git(repo, "commit", "-qam", "develop")
+    git(repo, "checkout", "-q", "feat")
+
+
+def test_cli_precheck은_지정한_base로_충돌을_검사한다(repo):
+    _develop_conflict(repo)
+    rep = repo.parent / "r.json"
+    rep.write_text(json.dumps({"result": "passed", "verification": {"evidence": [
+        {"command": "pytest", "exit_code": 0, "output_snippet": "1 passed"}]}}))
+    head = git(repo, "rev-parse", "HEAD")
+    env = {**os.environ, "TT_URL": "http://127.0.0.1:9", "TT_PRECHECK_SCRIPT": str(PRECHECK)}
+    env.pop("TT_PRECHECK_BASE", None)
+
+    def tt(*a):
+        return subprocess.run(["bash", str(ROOT / "cli" / "tt"), *a], cwd=repo, env=env,
+                              text=True, capture_output=True)
+    r = tt("precheck", "--report", str(rep), "--head", head, "--base", "develop")
+    assert r.returncode == 1 and "develop" in r.stderr and "충돌" in r.stderr
+    r = tt("precheck", "--report", str(rep), "--head", head, "--base", "main")
+    assert r.returncode == 0, r.stderr
+    r = tt("submit", "X-1", "--report", str(rep), "--pr", "o/r#1", "--head", head, "--base", "develop")
+    assert r.returncode != 0 and "precheck 실패" in r.stderr

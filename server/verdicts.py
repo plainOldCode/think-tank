@@ -48,8 +48,8 @@ REASON_ALIASES = {
 REASON_LINE = re.compile(r"^\s*사유\s*[:：]\s*(.+)$", re.MULTILINE)
 # 검증·한계 절 — 리뷰어가 한 일을 적는 부분이라 반려 원인 분류에서 뺀다
 _EVIDENCE_SECTION = re.compile(
-    r"^\s*[\[(]?\s*(독립 검증|검증한 것|검증 한계|검증 내용|검증:|한계|증거 위치|증거:|"
-    r"verification|limitations|evidence location)", re.IGNORECASE | re.MULTILINE)
+    r"^\s*(?:#{1,6}\s*|\*\*|__)?\s*[\[(]?\s*(독립 검증|검증한 것|검증 한계|검증 내용|검증\s*:|검증\s*(?:\*\*)?\s*$|"
+    r"한계|증거 위치|증거:|verification|limitations|evidence location)", re.IGNORECASE | re.MULTILINE)
 
 
 def _match(kw, text):

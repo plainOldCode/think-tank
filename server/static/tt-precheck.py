@@ -21,7 +21,8 @@ import re
 import subprocess
 import sys
 
-FAIL_WORDS = re.compile(r"\b\d+\s+(failed|errors?)\b|\bFAILED\b|Traceback \(most recent", re.I)
+# 0이 아닌 실패 수, pytest의 대문자 FAILED 줄, 트레이스백만 — "0 failed"·"no failures"는 성공(리뷰 16837)
+FAIL_WORDS = re.compile(r"(?<![\d.])[1-9]\d*\s+(failed|errors?)\b|\bFAILED\b|Traceback \(most recent")
 CHANGELOG_HEAD = re.compile(r"^## Changelog\b", re.M)
 
 
@@ -52,7 +53,7 @@ def resolve_base(repo, base_ref, base_name):
     return None
 
 
-def check(report_path, repo, base_ref, head_override=None):
+def check(report_path, repo, base_ref, head_override=None, base_name=None):
     fails, warns = [], []
     try:
         with open(report_path) as f:
@@ -84,6 +85,8 @@ def check(report_path, repo, base_ref, head_override=None):
     d = dict(rep.get("delivery") or {})
     if head_override:                       # tt submit --pr … --head SHA (보고 밖 delivery)
         d.update(mode="pr", head_sha=head_override)
+    if base_name:                           # tt submit … --base NAME
+        d["base"] = base_name
     if d.get("mode") != "pr":
         return fails, warns                 # PR 제출이 아니면 작업 트리와 무관 — git 검사 생략
     if not repo or git(repo, "rev-parse", "--git-dir", check=False).returncode != 0:
@@ -132,8 +135,9 @@ def main(argv=None):
     ap.add_argument("--repo", default=".")
     ap.add_argument("--base-ref", default=os.environ.get("TT_PRECHECK_BASE"))
     ap.add_argument("--head", help="보고 밖에서 준 PR head(tt submit --head)")
+    ap.add_argument("--base", help="보고 밖에서 준 PR base 이름(tt submit --base)")
     a = ap.parse_args(argv)
-    fails, warns = check(a.report, os.path.abspath(a.repo), a.base_ref, a.head)
+    fails, warns = check(a.report, os.path.abspath(a.repo), a.base_ref, a.head, a.base)
     for w in warns:
         print("precheck 경고: " + w)
     for f in fails:
