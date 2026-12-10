@@ -75,12 +75,28 @@ def verify(passphrase, stored):
 
 
 def write_hash(passphrase, path=None):
+    """새 해시를 먼저 만들고(검증 실패 시 기존 파일 무변경) 같은 디렉터리의 0600 임시
+    파일에 쓴 뒤 원자적으로 교체한다 — 실패한 변경이 승인 경로를 미설정(503)으로
+    만들지 않는다(리뷰 16736)."""
     path = path or hash_file()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(make_hash(passphrase) + "\n")
-    os.chmod(path, 0o600)
+    line = make_hash(passphrase) + "\n"          # ValueError면 여기서 끝 — 파일 무변경
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, ".%s.tmp-%d" % (os.path.basename(path), os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 

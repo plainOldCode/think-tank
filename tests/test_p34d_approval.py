@@ -256,3 +256,61 @@ def test_cli_approve_pty로_암구호를_받아_승인한다(tmp_path, hashfile)
     finally:
         server.should_exit = True
         sock.close()
+
+
+# ---------- 리뷰 반려(16736) 회귀 ----------
+
+def test_암구호_변경이_검증에_실패하면_기존_해시가_그대로_유효하다(tmp_path):
+    path = str(tmp_path / "h.hash")
+    approval.write_hash(PASS, path)
+    before = open(path).read()
+    with pytest.raises(ValueError):
+        approval.write_hash("short", path)
+    assert open(path).read() == before            # 비워지지 않는다
+    assert approval.verify(PASS, before.strip())
+    assert [p.name for p in tmp_path.iterdir()] == ["h.hash"]  # 임시 파일 잔재 없음
+
+
+def test_암구호_변경_성공은_원자적으로_교체되고_0600이다(tmp_path):
+    import os
+    import stat
+    path = str(tmp_path / "h.hash")
+    approval.write_hash(PASS, path)
+    approval.write_hash("another passphrase", path)
+    stored = open(path).read().strip()
+    assert approval.verify("another passphrase", stored) and not approval.verify(PASS, stored)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+def test_cli_approve_화면은_일반_대괄호_문단을_자르지_않고_첨부만_뺀다(tmp_path, hashfile):
+    import json
+    import os
+    import pathlib
+    import urllib.request
+    cli = pathlib.Path(__file__).resolve().parents[1] / "cli" / "tt"
+    server, sock, url = _cli_server(tmp_path)
+    try:
+        def api(path, body=None, headers=None):
+            req = urllib.request.Request(url + path, method="POST" if body is not None else "GET",
+                                         data=json.dumps(body).encode() if body is not None else None,
+                                         headers={"content-type": "application/json", **(headers or {})})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.load(r)
+        api("/agents", {"name": "gater", "receive_mode": "poll", "runner_name": "runner-a",
+                        "secret": SECRET})
+        iid = api("/issues", {"title": "t", "acceptance": "완료 기준",
+                              "brief_verify": "rm -f tmp-out"})["id"]
+        msg = "첫째 날: 빌드 정리\n\n[둘째 날]\nrm -rf build 후 재생성"
+        did = api(f"/issues/{iid}/dispatch", {"agent": "gater", "message": msg})["id"]
+        auth = {"authorization": f"Bearer {SECRET}"}
+        items = api("/agents/runner-a/pending", headers=auth)
+        assert items[0]["instruction"] == msg                    # 서버 판정 대상(전체)
+        assert "[brief]" in items[0]["message"]                  # 첨부가 실제로 붙었다
+        api(f"/issues/{iid}/dispatches/{did}/progress", {"state": "held"}, headers=auth)
+        env = {**os.environ, "TT_URL": url, "TT_AGENT": "human@laptop"}
+        rc, out, err, _ = _run_tty([str(cli), "approve", iid], env, "")   # 빈 입력 = 취소
+        assert "[둘째 날]" in err and "rm -rf build 후 재생성" in err
+        assert "[brief]" not in err and "tmp-out" not in err
+    finally:
+        server.should_exit = True
+        sock.close()
