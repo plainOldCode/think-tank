@@ -308,8 +308,8 @@ def notify_loop(db_path, entry, interval=0.3):
                                    "WHERE notified=0 ORDER BY seq LIMIT ?", (200,)).fetchall()
                 for r in rows:
                     # 선점 CAS — 같은 행을 두 워커가 잡지 못한다
-                    cur = con.execute("UPDATE events SET notified=2 WHERE seq=? AND notified=0",
-                                      (r["seq"],))
+                    cur = con.execute("UPDATE events SET notified=2, claimed_at=? "
+                                      "WHERE seq=? AND notified=0", (dbmod.now(), r["seq"]))
                     con.commit()
                     if cur.rowcount != 1:
                         continue  # 남이 이미 전송 중
@@ -359,6 +359,11 @@ def _notify_event(c, kind, entity_id, payload):
                 print(f"[tt-server] stall notify → {ag['name']} 실패: {detail}", flush=True)
         if sent and payload.get("stall_id"):
             stalls.mark_notified(c, payload["stall_id"])
+            c.commit()
+        elif rows and payload.get("stall_id"):
+            # 수신기는 있었으나 전부 실패 — sweep이 재시도 간격 뒤 다시 보낸다(N5NX 16739)
+            c.execute("UPDATE stalls SET notify_tried_at=? WHERE id=?",
+                      (stalls.fmt_ts(stalls.datetime.now(stalls.timezone.utc)), payload["stall_id"]))
             c.commit()
     elif kind == "comment.added":
         body = payload.get("preview") or ""

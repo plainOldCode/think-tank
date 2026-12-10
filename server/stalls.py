@@ -18,6 +18,7 @@ TT는 정체 신호(판정은 보였는데 상태 불변 등)를 이미 갖고 �
   resolved_at  조건이 사라진 시각(= stall.resolved 이벤트)
 감지 지연 = notified_at − stall_at, 해소 지연 = resolved_at − onset_at.
 """
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS stalls (
   stall_at TEXT NOT NULL,
   detected_at TEXT NOT NULL,
   notified_at TEXT,
+  notify_tried_at TEXT,
   resolved_at TEXT,
   last_seen_at TEXT NOT NULL,
   diagnosis TEXT NOT NULL DEFAULT '',
@@ -105,6 +107,16 @@ def _review_markers(issue):
         if m:
             out.append((m[1], m[2], c.get("ts")))
     return out
+
+
+def _last_entry_ts(issue):
+    """review 진입 시각 — 유효 보고 접수(SUBMIT_MARK) 또는 DONE_GATE(비성공 보고) 안내 중 최신."""
+    gate = config.DONE_GATE_MSG.split(" — ")[0]
+    for c in reversed(issue["comments"]):
+        b = c.get("body") or ""
+        if c.get("author") == "tt-server" and (b.startswith(SUBMIT_MARK) or b.startswith(gate)):
+            return c.get("ts")
+    return issue.get("updated_at")
 
 
 def _last_submit_ts(issue):
@@ -279,6 +291,47 @@ def rule_reviewer_unreachable(issue, ctx):
                     d.get("last_fail_at") or d.get("ts"), diag, cmds)]
 
 
+def _not_reviewable_reason(issue):
+    """review 카드가 probe 리뷰 대상(eligible)이 아닌 이유 — 사람이 읽는 한 줄."""
+    rep = issue.get("completion_report")
+    if not rep:
+        return "제출 보고 없음"
+    if not isinstance(rep, dict):
+        return "보고 형식 해석 불가"
+    res = rep.get("result")
+    if res != "passed":
+        return f"result={res}"
+    if rep.get("attempt") != issue.get("execution_attempt"):
+        return f"보고 회차 a{rep.get('attempt')} ≠ 현재 회차 a{issue.get('execution_attempt')}"
+    cv = (issue.get("work_contract") or {}).get("version")
+    if rep.get("contract_version") != cv:
+        return "보고 계약 버전이 카드 계약과 다름"
+    return "보고 검증 실패(형식)"
+
+
+def rule_submission_not_reviewable(issue, ctx):
+    """N5NX — review에 있지만 probe가 리뷰를 발령할 수 없는 제출(비성공·지난 회차·계약 불일치).
+
+    서버는 비성공 보고도 review로 옮기고 안내 코멘트만 남긴다. probe와 다른 규칙은
+    eligible 카드만 보므로, 제출자가 다시 오지 않으면 주인 없이 남는다(실측 최대 246분)."""
+    if issue["state"] != "review" or issue.get("archived") or ctx["eligible"](issue):
+        return []
+    reason = _not_reviewable_reason(issue)
+    rep = issue.get("completion_report")
+    target = subject(issue) or (
+        "r" + hashlib.sha256(json.dumps(rep, sort_keys=True, ensure_ascii=False).encode()
+                             ).hexdigest()[:12] if rep else f"a{issue.get('execution_attempt')}")
+    iid = issue["id"]
+    who = issue.get("assignee") or issue.get("lease_by") or "-"
+    diag = (f"review에 있지만 리뷰를 발령할 수 없는 제출이다({reason}) — probe도 리뷰어도 "
+            f"맡지 않는다. 제출자({who})가 성공 보고로 재제출하거나, 재작업으로 돌리거나, "
+            f"사람이 판정해야 한다.")
+    return [Finding("submission-not-reviewable", iid, target, _last_entry_ts(issue), diag,
+                    [f"tt submit {iid} --report report.json",
+                     f"tt edit {iid} --state todo",
+                     f"tt verify {iid} --human \"<판정 근거>\""])]
+
+
 def rule_zombie_in_progress(issue, ctx):
     """in_progress인데 lease가 만료됐고 실행 중 dispatch도 없음."""
     if issue["state"] != "in_progress" or _occupying(issue):
@@ -356,6 +409,9 @@ RULES = [
           "제출 후 리뷰 발령 없음", rule_review_not_issued),
     _rule("reviewer-unreachable", "high", 0,
           "리뷰어 hook 연속 전달 실패", rule_reviewer_unreachable),
+    _rule("submission-not-reviewable", "medium", 15,
+          "review에 있지만 리뷰 발령 불가 제출(비성공·지난 회차·계약 불일치)",
+          rule_submission_not_reviewable),
     _rule("zombie-in-progress", "medium", 10,
           "lease 만료 + 실행 dispatch 없는 in_progress", rule_zombie_in_progress),
     # 후속 카드를 일부러 done 부모 아래 두는 운영 관행이 있어(실측 7건 전부 후속·결정
@@ -492,6 +548,55 @@ def notify_text(f):
             f"{f['elapsed_min']}분째)\n진단: {f['diagnosis']}\n권장:\n{cmds}")
 
 
+def _renotify_retry_s():
+    try:
+        return max(0.0, float(os.environ.get("TT_STALL_NOTIFY_RETRY_MIN", "10"))) * 60
+    except ValueError:
+        return 600.0
+
+
+def _claim_stale_s():
+    """notify 선점(notified=2)이 이 시간 넘게 마감되지 않으면 전송 직전 종료로 본다.
+    정상 전송은 수신기당 HTTP 타임아웃 안에 끝난다(기본 10분 — 느린 전송 중복 억제)."""
+    try:
+        return max(0.0, float(os.environ.get("TT_STALL_NOTIFY_CLAIM_STALE_MIN", "10"))) * 60
+    except ValueError:
+        return 600.0
+
+
+def _needs_renotify(c, row, now):
+    """N5NX 리뷰 16739 — 열린 정체의 알림이 아무에게도 도착하지 않았으면 다시 보낸다.
+
+    notify 워커는 수신 성공과 무관하게 이벤트를 처리 완료로 마감하므로, 첫 감지 때
+    수신기가 없거나 모두 실패한 정체는 그대로 묻혔다. 조건: notified_at 없음 · 활성
+    notify_hook 수신기 있음 · 이 정체의 전송 대기 이벤트 없음 · (수신 시도 실패 기록이
+    있으면) 재시도 간격 경과. 수신기가 없어 시도조차 없었던 경우는 복구 즉시 보낸다.
+    한 번 도착하면(notified_at) 끝.
+
+    전송 대기 판정(16764): notified=0은 대기, notified=2는 선점 시각(claimed_at)이
+    TT_STALL_NOTIFY_CLAIM_STALE_MIN 안이면 전송 중, 넘었거나 시각이 없으면 워커가 전송
+    직전에 죽은 버려진 선점이다 — 재발행하면서 조건부로 퇴역시킨다."""
+    if row.get("notified_at"):
+        return False
+    if not c.execute("SELECT 1 FROM agents WHERE enabled=1 AND notify_hook=1 LIMIT 1").fetchone():
+        return False
+    stale = []
+    for e in c.execute("SELECT seq, notified, claimed_at FROM events WHERE kind='stall.detected' "
+                       "AND notified<>1 AND json_extract(payload, '$.stall_id')=?", (row["id"],)):
+        if e["notified"] == 0:
+            return False                                   # 워커가 곧 가져간다
+        claimed = parse_ts(e["claimed_at"])
+        if claimed and (now - claimed).total_seconds() < _claim_stale_s():
+            return False                                   # 전송 중 — 중복 억제
+        stale.append(e["seq"])                             # 선점 후 종료(16764) — 회수 대상
+    tried = parse_ts(row.get("notify_tried_at"))
+    if tried and (now - tried).total_seconds() < _renotify_retry_s():
+        return False
+    for seq in stale:                                      # 버려진 선점 퇴역(조건부 — 경합 안전)
+        c.execute("UPDATE events SET notified=1 WHERE seq=? AND notified=2", (seq,))
+    return True
+
+
 def sweep(c, now=None):
     """판정 → stalls 테이블 동기화. 새 정체 = 행 추가 + stall.detected 이벤트(notify 대상)
     + 카드 코멘트, 사라진 정체 = resolved_at + stall.resolved 이벤트. 같은 키의 열린
@@ -505,9 +610,15 @@ def sweep(c, now=None):
     detected, resolved = [], []
     for key, f in found.items():
         if key in open_rows:
+            row = open_rows[key]
             c.execute("UPDATE stalls SET last_seen_at=?, diagnosis=?, commands=? WHERE id=?",
                       (ts, f["diagnosis"], json.dumps(f["commands"], ensure_ascii=False),
-                       open_rows[key]["id"]))
+                       row["id"]))
+            if f["notify"] and _needs_renotify(c, row, now):
+                log_event(c, "stall.detected", "issue", f["issue_id"],
+                          {"stall_id": row["id"], "key": key, "rule": f["rule"],
+                           "severity": f["severity"], "onset_at": f["onset_at"],
+                           "notify": f["notify"], "text": notify_text(f), "renotify": True})
             continue
         cur = c.execute(
             "INSERT INTO stalls (key, rule, issue_id, severity, onset_at, stall_at, detected_at, "
