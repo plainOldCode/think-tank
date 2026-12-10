@@ -321,3 +321,98 @@ def test_cli_approve_화면은_일반_대괄호_문단을_자르지_않고_첨�
     finally:
         server.should_exit = True
         sock.close()
+
+
+# ---------- 리뷰 반려(16781) — 비사람 승인 시도는 정체 알림까지 ----------
+
+import time  # noqa: E402
+
+from conftest import Hook  # noqa: E402
+
+RULE = "approval-denied"
+
+
+def _hermes(client, url):
+    client.post("/agents", json={"name": "hermes", "base_url": url,
+                                 "receive_mode": "hook", "notify_hook": True})
+
+
+def _sweep(client):
+    r = client.post("/stalls/sweep")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _denial_stalls(client, iid, all_=False):
+    items = client.get("/stalls", params={"all": "true"} if all_ else {}).json()["items"]
+    return [s for s in items if s["issue_id"] == iid and s["rule"] == RULE]
+
+
+def _stall_notifies(rule=RULE, timeout=5.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        got = [p for h, p in Hook.received if p.get("kind") == "stall" and p.get("rule") == rule]
+        if got:
+            return got
+        time.sleep(0.05)
+    return []
+
+
+def test_틀린_암구호_시도는_정체로_감지되어_알림이_도착한다(client, hashfile, hook_server):
+    _hermes(client, hook_server)
+    iid, did = _setup(client)
+    Hook.received.clear()
+    assert _approve(client, iid, did, pw="guess").status_code == 403
+    out = _sweep(client)
+    assert [k for k in out["detected"] if k.startswith(f"{RULE}:{iid}:")]
+    got = _stall_notifies()
+    assert len(got) == 1 and got[0]["issue_id"] == iid
+    assert f"tt approve {iid}" in got[0]["text"]               # 사람 조치 명령
+    assert "guess" not in got[0]["text"]                       # 시도 값은 알림에 없다
+    Hook.received.clear()
+    for _ in range(3):
+        _sweep(client)                                         # 같은 거부 — 중복 알림 없음
+    time.sleep(0.4)
+    assert not _stall_notifies(timeout=0.2)
+
+
+def test_러너의_표식_없는_승인_거부도_같은_경로로_알린다(client, hook_server):
+    _hermes(client, hook_server)
+    iid = mk(client)["id"]
+    Hook.received.clear()
+    client.post(f"/issues/{iid}/comments", json={
+        "author": "runner@laptop",
+        "body": "[tt-approval] runner:laptop dispatch#9 승인 거부 — 사람 승인 확인 없음(author=agent). "
+                "held 유지. 사람이 `tt approve X 8`로 승인해야 한다. (장부:X#8)"})
+    _sweep(client)
+    got = _stall_notifies()
+    assert len(got) == 1 and got[0]["issue_id"] == iid
+
+
+def test_사람_승인으로_방출되면_해소되고_새_거부는_다시_알린다(client, hashfile, hook_server):
+    _hermes(client, hook_server)
+    iid, did = _setup(client)
+    assert _approve(client, iid, did, pw="guess").status_code == 403
+    _sweep(client)
+    assert _denial_stalls(client, iid)
+    client.post(f"/issues/{iid}/comments", json={
+        "author": "runner@laptop", "body": f"runner:laptop dispatch#{did} 승인 — 원 메시지 실행 시작 (장부:x)"})
+    out = _sweep(client)
+    assert [k for k in out["resolved"] if k.startswith(f"{RULE}:{iid}:")]
+    assert not _denial_stalls(client, iid)
+    Hook.received.clear()
+    assert _approve(client, iid, did, pw="guess2").status_code in (403, 409)
+    client.post(f"/issues/{iid}/comments", json={
+        "author": "tt-server", "body": f"[tt-approval] dispatch#{did} 승인 거부 — 암구호 불일치 (주장 주체: x)"})
+    _sweep(client)
+    assert _denial_stalls(client, iid) and _stall_notifies()
+
+
+def test_오래된_거부는_창이_지나면_해소된다(client, hashfile, monkeypatch):
+    iid, did = _setup(client)
+    assert _approve(client, iid, did, pw="guess").status_code == 403
+    _sweep(client)
+    assert _denial_stalls(client, iid)
+    monkeypatch.setenv("TT_STALL_APPROVAL_DENIED_WINDOW_H", "0")
+    _sweep(client)
+    assert not _denial_stalls(client, iid)

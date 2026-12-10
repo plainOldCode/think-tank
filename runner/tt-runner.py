@@ -1313,7 +1313,7 @@ def maybe_approve_release(p):
         # P34D: 서버가 암구호를 확인한 승인만 방출한다 — 자기신고 author·문구만으로는
         # 풀지 않는다(TS-04 대리 승인, TS-12 우회). held 유지, 메시지는 소비(작업으로 실행 금지).
         tt_comment(ent["issue_id"],
-                   "runner:%s dispatch#%s 승인 거부 — 사람 승인 확인 없음(author=%s). held 유지. "
+                   "[tt-approval] runner:%s dispatch#%s 승인 거부 — 사람 승인 확인 없음(author=%s). held 유지. "
                    "사람이 `tt approve %s %s`로 승인해야 한다. (장부:%s)"
                    % (machine_name(), p.get("dispatch_id"), p.get("author") or "-",
                       ent["issue_id"], ent["dispatch_id"], held))

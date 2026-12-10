@@ -1811,7 +1811,7 @@ class Test2NHNApproval(unittest.TestCase):
         self.assertEqual(self.released, [])
         self.assertEqual(R.get_run("B1#801")["status"], "held")
         self.assertFalse(R.get_run("B1#801").get("approved"))
-        self.assertTrue(any("승인 거부" in b and "tt approve B1 801" in b
+        self.assertTrue(any(b.startswith("[tt-approval]") and "승인 거부" in b and "tt approve B1 801" in b
                             for _i, b in self.comments))
 
     def test_P34D_표식_대상이_다르면_거부한다(self):

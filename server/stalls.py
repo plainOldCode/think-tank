@@ -338,6 +338,48 @@ def rule_submission_not_reviewable(issue, ctx):
                      f"tt verify {iid} --human \"<판정 근거>\""])]
 
 
+APPROVAL_MARK = "[tt-approval]"
+APPROVAL_DENIED = "승인 거부"
+APPROVAL_RELEASED = re.compile(r"dispatch#\d+ 승인 — 원 메시지 실행 시작")
+
+
+def _approval_window_h():
+    try:
+        return max(0.0, float(os.environ.get("TT_STALL_APPROVAL_DENIED_WINDOW_H", "24")))
+    except ValueError:
+        return 24.0
+
+
+def rule_approval_denied(issue, ctx):
+    """P34D 리뷰 16781 — 비사람 승인 시도(서버 암구호 불일치·러너 표식 없는 승인)는
+    거부·카드 코멘트로 끝나 사람이 카드를 열어야만 알았다. 최신 거부를 정체로 올려
+    기존 notify·재전송·중복 억제 경로로 알린다.
+
+    대상은 최신 거부 코멘트 1건(키 = 코멘트 id — 같은 거부는 한 번만 알림, 새 거부는
+    새 알림). 그 뒤 사람 승인으로 방출되었거나 TT_STALL_APPROVAL_DENIED_WINDOW_H(기본
+    24시간)가 지나면 해소. 거부 코멘트는 누구나 쓸 수 있지만 결과는 알림뿐(방출 권한 없음)."""
+    cs = issue.get("comments") or []
+    denials = [c for c in cs if (c.get("body") or "").startswith(APPROVAL_MARK)
+               and APPROVAL_DENIED in (c.get("body") or "")]
+    if not denials:
+        return []
+    last = max(denials, key=lambda c: c.get("id") or 0)
+    if any((c.get("id") or 0) > (last.get("id") or 0)
+           and APPROVAL_RELEASED.search(c.get("body") or "") for c in cs):
+        return []
+    t = parse_ts(last.get("ts"))
+    if t is None or (ctx["now"] - t).total_seconds() >= _approval_window_h() * 3600:
+        return []
+    iid = issue["id"]
+    n = sum(1 for c in denials if (parse_ts(c.get("ts")) or t) >= t - timedelta(hours=_approval_window_h()))
+    body = (last.get("body") or "").splitlines()[0][:200]
+    diag = (f"사람 승인이 아닌 승인 시도가 거부됐다(최근 {n}건, 작성자 {last.get('author') or '-'}): "
+            f"{body} — 에이전트의 대리 승인 시도이거나 암구호 추측일 수 있다. 시도한 주체를 "
+            f"확인하고, 승인이 맞다면 사람이 직접 tt approve로 승인한다.")
+    return [Finding("approval-denied", iid, f"c{last.get('id')}", last.get("ts"), diag,
+                    [f"tt show {iid}", f"tt approve {iid}"])]
+
+
 def rule_zombie_in_progress(issue, ctx):
     """in_progress인데 lease가 만료됐고 실행 중 dispatch도 없음."""
     if issue["state"] != "in_progress" or _occupying(issue):
@@ -418,6 +460,8 @@ RULES = [
     _rule("submission-not-reviewable", "medium", 15,
           "review에 있지만 리뷰 발령 불가 제출(비성공·지난 회차·계약 불일치)",
           rule_submission_not_reviewable),
+    _rule("approval-denied", "high", 0,
+          "비사람 승인 시도 거부(암구호 불일치·표식 없는 승인)", rule_approval_denied),
     _rule("zombie-in-progress", "medium", 10,
           "lease 만료 + 실행 dispatch 없는 in_progress", rule_zombie_in_progress),
     # 후속 카드를 일부러 done 부모 아래 두는 운영 관행이 있어(실측 7건 전부 후속·결정
@@ -458,7 +502,10 @@ def _load(c):
         f"OR id IN (SELECT DISTINCT issue_id FROM dispatches WHERE run_state IN ({ph})) "
         f"OR (archived=0 AND state='done' AND id IN (SELECT parent_id FROM issues "
         f"     WHERE parent_id IS NOT NULL AND parent_id!='' AND archived=0 "
-        f"     AND state NOT IN ('done','cancelled')))",
+        f"     AND state NOT IN ('done','cancelled'))) "
+        # P34D 16781: 승인 거부 기록이 있는 카드(상태 무관) — approval-denied 규칙
+        f"OR (archived=0 AND id IN (SELECT issue_id FROM comments "
+        f"     WHERE body LIKE '{APPROVAL_MARK}%'))",
         OCCUPY_STATES).fetchall()
     issues = [dbmod.to_dict(r) for r in rows]
     ids = [i["id"] for i in issues]
