@@ -30,6 +30,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -79,7 +80,10 @@ def describe(row, watch):
         return None
     kind = row.get("kind")
     if kind == "issue.updated":
-        if p.get("state") and "state" in (p.get("fields") or []):
+        # 전이 이벤트 두 형태: PATCH {state, fields:[…state…]} / pull·human-verify {state, via}
+        # (fields가 있는데 state가 없으면 lease·메타데이터 수정 — 리뷰 16884)
+        fields = p.get("fields")
+        if p.get("state") and (fields is None or "state" in fields):
             return "%s → %s" % (card, p["state"])
         return None
     if kind == "comment.added":
@@ -91,32 +95,69 @@ def describe(row, watch):
 
 class Digest:
     """변화 줄을 모아 조용해지면(quiet_s) 또는 첫 줄 뒤 max_wait_s에 한 번 전달한다.
-    전달 실패면 버퍼를 유지해 다음 기회에 다시 낸다."""
 
-    def __init__(self, deliver, quiet_s=60.0, max_wait_s=600.0):
+    - 전달 실패면 버퍼를 유지해 다음 기회에 다시 낸다.
+    - 소비자·ticker 두 스레드가 쓴다: 버퍼는 _lock, 전송은 _send_lock으로 직렬화하고
+      전송 중 추가된 줄은 남긴 채 보낸 배치만 지운다(리뷰 16884).
+    - store_path가 있으면 미전달 줄을 파일로 남긴다 — 커서는 처리 즉시 저장되므로 재시작
+      뒤에도 알림이 유실되지 않는다(리뷰 16884)."""
+
+    def __init__(self, deliver, quiet_s=60.0, max_wait_s=600.0, store_path=None):
         self.deliver, self.quiet_s, self.max_wait_s = deliver, quiet_s, max_wait_s
+        self.store_path = store_path
+        self._lock, self._send_lock = threading.Lock(), threading.Lock()
         self._lines, self._first, self._last = [], None, None
+        if store_path:
+            try:
+                with open(store_path, encoding="utf-8") as f:
+                    self._lines = list(json.load(f).get("lines") or [])
+            except (OSError, ValueError):
+                self._lines = []
+            if self._lines:  # 재시작 직후 — 바로 낼 수 있게 시각을 과거로
+                self._first = self._last = float("-inf")
+
+    def _persist(self):
+        if not self.store_path:
+            return
+        d = os.path.dirname(self.store_path) or "."
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".pending.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"lines": self._lines}, f, ensure_ascii=False)
+        os.replace(tmp, self.store_path)
 
     def add(self, line, now):
-        if line in self._lines:
-            return
-        self._lines.append(line)
-        self._first = now if self._first is None else self._first
-        self._last = now
+        with self._lock:
+            if line in self._lines:
+                return
+            self._lines.append(line)
+            self._first = now if self._first is None else self._first
+            self._last = now
+            self._persist()
 
     def pending(self):
-        return list(self._lines)
+        with self._lock:
+            return list(self._lines)
 
     def flush_due(self, now):
-        if not self._lines:
-            return False
-        if now - self._last < self.quiet_s and now - self._first < self.max_wait_s:
-            return False
-        text = "[TT 감시] %d건\n%s" % (len(self._lines), "\n".join(self._lines))
-        if not self.deliver(text):
-            return False
-        self._lines, self._first, self._last = [], None, None
-        return True
+        with self._send_lock:
+            with self._lock:
+                if not self._lines:
+                    return False
+                if now - self._last < self.quiet_s and now - self._first < self.max_wait_s:
+                    return False
+                batch = list(self._lines)
+            text = "[TT 감시] %d건\n%s" % (len(batch), "\n".join(batch))
+            if not self.deliver(text):
+                return False
+            with self._lock:
+                self._lines = [x for x in self._lines if x not in batch]
+                if self._lines:
+                    self._first = self._last = now
+                else:
+                    self._first = self._last = None
+                self._persist()
+            return True
 
 
 def command_deliver(argv):
@@ -156,7 +197,8 @@ def parse_sse(lines):
 class Watcher:
     def __init__(self, watch_path, deliver, quiet_s=60.0, max_wait_s=600.0, cursor_path=None):
         self.watch_path, self.cursor_path = watch_path, cursor_path
-        self.digest = Digest(deliver, quiet_s, max_wait_s)
+        store = os.path.join(os.path.dirname(cursor_path), "pending.json") if cursor_path else None
+        self.digest = Digest(deliver, quiet_s, max_wait_s, store)
         self._watch, self._mtime = {}, None
 
     def watch(self):
@@ -175,12 +217,12 @@ class Watcher:
             return
         card = row["entity_id"]
         until = (w.get(card) or {}).get("until")
-        if until and line == "%s → %s" % (card, until):
-            line += " (감시 종료)"
+        done = bool(until) and line == "%s → %s" % (card, until)
+        self.digest.add(line + (" (감시 종료)" if done else ""), now)   # 줄을 먼저 영속화
+        if done:
             cards = load_watch(self.watch_path)
             cards.pop(card, None)
             save_watch(self.watch_path, cards)
-        self.digest.add(line, now)
 
     def cursor(self):
         try:
@@ -208,7 +250,6 @@ def last_seq(base):
 
 
 def serve(base, watcher, reconnect_s=5.0):
-    import threading
     stop = threading.Event()
 
     def ticker():  # 이벤트가 없어도 조용해진 다이제스트를 낸다

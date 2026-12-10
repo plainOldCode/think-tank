@@ -126,3 +126,52 @@ def test_전달_명령은_stdin으로(tmp_path):
                                   "import sys; open(%r,'w').write(sys.stdin.read())" % str(out)])
     assert deliver("가\n나") is True and out.read_text() == "가\n나"
     assert tw.command_deliver([sys.executable, "-c", "raise SystemExit(3)"])("x") is False
+
+
+# ── 리뷰 16884 반영 ─────────────────────────────────────────────────────────
+
+def test_서버의_pull·human_verify_전이도_신호다():
+    w = {"M1-AAAA": {}}
+    assert tw.describe(ev(1, "issue.updated", "M1-AAAA", state="in_progress", assignee="a", via="pull"), w) \
+        == "M1-AAAA → in_progress"
+    assert tw.describe(ev(2, "issue.updated", "M1-AAAA", state="done", via="human-verify", verifier="h"), w) \
+        == "M1-AAAA → done"
+    # fields가 있는데 state가 없으면 메타데이터 수정
+    assert tw.describe(ev(3, "issue.updated", "M1-AAAA", state="review", fields=["lease_until"]), w) is None
+
+
+def test_전송_중_추가된_줄은_유실되지_않는다():
+    sent = []
+    d = None
+
+    def deliver(text):
+        sent.append(text)
+        if len(sent) == 1:
+            import threading
+            t = threading.Thread(target=d.add, args=("B", 5))   # 다른 스레드가 전송 중에 추가
+            t.start()
+            t.join(0.2)
+        return True
+    d = tw.Digest(deliver=deliver, quiet_s=0, max_wait_s=0)
+    d.add("A", 0)
+    d.flush_due(now=1)
+    assert "A" in sent[0] and "B" not in sent[0]
+    d.flush_due(now=10)
+    assert d.pending() == [] and len(sent) == 2 and "B" in sent[1]
+
+
+def test_전달_실패_후_재시작해도_알림이_남는다(tmp_path, wl):
+    tw.save_watch(str(wl), {"M1-AAAA": {"until": "done"}})
+    state = tmp_path / "st"
+    w = tw.Watcher(str(wl), deliver=lambda t: False, quiet_s=0, max_wait_s=0,
+                   cursor_path=str(state / "seq"))
+    lines = ["id: 41", "event: issue.updated",
+             "data: " + json.dumps(ev(41, "issue.updated", "M1-AAAA", state="done", fields=["state"])), ""]
+    w.consume(iter(lines), clock=lambda: 0.0)
+    assert (state / "seq").read_text().strip() == "41"
+    sent = []
+    w2 = tw.Watcher(str(wl), deliver=lambda t: sent.append(t) or True, quiet_s=0, max_wait_s=0,
+                    cursor_path=str(state / "seq"))
+    w2.digest.flush_due(now=1e9)
+    assert sent and "M1-AAAA → done (감시 종료)" in sent[0]
+    assert w2.digest.pending() == []
