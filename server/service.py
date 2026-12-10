@@ -94,13 +94,23 @@ def bump(c, issue_id, fields, expected_version=None):
     c.commit()
 
 
+# 서버가 dispatch 본문에 붙이는 첨부 섹션 표식. 사용자 메시지에는 금지(P34D 리뷰 16797) —
+# 들어오면 original_instruction이 그 앞에서 잘라 게이트 판정을 피할 수 있다.
+ATTACHMENT_MARKERS = ("\n\n[standing orders]", "\n\n[brief]")
+
+
+def reserved_marker_in(message):
+    m = message or ""
+    return next((k.strip() for k in ATTACHMENT_MARKERS if k in m), None)
+
+
 def original_instruction(message):
     """첨부(standing orders·brief) 이전 원본 지시문 복원(2NHN) — 게이트 스코프.
 
     러너의 파괴적 패턴 게이트·승인 판정은 첨부가 섞인 본문이 아니라 원본을 봐야
     한다. DB 스키마 변경 없이 전달 본문에서 섹션 마커 앞부분으로 복원한다."""
     cut = len(message or "")
-    for marker in ("\n\n[standing orders]", "\n\n[brief]"):
+    for marker in ATTACHMENT_MARKERS:
         i = (message or "").find(marker)
         if i != -1 and i < cut:
             cut = i

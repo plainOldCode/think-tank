@@ -13,7 +13,8 @@ tmux agent 실행으로 바꾼 단일 파일 러너다. 표준 라이브러리�
   sha(PR #n @ sha8)를 비교해 달라졌을 때만 새 회차로 재실행한다(think-tank#46).
 - message는 셸 인자로 절대 interpolate하지 않는다: 첫 실행은 stdin 파일, 계속 재지시는
   메시지 파일을 쓰고 Pane 안에서 "$(cat 파일)" 형태로만 읽는다.
-- 파괴적 패턴이면 실행 보류(held) + TT 승인 요청 코멘트, '승인' 응답까지 시작하지 않는다.
+- 파괴적 패턴이면 실행 보류(held) + TT 승인 요청 코멘트. 서버가 사람 승인 암구호를
+  확인한 승인(payload human_approval, `tt approve`)까지 시작하지 않는다(P34D).
 - 로그/코멘트에 secret 값 미기재(mask 처리).
 """
 import fcntl
@@ -1226,8 +1227,9 @@ def execute_once(p, session):
         set_status(key, "held", gate=pat)
         progress_projection(ent, "held")  # 2NHN — 보류도 점유: probe 재시도·stalled 오판 방지
         tt_comment(ent["issue_id"],
-                   "runner:%s dispatch#%s 보류 — 파괴적 패턴(%s) 감지. 계속하려면 '승인'으로 재-dispatch. (장부:%s)"
-                   % (machine_name(), p["dispatch_id"], pat, key))
+                   "runner:%s dispatch#%s 보류 — 파괴적 패턴(%s) 감지. 계속하려면 사람이 "
+                   "`tt approve %s %s`로 승인(암구호). (장부:%s)"
+                   % (machine_name(), p["dispatch_id"], pat, ent["issue_id"], p["dispatch_id"], key))
         log("GATE-HOLD dispatch#%s pattern=%s" % (p["dispatch_id"], pat))
         return
     workspace = apply_workspace_override(prof, ent.get("opts") or {})
@@ -1273,11 +1275,25 @@ def execute_once(p, session):
     log("START dispatch#%s session=%s ws=%s" % (p["dispatch_id"], ent["session"], workspace))
 
 
+def human_approved(p, ent):
+    """P34D — 서버 판정(승인 암구호)을 거친 승인인지. payload의 human_approval은 서버가
+    approve 엔드포인트에서만 싣는다. 대상 dispatch가 held 런과 일치해야 한다."""
+    ha = p.get("human_approval")
+    if not isinstance(ha, dict):
+        return False
+    try:
+        return int(ha.get("dispatch_id")) == int(ent.get("dispatch_id"))
+    except (TypeError, ValueError):
+        return False
+
+
 def maybe_approve_release(p):
     """held 런: 승인(첫 줄 정확 일치)이면 대기 중이던 원 메시지를 통과시킨다(2NHN).
 
     '승인 #<id>'는 그 dispatch의 held 런만 릴리스한다 — 다른 held는 유지.
-    해제 대상이 없으면 False(호출자가 APPROVE-NOTHING 로그)."""
+    해제 대상이 없으면 False(호출자가 APPROVE-NOTHING 로그).
+    P34D: 대상이 있어도 서버의 human_approval 표식이 없으면 방출하지 않고 거부
+    코멘트만 남긴다(True — 메시지 소비)."""
     ok, target = is_approval(instruction_of(p))
     if not ok:
         return False
@@ -1293,6 +1309,17 @@ def maybe_approve_release(p):
     ent = get_run(held)
     if not ent:
         return False
+    if not human_approved(p, ent):
+        # P34D: 서버가 암구호를 확인한 승인만 방출한다 — 자기신고 author·문구만으로는
+        # 풀지 않는다(TS-04 대리 승인, TS-12 우회). held 유지, 메시지는 소비(작업으로 실행 금지).
+        tt_comment(ent["issue_id"],
+                   "[tt-approval] runner:%s dispatch#%s 승인 거부 — 사람 승인 확인 없음(author=%s). held 유지. "
+                   "사람이 `tt approve %s %s`로 승인해야 한다. (장부:%s)"
+                   % (machine_name(), p.get("dispatch_id"), p.get("author") or "-",
+                      ent["issue_id"], ent["dispatch_id"], held))
+        log("GATE-REJECT %s by dispatch#%s author=%s (human_approval 없음/불일치)"
+            % (held, p.get("dispatch_id"), p.get("author")))
+        return True
     orig = {"dispatch_id": ent["dispatch_id"], "issue_id": ent["issue_id"],
             "agent": ent["agent"], "message": ent["message"], "context": ent.get("context_in", "")}
     set_status(held, "queued", gate=None, approved=True)
@@ -1799,7 +1826,11 @@ def deliver_item(p):
     """polling로 들어온 dispatch도 webhook과 동일한 execute_once 게이트를 통과한다."""
     if not all(k in p for k in ("dispatch_id", "issue_id", "message")):
         return
-    if is_approval(instruction_of(p))[0] and maybe_approve_release(p):
+    if is_approval(instruction_of(p))[0]:
+        # webhook 경로(_safe)와 동일 — 승인 메시지는 작업으로 실행하지 않는다(P34D: 중복
+        # 승인·이미 풀린 대상의 승인이 에이전트 지시로 새는 것 방지).
+        if not maybe_approve_release(p):
+            log("APPROVE-NOTHING dispatch#%s — 대기 중인 held 런 없음" % p.get("dispatch_id"))
         return
     session, fresh = prepare(p)
     if fresh:
