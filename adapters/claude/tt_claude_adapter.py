@@ -416,7 +416,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": "tmux relay failed"})
         if not sent:
             log("HUMAN #%s %s — 입력 중 사람 제어로 전환, 키 중단·503" % (did, iid))
-            return self._json(503, {"error": "human-in-control"})
+            return self._json(503, {"error": "human-in-control",
+                                    "until": iso(read_state().get("human_until"))})
         log("relayed #%s %s -> %s (%dB)" % (did, iid, TARGET, len(msg)))
         if read_state().get("hooks_seen"):
             threading.Thread(target=watch_ack, args=(did,), daemon=True).start()

@@ -8,7 +8,9 @@ import os
 import re
 import sqlite3
 import threading
+import urllib.error
 import urllib.request
+from datetime import datetime, timedelta
 
 from fastapi import HTTPException
 
@@ -92,6 +94,9 @@ def bump(c, issue_id, fields, expected_version=None):
         raise HTTPException(409, "concurrent update, retry")
     finish_issue_dispatches(c, issue_id)
     close_superseded_dispatches(c, issue_id)
+    if "state" in fields and fields["state"] != row["state"]:
+        # 31RN: 보류(사람 제어) 중 카드 상태가 바뀌면 보류 지시는 낡았다 — 재전달하지 않는다.
+        close_deferred_dispatches(c, issue_id, "state-change")
     c.commit()
 
 
@@ -142,7 +147,7 @@ def finish_issue_dispatches(c, issue_id):
     # (a1 리뷰 R1) — 없으면 poll 에이전트의 queued 행이 픽업 전에 닫혀 영원히
     # 전달되지 않고, error 행도 재전달 대기 중 조기 종료된다.
     rows = c.execute(
-        "SELECT id FROM dispatches WHERE issue_id=? AND status IN ('error','queued') "
+        "SELECT id FROM dispatches WHERE issue_id=? AND status IN ('error','queued','deferred') "
         "AND EXISTS (SELECT 1 FROM issues i WHERE i.id=dispatches.issue_id "
         "AND (i.state IN ('done','cancelled') OR i.archived=1))",
         (issue_id,)).fetchall()
@@ -178,7 +183,7 @@ def close_superseded_dispatches(c, issue_id):
                   {"run_state": "finished", "via": "stale-round"})
     rows = c.execute(
         "SELECT d.id FROM dispatches d JOIN issues i ON i.id=d.issue_id "
-        "WHERE d.issue_id=? AND d.status IN ('error','queued') "
+        "WHERE d.issue_id=? AND d.status IN ('error','queued','deferred') "
         "AND d.attempt IS NOT NULL AND d.attempt < i.execution_attempt",
         (issue_id,)).fetchall()
     for row in rows:
@@ -186,6 +191,24 @@ def close_superseded_dispatches(c, issue_id):
                   (ts, row["id"]))
         log_event(c, "dispatch.updated", "dispatch", row["id"],
                   {"status": "superseded", "via": "stale-round"})
+
+
+def close_deferred_dispatches(c, issue_id, via, agent=None):
+    """31RN — 사람 제어 보류(status='deferred') 행을 superseded로 닫는다.
+
+    보류 중에 사람이 같은 일을 처리해 카드가 움직이면(상태 변경, 담당자 제출)
+    until 뒤 재전달은 낡은 지시를 다시 넣는 셈이다. agent를 주면 그 에이전트 행만."""
+    q = "SELECT id FROM dispatches WHERE issue_id=? AND status='deferred'"
+    args = [issue_id]
+    if agent:
+        q += " AND agent=?"
+        args.append(agent)
+    ts = dbmod.now()
+    for row in c.execute(q, args).fetchall():
+        c.execute("UPDATE dispatches SET status='superseded', ended_at=?, retry_after=NULL "
+                  "WHERE id=?", (ts, row["id"]))
+        log_event(c, "dispatch.updated", "dispatch", row["id"],
+                  {"status": "superseded", "via": via})
 
 
 REVIEW_DISPATCH_PREFIX = "[auto review]"  # probe tt-review 발령문 머리(_review_dispatch_message)
@@ -212,7 +235,7 @@ def close_review_dispatches(c, issue_id, via, agent=None):
                   {"run_state": "finished", "via": via})
     rows = c.execute(
         "SELECT id, agent FROM dispatches WHERE issue_id=? AND message LIKE ? "
-        "AND status IN ('error','queued')", (issue_id, like)).fetchall()
+        "AND status IN ('error','queued','deferred')", (issue_id, like)).fetchall()
     for r in filter(mine, rows):
         c.execute("UPDATE dispatches SET status='superseded', ended_at=? WHERE id=?",
                   (ts, r["id"]))
@@ -242,6 +265,8 @@ def finish_submit_dispatches(c, issue_id, submitter):
     에이전트 행은 건드리지 않는다."""
     if not submitter:
         return
+    # 31RN: 제출자가 보류 중이던 지시(예: review-fix)를 직접 처리하고 제출했다.
+    close_deferred_dispatches(c, issue_id, "submit", agent=submitter)
     ph = ",".join("?" * len(config.ACTIVE_RUN_STATES))
     rows = c.execute(
         f"SELECT d.id FROM dispatches d JOIN agents a ON a.name=d.agent "
@@ -718,6 +743,61 @@ def deliver(url, secret, payload):
     return code, ctx
 
 
+# 31RN: 보류·재전달이 아직 유효한 행 — 발령 당시 카드 생애주기 스냅샷(회차·상태·제출
+# 개정)이 그대로이고 카드가 열려 있다(dispatches 행 문맥의 SQL 조건). 하나라도 바뀌면
+# 지시는 낡았다(사람이 직접 처리·재제출·전이). 판정과 갱신을 한 문장에 넣어 어떤
+# 경로의 전환과 겹쳐도 원자적이다(리뷰 17262 상태, 17268 같은 회차 재제출).
+DEFERRABLE_SQL = (
+    "EXISTS (SELECT 1 FROM issues i WHERE i.id=dispatches.issue_id "
+    "AND i.state NOT IN ('done','cancelled') AND i.archived=0 "
+    "AND (dispatches.attempt IS NULL OR dispatches.attempt >= i.execution_attempt) "
+    "AND (dispatches.issue_state IS NULL OR dispatches.issue_state = i.state) "
+    "AND (dispatches.issue_rev IS NULL OR dispatches.issue_rev = i.submission_revision))")
+
+
+def supersede_stale_deferrable(c, did, via):
+    """보류·재전달 대상이 낡았으면(DEFERRABLE_SQL 거짓) superseded로 닫고 True."""
+    res = c.execute(
+        "UPDATE dispatches SET status='superseded', ended_at=?, retry_after=NULL, "
+        "delivery_lease=NULL WHERE id=? AND status IN ('queued','error','deferred') "
+        f"AND NOT {DEFERRABLE_SQL}", (dbmod.now(), did))
+    if res.rowcount == 1:
+        log_event(c, "dispatch.updated", "dispatch", did, {"status": "superseded", "via": via})
+        return True
+    return False
+
+
+HUMAN_HOLD_DEFAULT_S = 300   # until 없는 human-in-control 503 — 짧게 보류
+HUMAN_HOLD_MAX_S = 7200      # 수신기가 준 until 상한(시계 어긋남·과도한 보류 방지)
+
+
+def human_hold_until(err):
+    """31RN — 수신기의 503 {"error":"human-in-control","until":ISO}를 보류 시각으로.
+
+    사람 제어 503이 아니면 None(기존 실패 처리). until이 없거나 읽을 수 없거나 이미
+    지났으면 HUMAN_HOLD_DEFAULT_S, 너무 멀면 HUMAN_HOLD_MAX_S로 자른다."""
+    if getattr(err, "code", None) != 503:
+        return None
+    try:
+        body = json.loads(err.read(4096) or b"{}")
+    except Exception:
+        return None
+    if not isinstance(body, dict) or body.get("error") != "human-in-control":
+        return None
+    now = datetime.now().astimezone()
+    until = None
+    try:
+        until = datetime.fromisoformat(str(body.get("until") or ""))
+        if until.tzinfo is None:
+            until = until.astimezone()
+    except ValueError:
+        until = None
+    if until is None or until <= now:
+        until = now + timedelta(seconds=HUMAN_HOLD_DEFAULT_S)
+    until = min(until, now + timedelta(seconds=HUMAN_HOLD_MAX_S))
+    return until.astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
 # ── dispatch 배달·투영 (AK87-4 — 라우터는 입출력만, 로직은 service로) ──
 
 def insert_dispatch_row(c, issue_id, p, ag, agent_name, idem, attempt, inh_ctx):
@@ -739,6 +819,11 @@ def insert_dispatch_row(c, issue_id, p, ag, agent_name, idem, attempt, inh_ctx):
                     (issue_id, agent_name, p.author, p.message, inh_ctx, "queued", dbmod.now(),
                      ag["model"] or "", idem, attempt,
                      dbmod.now(), "queued" if _poll else "")).lastrowid
+    # 31RN 리뷰 17262: 발령 당시 카드 상태 — 첫 전달의 늦은 보류 응답이 상태가 바뀐
+    # 카드에 낡은 지시를 남기지 않게(DEFERRABLE_SQL).
+    c.execute("UPDATE dispatches SET issue_state=(SELECT state FROM issues WHERE id=?), "
+              "issue_rev=(SELECT submission_revision FROM issues WHERE id=?) WHERE id=?",
+              (issue_id, issue_id, did))
     log_event(c, "dispatch.created", "dispatch", did,
               {"agent": agent_name, "issue_id": issue_id,
                "preview": p.message[:120]})
@@ -753,24 +838,63 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
     성공 시에만 응답 token으로 갱신. TPRQ: 같은 did의 재시도마다 댓글을 쌓지 않는다 —
     첫 실패만 타임라인에 남기고 이후는 행의 fail_count·detail로 추적한다."""
     status, detail, dctx = ("queued", "", "") if poll_mode else ("ok", "", "")
+    retry_after = None
     if not poll_mode:
         try:
             code, dctx = deliver(ag["base_url"], ag["secret"], payload)
             if code >= 300:
                 status, detail = "error", f"HTTP {code}"
+        except urllib.error.HTTPError as e:
+            retry_after = human_hold_until(e)
+            if retry_after:
+                status, detail = "deferred", f"human-in-control until {retry_after}"
+            else:
+                status, detail = "error", f"{type(e).__name__}: {e}"[:300]
         except Exception as e:
             status, detail = "error", f"{type(e).__name__}: {e}"[:300]
     with ctx.con() as c:
+        if status == "deferred":
+            # 31RN: 수신기가 사람 제어 중이라 의도적으로 거절했다 — 장애가 아니다.
+            # fail_count·실패 댓글·last_err를 건드리지 않고 until 뒤 재전달을 기다린다.
+            prev = c.execute("SELECT status FROM dispatches WHERE id=?", (did,)).fetchone()
+            # 전달 중에 행이 닫혔으면(상태 변경·제출·종료 → superseded) 늦은 503이 되살리지
+            # 않는다 — 판정과 갱신을 한 조건부 UPDATE로(리뷰 17256 P2).
+            # 리뷰 17262 P1: 발령 뒤 카드 상태·회차가 바뀌었으면 보류하지 않고 폐기한다.
+            res = c.execute("UPDATE dispatches SET status='deferred', detail=?, delivery_lease=NULL, "
+                            "retry_after=? WHERE id=? AND status IN ('queued','error','deferred') "
+                            f"AND {DEFERRABLE_SQL}", (detail, retry_after, did))
+            if res.rowcount != 1:
+                supersede_stale_deferrable(c, did, "late-hold")
+                c.commit()
+                return
+            c.execute("UPDATE agents SET last_err='' WHERE name=?", (ag["name"],))
+            log_event(c, "dispatch.updated", "dispatch", did,
+                      {"status": "deferred", "retry_after": retry_after})
+            if not prev or prev["status"] != "deferred":
+                hold_body = (f"⏸ hook dispatch #{did} → {p.agent} 보류: 사람 입력 중"
+                             f"(human-in-control) — {retry_after[11:16]} 이후 재전달 (실패 아님)")
+                c.execute("INSERT INTO comments (issue_id, author, body, ts) VALUES (?,?,?,?)",
+                          (issue_id, "tt-server", hold_body, dbmod.now()))
+                log_event(c, "comment.added", "issue", issue_id,
+                          {"author": "tt-server", "preview": hold_body[:120]})
+            c.commit()
+            return
         if status == "ok":
             # TPRQ: 성공 시 실패 카운터 초기화 — 다음 실패가 다시 첫 실패로 기록된다
             c.execute("UPDATE dispatches SET status=?, detail=?, context=?, delivery_lease=NULL, "
-                      "fail_count=0, last_fail_at=NULL WHERE id=?", (status, detail, dctx, did))
+                      "fail_count=0, last_fail_at=NULL, retry_after=NULL WHERE id=?",
+                      (status, detail, dctx, did))
         elif status == "error":
             fail_n = c.execute("SELECT COALESCE(fail_count,0)+1 FROM dispatches WHERE id=?",
                                (did,)).fetchone()[0]
-            c.execute("UPDATE dispatches SET status=?, detail=?, delivery_lease=NULL, "
-                      "fail_count=?, last_fail_at=? WHERE id=?",
-                      (status, detail, fail_n, dbmod.now(), did))
+            res = c.execute("UPDATE dispatches SET status=?, detail=?, delivery_lease=NULL, "
+                            "fail_count=?, last_fail_at=?, retry_after=NULL WHERE id=? "
+                            "AND status IN ('queued','error','deferred')",
+                            (status, detail, fail_n, dbmod.now(), did))
+            if res.rowcount != 1:
+                # 31RN 리뷰 17256 P2: 전달 중 닫힌 행을 error(재전달 대상)로 되살리지 않는다
+                c.commit()
+                return
         else:
             fail_n = 0
         if not poll_mode:

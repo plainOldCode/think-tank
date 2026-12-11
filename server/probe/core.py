@@ -376,7 +376,21 @@ def _unreachable_reviewers(rows, now=None):
     window = _unreachable_cooldown_sec()
     out = set()
     for x in rows or []:
-        if not isinstance(x, dict) or x.get("status") != "error" or not x.get("agent"):
+        if not isinstance(x, dict) or not x.get("agent"):
+            continue
+        if x.get("status") == "deferred":
+            # 31RN: 사람 제어 보류 중인 리뷰어 — 재전달 시각 전에는 폴백 리뷰어를 고른다.
+            if (x.get("message") or "").startswith(REVIEW_DISPATCH_PREFIX):
+                try:
+                    ra = datetime.fromisoformat(x.get("retry_after") or "")
+                    if ra.tzinfo is None:
+                        ra = ra.replace(tzinfo=timezone.utc)
+                    if ra > now:
+                        out.add(x["agent"])
+                except ValueError:
+                    pass
+            continue
+        if x.get("status") != "error":
             continue
         if not (x.get("message") or "").startswith(REVIEW_DISPATCH_PREFIX):
             continue
@@ -521,6 +535,7 @@ def run_once(url):
         print(time.strftime("%F %T"), a, flush=True)
         execute(url, a)
     sweep_stalls(url)
+    redeliver_deferred(url)
     # 내장화 관측점: 서버 로그에서 사이클 생존을 확인 가능하게(빈 라운드도 1행)
     skips = snap.get("probe_skips") or {}
     print(time.strftime("%F %T"),
@@ -528,6 +543,22 @@ def run_once(url):
           + (f" skips={json.dumps(skips, ensure_ascii=False, sort_keys=True)}" if skips else ""),
           flush=True)
     return acts
+
+
+def redeliver_deferred(url):
+    """31RN — 사람 제어 보류(deferred) 지시 중 재전달 시각이 지난 것을 서버가 다시 보낸다.
+    발령자(수동 tt dispatch 포함)가 다시 POST하지 않아도 until 뒤 전달된다. 실패해도
+    probe 사이클은 계속한다."""
+    try:
+        out = api(url, "/dispatches/deferred/redeliver", "POST", {}) or {}
+    except Exception as e:
+        print(time.strftime("%F %T"), f"[probe] deferred 재전달 실패: {str(e)[:120]}", flush=True)
+        return None
+    for r in out.get("redelivered") or []:
+        print(time.strftime("%F %T"),
+              f"[probe] deferred 재전달 #{r.get('id')} {r.get('issue_id')} → {r.get('status')}",
+              flush=True)
+    return out
 
 
 def sweep_stalls(url):

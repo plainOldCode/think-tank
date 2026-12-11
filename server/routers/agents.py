@@ -25,6 +25,31 @@ DELIVERY_BACKOFF_CAP_S = 600
 DELIVERY_NOTIFY_FAILS = 5  # webhook 타임아웃(10s)의 3배 — 전달 lease 만료 기준 (R4)
 
 
+def _age_s(ts, default):
+    try:
+        return (datetime.now().astimezone() - datetime.fromisoformat(ts)).total_seconds()
+    except (TypeError, ValueError):
+        return default
+
+
+def _not_yet_due(row) -> bool:
+    """재전달 시각 전인가 — TPRQ error backoff, 31RN deferred retry_after.
+
+    _claim_redelivery·_redeliver_wanted 공용(두 경로가 같은 조건이어야 경합에서
+    한쪽만 웹훅을 친다)."""
+    keys = row.keys()
+    if row["status"] == "error":
+        fc = (row["fail_count"] if "fail_count" in keys else 0) or 0
+        lfa = row["last_fail_at"] if "last_fail_at" in keys else None
+        if fc and lfa:
+            delay = min(DELIVERY_RECOVER_S * 2 ** (fc - 1), DELIVERY_BACKOFF_CAP_S)
+            return _age_s(lfa, delay) < delay
+    if row["status"] == "deferred":
+        ra = row["retry_after"] if "retry_after" in keys else None
+        return bool(ra) and _age_s(ra, 0) < 0
+    return False
+
+
 def _claim_redelivery(c, row):
     """복구 재전달 선점 (리뷰 R4) — 재전달 자격(status ∈ error/queued)과 전달
     lease 신선도를 조건부 갱신 하나로 원자 검사한다. 성공 시 행에 보존된 resume
@@ -33,23 +58,20 @@ def _claim_redelivery(c, row):
     진입점이 이 함수 하나를 통과해야 동일 did 이중 웹훅이 불가능하다."""
     # TPRQ: 연속 실패 error 행은 지수 backoff 경과 전에 선점하지 않는다
     # (30s→60s→120s… 상한 600s). queued(크래시 잔재)는 기존 30s 회복 그대로.
-    if row["status"] == "error":
-        fc = (row["fail_count"] if "fail_count" in row.keys() else 0) or 0
-        lfa = row["last_fail_at"] if "last_fail_at" in row.keys() else None
-        if fc and lfa:
-            delay = min(DELIVERY_RECOVER_S * 2 ** (fc - 1), DELIVERY_BACKOFF_CAP_S)
-            try:
-                age = (datetime.now().astimezone()
-                       - datetime.fromisoformat(lfa)).total_seconds()
-            except ValueError:
-                age = delay
-            if age < delay:
-                return None
+    # 31RN: deferred(사람 제어 보류)는 retry_after 전에 선점하지 않는다.
+    if _not_yet_due(row):
+        return None
+    # 31RN 리뷰 17262 P1: 판정에 쓴 행 값(status·retry_after·last_fail_at)이 선점 시점에도
+    # 그대로인지 같은 UPDATE에서 비교한다(CAS) — 읽은 뒤 다른 호출자가 보류를 연장하거나
+    # 실패를 기록했으면 선점하지 않는다.
+    keys = row.keys()
+    cas = [k for k in ("retry_after", "last_fail_at") if k in keys]  # 행이 가진 열만(구 스키마 호환)
     res = c.execute(
         "UPDATE dispatches SET delivery_lease=? WHERE id=? AND "
-        "status IN ('error','queued') AND "
+        "status IN ('error','queued','deferred') AND status=? AND "
+        + "".join(f"{k} IS ? AND " for k in cas) +
         "(delivery_lease IS NULL OR delivery_lease < ?)",
-        (dbmod.now(), row["id"],
+        (dbmod.now(), row["id"], row["status"], *(row[k] for k in cas),
          (datetime.now().astimezone() - timedelta(seconds=DELIVERY_RECOVER_S))
          .strftime("%Y-%m-%dT%H:%M:%S%z")))
     if res.rowcount != 1:
@@ -62,21 +84,10 @@ def _redeliver_wanted(row) -> bool:
     신선도를 함께 본다. lease는 "전달 소유권" — 신선한 lease(복구 전달 진행 중인
     error 포함)는 기수락, 무 lease·만료(전달 전 크래시 잔재)만 복구 대상이다.
     선점 UPDATE와 동일 조건이라 경합에서도 한쪽만 웹훅을 친다."""
-    if row["status"] not in ("error", "queued"):
+    if row["status"] not in ("error", "queued", "deferred"):
         return False
-    if row["status"] == "error":
-        # TPRQ: backoff 미경과 재전송은 기수락 — _claim_redelivery와 동일 조건.
-        fc = (row["fail_count"] if "fail_count" in row.keys() else 0) or 0
-        lfa = row["last_fail_at"] if "last_fail_at" in row.keys() else None
-        if fc and lfa:
-            delay = min(DELIVERY_RECOVER_S * 2 ** (fc - 1), DELIVERY_BACKOFF_CAP_S)
-            try:
-                age = (datetime.now().astimezone()
-                       - datetime.fromisoformat(lfa)).total_seconds()
-            except ValueError:
-                age = delay
-            if age < delay:
-                return False
+    if _not_yet_due(row):
+        return False
     lease = row["delivery_lease"]
     if not lease:
         return True
@@ -294,6 +305,56 @@ def delete_agent(name: str, ctx: Ctx = Depends(get_ctx)):
         if res.rowcount != 1:
             raise HTTPException(404, f"agent {name} not found")
     return {"ok": True}
+
+
+DEFERRED_SWEEP_LIMIT = 20
+
+
+@router.post("/dispatches/deferred/redeliver",
+             summary="31RN: redeliver human-hold deferred dispatches whose retry_after has passed "
+                     "(probe calls this every cycle)",
+             description="status='deferred'(수신기 사람 제어 보류) 행 중 retry_after가 지난 것을 같은 "
+                         "행·같은 본문으로 다시 보낸다 — 발령자가 다시 POST하지 않아도 until 뒤 전달된다. "
+                         "선점은 POST /dispatch 재전달과 같은 _claim_redelivery(이중 웹훅 불가). "
+                         "리뷰 발령([auto review])은 probe가 리뷰 계약을 실어 다시 발령하므로 제외. "
+                         "종료·이전 회차 카드의 행은 전달하지 않고 superseded로 닫는다.")
+def redeliver_deferred(request: Request, ctx: Ctx = Depends(get_ctx)):
+    out = []
+    with ctx.con() as c:
+        rows = c.execute(
+            "SELECT * FROM dispatches WHERE status='deferred' AND retry_after IS NOT NULL "
+            "AND message NOT LIKE ? ORDER BY retry_after LIMIT ?",
+            (service.REVIEW_DISPATCH_PREFIX + "%", DEFERRED_SWEEP_LIMIT * 5)).fetchall()
+    for row in rows:
+        if len(out) >= DEFERRED_SWEEP_LIMIT:
+            break
+        if _not_yet_due(row):
+            continue
+        with ctx.con() as c:
+            # 리뷰 17262: 종료·이전 회차·발령 뒤 상태가 바뀐 카드의 행은 전달하지 않고 닫는다
+            if service.supersede_stale_deferrable(c, row["id"], "deferred-sweep"):
+                c.commit()
+                continue
+            issue = c.execute("SELECT * FROM issues WHERE id=?", (row["issue_id"],)).fetchone()
+            ag = c.execute("SELECT * FROM agents WHERE name=?", (row["agent"],)).fetchone()
+            if issue is None or not ag or not ag["enabled"]:
+                continue
+            claimed = _claim_redelivery(c, row)
+            if claimed is None:
+                continue
+            tail = dbmod.comments_of(c, row["issue_id"])[-20:]
+            c.commit()
+        p = SimpleNamespace(agent=row["agent"], author=row["author"], message=row["message"],
+                            fresh=False, work_contract=None)
+        payload = _dispatch_payload(issue, ag, p, row["id"], row["issue_id"], request, ctx,
+                                    claimed, tail, agent_name=row["agent"],
+                                    approves=row["approves_dispatch"])
+        service.dispatch_delivery_projection(ctx, ag, p, row["id"], row["issue_id"], payload,
+                                             False, DELIVERY_NOTIFY_FAILS)
+        with ctx.con() as c:
+            st = c.execute("SELECT status FROM dispatches WHERE id=?", (row["id"],)).fetchone()
+        out.append({"id": row["id"], "issue_id": row["issue_id"], "status": st["status"]})
+    return {"redelivered": out}
 
 
 @router.post("/issues/{issue_id}/dispatch", status_code=201,

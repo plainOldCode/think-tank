@@ -42,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 class Hook(BaseHTTPRequestHandler):
     received = []
     mode = "ok"
+    until = ""  # 31RN: mode="human"일 때 503 본문의 until
 
     def do_POST(self):
         n = int(self.headers.get("content-length", 0))
@@ -51,6 +52,17 @@ class Hook(BaseHTTPRequestHandler):
         if Hook.mode == "fail":
             self.send_response(500)
             self.end_headers()
+            return
+        if Hook.mode in ("human", "busy"):
+            # 31RN: claude 어댑터의 503 두 갈래 — 사람 제어(until 동봉) / 작업 중
+            body = ({"error": "human-in-control", "until": Hook.until} if Hook.mode == "human"
+                    else {"error": "claude busy"})
+            data = json.dumps(body).encode()
+            self.send_response(503)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         payload = json.dumps({"context": "ses_X1"}).encode() if Hook.mode == "ctx" else b"{}"
         self.send_response(200)
@@ -62,7 +74,7 @@ class Hook(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def hook_server():
-    Hook.received, Hook.mode = [], "ok"
+    Hook.received, Hook.mode, Hook.until = [], "ok", ""
     srv = HTTPServer(("127.0.0.1", 0), Hook)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}/hook"

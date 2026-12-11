@@ -145,7 +145,7 @@ def test_태그_없는_프롬프트는_사람_입력이라_자동_입력을_멈�
     mod.on_hook({"hook_event_name": "Stop"}, pane=PANE)
     before = calls.read_text() if calls.exists() else ""
     code, body = _deliver(url)
-    assert code == 503 and body["error"] == "human-in-control"
+    assert code == 503 and body["error"] == "human-in-control" and body.get("until")
     after = calls.read_text() if calls.exists() else ""
     assert "send-keys" not in after[len(before):]            # 사람 세션에 끼어들지 않는다
 
@@ -348,6 +348,9 @@ def test_예약_후_최초_키_직전에_사람이_오면_키를_보내지_않�
     fired = _human_at(mod, monkeypatch, lambda a: a[:1] == ("send-keys",) and "C-u" in a)
     code, body = _deliver(url, did=71)
     assert fired and code == 503 and body["error"] == "human-in-control"
+    # 31RN: 입력 중 전환 경로도 until을 실어 서버가 보류 시각을 안다
+    from datetime import datetime
+    assert datetime.fromisoformat(body["until"]) > datetime.now().astimezone()
     assert not _sends(calls)
     assert "71" not in read_jobs(mod)
 
