@@ -35,6 +35,7 @@ REVIEW_CONTRACT = {
                     "판정 정본은 TT 카드 코멘트, PR 코멘트는 선택적 미러다. "
                     "첫 줄 'review: approve' 또는 'review: request-changes', 둘째 줄은 "
                     "GET /issues/ID의 review_subject(TT#ID@aN/hash)를 그대로 쓴다. "
+                    "request-changes면 셋째 줄에 '사유: <분류,...>'를 쓴다 — 분류: head(보고·PR head 불일치) conflict(base 충돌) access(위치·접근 불가) evidence(증거·실행 기록) acceptance(완료 기준) security migration contract(문서·계약) test correctness(구현 결함) style. "
                     "현재 보고와 완료 기준 및 산출물 위치를 확인하고 접근 불가·미검증을 승인하지 않는다. "
                     "delivery.mode=pr이면 보고의 전체 head_sha와 PR 최신 head가 일치해야 승인한다. "
                     "head가 달라졌으면 수정 보고 재제출을 요구한다. PR 선택 작업은 승인 후 병합 확인이 종결 조건이다. "

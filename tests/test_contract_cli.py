@@ -187,7 +187,7 @@ def test_pr_flags_fill_delivery(cli, tmp_path):
     iid, path = claimed_report(run, tmp_path)
     head = "a" * 40
     response = run("submit", iid, "--report", str(path), "--pr", "plainOldCode/think-tank#111",
-                   "--head", head, "--base", "main", "--json")
+                   "--head", head, "--base", "main", "--json", "--no-precheck")  # 가짜 head — 4EN8 사전 체크 대상 아님
     assert response.returncode == 0, response.stderr
     delivery = json.loads(response.stdout)["completion_report"]["delivery"]
     assert delivery == {"mode": "pr", "provider": "github", "repo": "plainOldCode/think-tank",

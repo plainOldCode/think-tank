@@ -302,6 +302,10 @@ def _review_repo(core, url, cur):
     return repo or None
 
 
+# 4EN8: 반려 사유 분류 — verdicts.rejection_labels가 이 줄을 우선 판독한다
+REASON_HINT = "request-changes면 셋째 줄에 '사유: <분류,...>'를 쓴다 — 분류: head(보고·PR head 불일치) conflict(base 충돌) access(위치·접근 불가) evidence(증거·실행 기록) acceptance(완료 기준) security migration contract(문서·계약) test correctness(구현 결함) style. "
+
+
 def _review_dispatch_message(act, target, repo=None):
     """tt-review 지시문 — 리뷰어 점유 후 발송 본문."""
     if repo:
@@ -322,7 +326,9 @@ def _review_dispatch_message(act, target, repo=None):
         "다른 head를 검사했다면 승인 대신 보고 재제출을 요구하라. 승인 후 probe가 병합을 확인한다. "
         "구현 코드는 수정하지 않는다. 판정 정본은 TT 카드 코멘트이며 PR 코멘트는 선택적 미러다. "
         f"author={target}, 첫 줄 'review: approve' 또는 'review: request-changes', "
-        f"둘째 줄은 정확히 '{act['subject']}'. 근거와 검증 한계를 덧붙이고 종료하라."
+        f"둘째 줄은 정확히 '{act['subject']}'. "
+        + REASON_HINT +
+        "근거와 검증 한계를 덧붙이고 종료하라."
     )
 
 
