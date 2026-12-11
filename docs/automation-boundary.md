@@ -133,3 +133,5 @@
 - 원 분석: 본 카드 본문(사람 승인 11건 전수 검토, 2026-10-13)
 - 소비 예정: M4SDWRY9-K91X(임베딩 입력에 본 문서 포함 — 경계 감지용)
 - 라벨 의미: server/policy.py LABEL_SEMANTICS(FHH8), needs-human = 자동화 정지
+
+<!-- FY4K docs-only CI path probe — PR to be closed -->
