@@ -261,3 +261,76 @@ def test_P2_전달_중_닫힌_행은_늦은_실패도_error로_되살리지_않�
     client.post("/dispatches/deferred/redeliver")
     row = _row(client, d["id"])
     assert row["status"] == "superseded" and row["fail_count"] == 0
+
+
+# ── 리뷰 17262 반영 ─────────────────────────────────────────────────────────
+
+def test_17262_읽은_뒤_보류가_연장되면_선점하지_않는다(client, hook_server):
+    """sweep이 행을 읽은 뒤 다른 호출자가 503을 받아 보류를 연장 — 낡은 행 값으로는 선점 불가."""
+    from routers import agents as agents_router
+    issue, d = _held(client, hook_server)
+    _set(client, d["id"], retry_after=_ts(-1))
+    with client.app.state.ctx.con() as c:
+        stale = c.execute("SELECT * FROM dispatches WHERE id=?", (d["id"],)).fetchone()
+    _set(client, d["id"], retry_after=_ts(1800))          # 다른 호출자의 연장
+    with client.app.state.ctx.con() as c:
+        assert agents_router._claim_redelivery(c, stale) is None
+        fresh = c.execute("SELECT * FROM dispatches WHERE id=?", (d["id"],)).fetchone()
+        assert agents_router._claim_redelivery(c, fresh) is None   # 새 값은 기한 전
+    Hook.received.clear()
+    Hook.mode = "ok"
+    assert client.post("/dispatches/deferred/redeliver").json() == {"redelivered": []}
+    assert Hook.received == []
+
+
+def test_17262_sweep과_재발령이_겹쳐도_연장된_기한_전에는_웹훅이_없다(client, hook_server,
+                                                               monkeypatch):
+    """sweep이 행 목록을 읽은 직후 수동 재발령이 503을 받아 보류를 연장한다."""
+    from routers import agents as agents_router
+    issue, d = _held(client, hook_server)
+    _set(client, d["id"], retry_after=_ts(-1))
+    real_due = agents_router._not_yet_due
+    fired = []
+
+    def not_yet_due(row):
+        if not fired:
+            fired.append(1)
+            Hook.until = _ts(1800)  # 수신기는 여전히 사람 제어
+            r = client.post(f"/issues/{issue['id']}/dispatch", json=MSG).json()
+            assert r["status"] == "deferred"
+        return real_due(row)
+    monkeypatch.setattr(agents_router, "_not_yet_due", not_yet_due)
+    Hook.received.clear()
+    client.post("/dispatches/deferred/redeliver")
+    assert len(Hook.received) == 1          # 수동 재발령 1회뿐, sweep의 추가 전달 없음
+    assert _row(client, d["id"])["retry_after"] == Hook.until
+
+
+def test_17262_첫_전달의_늦은_503은_상태가_바뀐_카드에_보류를_남기지_않는다(client, hook_server,
+                                                                   monkeypatch):
+    client.post("/agents", json={"name": "demo", "base_url": hook_server})
+    issue = mk(client, title="첫 전달 경합")
+
+    def change_state():
+        with client.app.state.ctx.con() as c:
+            service.bump(c, issue["id"], {"state": "in_progress"})
+    monkeypatch.setattr(service, "deliver", _human_503_after(client, change_state))
+    d = client.post(f"/issues/{issue['id']}/dispatch", json=MSG).json()
+    assert d["status"] == "superseded"
+    assert _row(client, d["id"])["retry_after"] is None
+    assert not [b for b in _server_comments(client, issue["id"]) if b.startswith("⏸")]
+    monkeypatch.undo()
+    Hook.received.clear()
+    Hook.mode = "ok"
+    assert client.post("/dispatches/deferred/redeliver").json() == {"redelivered": []}
+    assert Hook.received == []
+
+
+def test_17262_발령_당시_상태와_다른_보류행은_sweep이_닫는다(client, hook_server):
+    issue, d = _held(client, hook_server)
+    assert _row(client, d["id"])["issue_state"] == issue["state"]
+    _set(client, d["id"], retry_after=_ts(-1), issue_state="__other__")
+    Hook.received.clear()
+    Hook.mode = "ok"
+    assert client.post("/dispatches/deferred/redeliver").json() == {"redelivered": []}
+    assert Hook.received == [] and _row(client, d["id"])["status"] == "superseded"

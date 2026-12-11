@@ -119,7 +119,8 @@ CREATE TABLE IF NOT EXISTS dispatches (
   delivery_lease TEXT,
   fail_count INTEGER NOT NULL DEFAULT 0,
   last_fail_at TEXT,
-  retry_after TEXT
+  retry_after TEXT,
+  issue_state TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
   -- 변경 이벤트 outbox (TT 개선#2): 단조 seq, 변경과 같은 트랜잭션에서 기록 —
@@ -325,7 +326,9 @@ def connect(path):
                 # 일반 dispatch는 NULL — 러너는 이 값이 실린 승인만 held를 푼다.
                 "approves_dispatch INTEGER",
                 # 31RN: status='deferred'(수신기 사람 제어) 행의 재전달 가능 시각.
-                "retry_after TEXT"):
+                "retry_after TEXT",
+                # 31RN 리뷰 17262: 발령 당시 카드 상태 — 늦은 보류 응답의 유효성 판정용.
+                "issue_state TEXT"):
         try:
             con.execute(f"ALTER TABLE dispatches ADD COLUMN {col}")
         except sqlite3.OperationalError:

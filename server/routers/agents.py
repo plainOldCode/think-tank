@@ -61,11 +61,17 @@ def _claim_redelivery(c, row):
     # 31RN: deferred(사람 제어 보류)는 retry_after 전에 선점하지 않는다.
     if _not_yet_due(row):
         return None
+    # 31RN 리뷰 17262 P1: 판정에 쓴 행 값(status·retry_after·last_fail_at)이 선점 시점에도
+    # 그대로인지 같은 UPDATE에서 비교한다(CAS) — 읽은 뒤 다른 호출자가 보류를 연장하거나
+    # 실패를 기록했으면 선점하지 않는다.
+    keys = row.keys()
+    cas = [k for k in ("retry_after", "last_fail_at") if k in keys]  # 행이 가진 열만(구 스키마 호환)
     res = c.execute(
         "UPDATE dispatches SET delivery_lease=? WHERE id=? AND "
-        "status IN ('error','queued','deferred') AND "
+        "status IN ('error','queued','deferred') AND status=? AND "
+        + "".join(f"{k} IS ? AND " for k in cas) +
         "(delivery_lease IS NULL OR delivery_lease < ?)",
-        (dbmod.now(), row["id"],
+        (dbmod.now(), row["id"], row["status"], *(row[k] for k in cas),
          (datetime.now().astimezone() - timedelta(seconds=DELIVERY_RECOVER_S))
          .strftime("%Y-%m-%dT%H:%M:%S%z")))
     if res.rowcount != 1:
@@ -313,7 +319,6 @@ DEFERRED_SWEEP_LIMIT = 20
                          "리뷰 발령([auto review])은 probe가 리뷰 계약을 실어 다시 발령하므로 제외. "
                          "종료·이전 회차 카드의 행은 전달하지 않고 superseded로 닫는다.")
 def redeliver_deferred(request: Request, ctx: Ctx = Depends(get_ctx)):
-    now = dbmod.now()
     out = []
     with ctx.con() as c:
         rows = c.execute(
@@ -326,17 +331,13 @@ def redeliver_deferred(request: Request, ctx: Ctx = Depends(get_ctx)):
         if _not_yet_due(row):
             continue
         with ctx.con() as c:
+            # 리뷰 17262: 종료·이전 회차·발령 뒤 상태가 바뀐 카드의 행은 전달하지 않고 닫는다
+            if service.supersede_stale_deferrable(c, row["id"], "deferred-sweep"):
+                c.commit()
+                continue
             issue = c.execute("SELECT * FROM issues WHERE id=?", (row["issue_id"],)).fetchone()
             ag = c.execute("SELECT * FROM agents WHERE name=?", (row["agent"],)).fetchone()
-            stale = (issue is None or issue["state"] in ("done", "cancelled") or issue["archived"]
-                     or (row["attempt"] is not None and row["attempt"] < issue["execution_attempt"]))
-            if stale or not ag or not ag["enabled"]:
-                if stale:
-                    c.execute("UPDATE dispatches SET status='superseded', ended_at=?, "
-                              "retry_after=NULL WHERE id=? AND status='deferred'", (now, row["id"]))
-                    service.log_event(c, "dispatch.updated", "dispatch", row["id"],
-                                      {"status": "superseded", "via": "deferred-sweep"})
-                    c.commit()
+            if issue is None or not ag or not ag["enabled"]:
                 continue
             claimed = _claim_redelivery(c, row)
             if claimed is None:

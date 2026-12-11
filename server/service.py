@@ -743,6 +743,28 @@ def deliver(url, secret, payload):
     return code, ctx
 
 
+# 31RN 리뷰 17262: 보류·재전달이 아직 유효한 행 — 카드가 열려 있고, 같은 회차이며,
+# 발령 당시 카드 상태 그대로다(dispatches 행 문맥의 SQL 조건). 판정과 갱신을 한 문장에
+# 넣어 상태 전환과 겹쳐도 원자적이다.
+DEFERRABLE_SQL = (
+    "EXISTS (SELECT 1 FROM issues i WHERE i.id=dispatches.issue_id "
+    "AND i.state NOT IN ('done','cancelled') AND i.archived=0 "
+    "AND (dispatches.attempt IS NULL OR dispatches.attempt >= i.execution_attempt) "
+    "AND (dispatches.issue_state IS NULL OR dispatches.issue_state = i.state))")
+
+
+def supersede_stale_deferrable(c, did, via):
+    """보류·재전달 대상이 낡았으면(DEFERRABLE_SQL 거짓) superseded로 닫고 True."""
+    res = c.execute(
+        "UPDATE dispatches SET status='superseded', ended_at=?, retry_after=NULL, "
+        "delivery_lease=NULL WHERE id=? AND status IN ('queued','error','deferred') "
+        f"AND NOT {DEFERRABLE_SQL}", (dbmod.now(), did))
+    if res.rowcount == 1:
+        log_event(c, "dispatch.updated", "dispatch", did, {"status": "superseded", "via": via})
+        return True
+    return False
+
+
 HUMAN_HOLD_DEFAULT_S = 300   # until 없는 human-in-control 503 — 짧게 보류
 HUMAN_HOLD_MAX_S = 7200      # 수신기가 준 until 상한(시계 어긋남·과도한 보류 방지)
 
@@ -795,6 +817,10 @@ def insert_dispatch_row(c, issue_id, p, ag, agent_name, idem, attempt, inh_ctx):
                     (issue_id, agent_name, p.author, p.message, inh_ctx, "queued", dbmod.now(),
                      ag["model"] or "", idem, attempt,
                      dbmod.now(), "queued" if _poll else "")).lastrowid
+    # 31RN 리뷰 17262: 발령 당시 카드 상태 — 첫 전달의 늦은 보류 응답이 상태가 바뀐
+    # 카드에 낡은 지시를 남기지 않게(DEFERRABLE_SQL).
+    c.execute("UPDATE dispatches SET issue_state=(SELECT state FROM issues WHERE id=?) "
+              "WHERE id=?", (issue_id, did))
     log_event(c, "dispatch.created", "dispatch", did,
               {"agent": agent_name, "issue_id": issue_id,
                "preview": p.message[:120]})
@@ -830,10 +856,12 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
             prev = c.execute("SELECT status FROM dispatches WHERE id=?", (did,)).fetchone()
             # 전달 중에 행이 닫혔으면(상태 변경·제출·종료 → superseded) 늦은 503이 되살리지
             # 않는다 — 판정과 갱신을 한 조건부 UPDATE로(리뷰 17256 P2).
+            # 리뷰 17262 P1: 발령 뒤 카드 상태·회차가 바뀌었으면 보류하지 않고 폐기한다.
             res = c.execute("UPDATE dispatches SET status='deferred', detail=?, delivery_lease=NULL, "
-                            "retry_after=? WHERE id=? AND status IN ('queued','error','deferred')",
-                            (detail, retry_after, did))
+                            "retry_after=? WHERE id=? AND status IN ('queued','error','deferred') "
+                            f"AND {DEFERRABLE_SQL}", (detail, retry_after, did))
             if res.rowcount != 1:
+                supersede_stale_deferrable(c, did, "late-hold")
                 c.commit()
                 return
             c.execute("UPDATE agents SET last_err='' WHERE name=?", (ag["name"],))
