@@ -301,6 +301,61 @@ def delete_agent(name: str, ctx: Ctx = Depends(get_ctx)):
     return {"ok": True}
 
 
+DEFERRED_SWEEP_LIMIT = 20
+
+
+@router.post("/dispatches/deferred/redeliver",
+             summary="31RN: redeliver human-hold deferred dispatches whose retry_after has passed "
+                     "(probe calls this every cycle)",
+             description="status='deferred'(수신기 사람 제어 보류) 행 중 retry_after가 지난 것을 같은 "
+                         "행·같은 본문으로 다시 보낸다 — 발령자가 다시 POST하지 않아도 until 뒤 전달된다. "
+                         "선점은 POST /dispatch 재전달과 같은 _claim_redelivery(이중 웹훅 불가). "
+                         "리뷰 발령([auto review])은 probe가 리뷰 계약을 실어 다시 발령하므로 제외. "
+                         "종료·이전 회차 카드의 행은 전달하지 않고 superseded로 닫는다.")
+def redeliver_deferred(request: Request, ctx: Ctx = Depends(get_ctx)):
+    now = dbmod.now()
+    out = []
+    with ctx.con() as c:
+        rows = c.execute(
+            "SELECT * FROM dispatches WHERE status='deferred' AND retry_after IS NOT NULL "
+            "AND message NOT LIKE ? ORDER BY retry_after LIMIT ?",
+            (service.REVIEW_DISPATCH_PREFIX + "%", DEFERRED_SWEEP_LIMIT * 5)).fetchall()
+    for row in rows:
+        if len(out) >= DEFERRED_SWEEP_LIMIT:
+            break
+        if _not_yet_due(row):
+            continue
+        with ctx.con() as c:
+            issue = c.execute("SELECT * FROM issues WHERE id=?", (row["issue_id"],)).fetchone()
+            ag = c.execute("SELECT * FROM agents WHERE name=?", (row["agent"],)).fetchone()
+            stale = (issue is None or issue["state"] in ("done", "cancelled") or issue["archived"]
+                     or (row["attempt"] is not None and row["attempt"] < issue["execution_attempt"]))
+            if stale or not ag or not ag["enabled"]:
+                if stale:
+                    c.execute("UPDATE dispatches SET status='superseded', ended_at=?, "
+                              "retry_after=NULL WHERE id=? AND status='deferred'", (now, row["id"]))
+                    service.log_event(c, "dispatch.updated", "dispatch", row["id"],
+                                      {"status": "superseded", "via": "deferred-sweep"})
+                    c.commit()
+                continue
+            claimed = _claim_redelivery(c, row)
+            if claimed is None:
+                continue
+            tail = dbmod.comments_of(c, row["issue_id"])[-20:]
+            c.commit()
+        p = SimpleNamespace(agent=row["agent"], author=row["author"], message=row["message"],
+                            fresh=False, work_contract=None)
+        payload = _dispatch_payload(issue, ag, p, row["id"], row["issue_id"], request, ctx,
+                                    claimed, tail, agent_name=row["agent"],
+                                    approves=row["approves_dispatch"])
+        service.dispatch_delivery_projection(ctx, ag, p, row["id"], row["issue_id"], payload,
+                                             False, DELIVERY_NOTIFY_FAILS)
+        with ctx.con() as c:
+            st = c.execute("SELECT status FROM dispatches WHERE id=?", (row["id"],)).fetchone()
+        out.append({"id": row["id"], "issue_id": row["issue_id"], "status": st["status"]})
+    return {"redelivered": out}
+
+
 @router.post("/issues/{issue_id}/dispatch", status_code=201,
              summary="Dispatch: deliver an instruction to a registered agent via webhook (agent needs a listening base_url; poll-only agents should use todo+comments instead)",
              description="Records message as a comment, POSTs the payload to the agent webhook (10s timeout), stores optional resume context, and files a tt-server system comment on delivery failure. Never changes issue state.")

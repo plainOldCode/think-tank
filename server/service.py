@@ -828,8 +828,14 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
             # 31RN: 수신기가 사람 제어 중이라 의도적으로 거절했다 — 장애가 아니다.
             # fail_count·실패 댓글·last_err를 건드리지 않고 until 뒤 재전달을 기다린다.
             prev = c.execute("SELECT status FROM dispatches WHERE id=?", (did,)).fetchone()
-            c.execute("UPDATE dispatches SET status='deferred', detail=?, delivery_lease=NULL, "
-                      "retry_after=? WHERE id=?", (detail, retry_after, did))
+            # 전달 중에 행이 닫혔으면(상태 변경·제출·종료 → superseded) 늦은 503이 되살리지
+            # 않는다 — 판정과 갱신을 한 조건부 UPDATE로(리뷰 17256 P2).
+            res = c.execute("UPDATE dispatches SET status='deferred', detail=?, delivery_lease=NULL, "
+                            "retry_after=? WHERE id=? AND status IN ('queued','error','deferred')",
+                            (detail, retry_after, did))
+            if res.rowcount != 1:
+                c.commit()
+                return
             c.execute("UPDATE agents SET last_err='' WHERE name=?", (ag["name"],))
             log_event(c, "dispatch.updated", "dispatch", did,
                       {"status": "deferred", "retry_after": retry_after})
@@ -850,9 +856,14 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
         elif status == "error":
             fail_n = c.execute("SELECT COALESCE(fail_count,0)+1 FROM dispatches WHERE id=?",
                                (did,)).fetchone()[0]
-            c.execute("UPDATE dispatches SET status=?, detail=?, delivery_lease=NULL, "
-                      "fail_count=?, last_fail_at=?, retry_after=NULL WHERE id=?",
-                      (status, detail, fail_n, dbmod.now(), did))
+            res = c.execute("UPDATE dispatches SET status=?, detail=?, delivery_lease=NULL, "
+                            "fail_count=?, last_fail_at=?, retry_after=NULL WHERE id=? "
+                            "AND status IN ('queued','error','deferred')",
+                            (status, detail, fail_n, dbmod.now(), did))
+            if res.rowcount != 1:
+                # 31RN 리뷰 17256 P2: 전달 중 닫힌 행을 error(재전달 대상)로 되살리지 않는다
+                c.commit()
+                return
         else:
             fail_n = 0
         if not poll_mode:
