@@ -154,6 +154,15 @@ does not attest your behavior; the report's own evidence blocks must carry it. `
 `inconclusive` reports may carry any level. The enum is advisory for v2.1 reports (optional,
 validated when present) and mandatory for v2.2.
 
+**Test scope (FY4K).** During a round run the tests that exercise what you changed (the changed
+modules' tests, the new regression tests with their red run, and the contract/doc parity tests) —
+those executed blocks are the behavioral evidence above. Do not re-run the whole suite on every
+resubmission: the full regression is carried by the CI run on the **same head** (`pytest -n auto`
+on every code PR). Cite it as an evidence block, e.g.
+`{"command": "CI run <run-id> tests @<head sha8>", "exit_code": 0, "output_snippet": "<N> passed"}`.
+Run the full suite yourself only when CI is unavailable for that head or you changed shared
+fixtures/test infrastructure.
+
 Flat top-level fields (`red_command`, `red_evidence`, `command`, `evidence`) remain forbidden
 for v2-family writes; reading legacy v1 reports stays supported. Submit with
 `tt submit ID --report report.json` (alias `tt done --report`); the submission lands in review.

@@ -26,6 +26,8 @@ jobs:
     runs-on: ${{ fromJSON(needs.runner-pick.outputs.runner) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # FY4K: PR 변경 범위(base…head) 판정용
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
@@ -33,10 +35,27 @@ jobs:
         with:
           node-version: "22"
       - run: uv venv --python 3.12 --clear .venv  # self-hosted는 워크스페이스 영속 — 잔존 .venv 충돌 방지
-      - run: uv pip install -p .venv/bin/python fastapi uvicorn pydantic httpx pytest
+      - run: uv pip install -p .venv/bin/python fastapi uvicorn pydantic httpx pytest pytest-xdist
       - run: bash scripts/secret-scan.sh .
-      - run: .venv/bin/python -m pytest tests/ -q
-      - run: .venv/bin/python -m pytest runner/test_tt_runner.py -q  # 러너 단위 95개 — S0BW
-      - run: node tests/smoke_mobile.mjs
-      - run: node tests/smoke_theme_wiring.mjs
-      - run: node tests/smoke_agent_board.mjs
+      # FY4K: PR이 문서(docs/·*.md)만 바꾸면 전체 시험 대신 문서 대조 시험만. main push는 항상 전체.
+      - id: scope
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            scope=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD | bash scripts/ci-scope.sh)
+          else
+            scope=full
+          fi
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "CI scope: $scope"
+      - if: steps.scope.outputs.scope == 'docs'
+        run: .venv/bin/python -m pytest tests/test_contract_docs.py tests/test_work_contract.py tests/test_ci_scope.py -q
+      - if: steps.scope.outputs.scope != 'docs'
+        run: .venv/bin/python -m pytest tests/ -q -n auto
+      - if: steps.scope.outputs.scope != 'docs'
+        run: .venv/bin/python -m pytest runner/test_tt_runner.py -q  # 러너 단위 95개 — S0BW
+      - if: steps.scope.outputs.scope != 'docs'
+        run: node tests/smoke_mobile.mjs
+      - if: steps.scope.outputs.scope != 'docs'
+        run: node tests/smoke_theme_wiring.mjs
+      - if: steps.scope.outputs.scope != 'docs'
+        run: node tests/smoke_agent_board.mjs

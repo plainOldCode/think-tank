@@ -146,7 +146,7 @@ def test_dispatch_claim_contract_delivery_and_dedup(client, monkeypatch):
     assert len(deliveries) == 1
     delivery = deliveries[0]
     assert delivery["work_contract"]["role"] == "reviewer"
-    assert delivery["work_contract"]["version"] == "review-v2"
+    assert delivery["work_contract"]["version"] == "review-v3"
     assert issue["review_subject"] in delivery["message"]
     assert "선택적 미러" in delivery["message"]
     assert "git fetch origin pull/" not in delivery["message"]
@@ -294,7 +294,7 @@ def test_real_dispatch_envelope_uses_review_contract(client, monkeypatch):
     act = core.decide(snap(issue))[0]
     core.execute("http://tt", act)
     assert len(envelopes) == 1
-    assert envelopes[0]["work_contract"]["version"] == "review-v2"
+    assert envelopes[0]["work_contract"]["version"] == "review-v3"
     assert envelopes[0]["execution_attempt"] == issue["execution_attempt"]
     assert issue["review_subject"] in envelopes[0]["message"]
 

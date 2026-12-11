@@ -113,13 +113,14 @@ CI green PR이라도 리뷰 승인 판정이 없으면 probe가 병합하지 않
 - 판정 기록: 리뷰어 에이전트가 TT 카드 코멘트로 첫 줄 `review: approve|request-changes`, 둘째 줄 정확한 `review_subject` 토큰(TT 제출은 `TT#<카드>@a<회차>/<해시>`, PR 미러는 `PR#<n>@<sha8>`)을 남긴다(server/review_subject.py). subject 불일치(stale) 판정은 무효, 최신 판정 우선, 배정·요청된 리뷰어 코멘트만 인정
 - 루프: 미리뷰/stale → probe가 리뷰어에 tt-review dispatch → request-changes면 원 작업자에게 tt-review-fix dispatch(카드는 review 유지, 새 head push 시 재리뷰). 승인만으로는 병합되지 않는다: TT 경로는 보고서에 일치하는 `delivery`가 필요하고 probe가 verify → done(수령 영수증)을 수행한다. PR 병합은 관측·검증 대상이지 판정만으로 자동 병합되지 않는다(U4 M5A4HYY7-3BCA에서 레거시 PR 자동 병합 퇴역)
 - 리뷰어 점유: `POST /issues/{id}/claim-review`(review 상태 전용)로 reviewer 표기 — 상태·계약·attempt는 불변(server/routers/issues.py `ReviewClaimIn`). reviewer 칸은 판정 시점이 아니라 발령 시점에 해제된다: 죽은/닿지 않는 리뷰어 표기는 재발령 전(ME5W)·review-fix 발령 시 제거(server/probe/tt_lifecycle.py `_claim_review_target`/`_exec_review_or_fix`) — done 카드는 감사 기록으로 마지막 리뷰어를 남긴다. 새 claim-review가 이어받을 때 이전 작업자 assignee는 보존. `tt show`에 🔍reviewer 표기
-- 리뷰 계약: 리뷰 dispatch의 work_contract는 구현 계약 대신 `review-v2`(TT 제출 보고·산출물 독립 검증, 판정이 목적)을 전달. 현행 흐름은 [TT 제출 리뷰](docs/tt-submission-review.md) 참조. PR-head 기반 설명은 레거시 GitHub 어댑터 범위다.
+- 리뷰 계약: 리뷰 dispatch의 work_contract는 구현 계약 대신 `review-v3`(TT 제출 보고·산출물 독립 검증, 판정이 목적)을 전달. 현행 흐름은 [TT 제출 리뷰](docs/tt-submission-review.md) 참조. PR-head 기반 설명은 레거시 GitHub 어댑터 범위다.
 - 판정 게시 하베스터: 에이전트 샌드박스 승인 정책이 게시 명령을 막을 수 있으므로(실측), 러너가 run 완료 후 최종 메시지에서 판정 마커를 수확해 TT(리뷰어 author)+PR에 대행 게시한다 — 에이전트는 판정만, 게시는 코드
 
 ## 개발
 
 ```
-.venv/bin/pytest -q                              # 테스트 (python 3.10+)
+.venv/bin/pytest -q -n auto                      # 전체 시험 병렬 (pytest-xdist; python 3.10+)
+.venv/bin/pytest -q tests/test_<영역>.py         # 회차 중에는 변경 관련 시험만 (FY4K)
 (cd server && ../.venv/bin/uvicorn app:app --port 7800)
 scripts/secret-scan.sh                           # push 전 민감정보 스캔
 ```

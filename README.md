@@ -112,13 +112,14 @@ Even a CI-green PR is not merged by probe without a review approval verdict (202
 - Verdict record: the reviewer agent posts a TT card comment whose first line is `review: approve|request-changes` and whose second line is the exact `review_subject` token — `TT#<card>@a<attempt>/<hash>` for TT submissions, `PR#<n>@<sha8>` for PR mirrors (`server/review_subject.py`). A verdict whose subject mismatches (stale head) is void; the latest verdict wins, and only the assigned/requested reviewer's comments count
 - Loop: unreviewed/stale → probe dispatches `tt-review` to the reviewer → on request-changes, probe dispatches `tt-review-fix` to the original worker (card stays in review; re-review on new head push). Approval alone does not merge: on the TT path the reporter must supply a matching `delivery` and the probe performs verify → done (delivery receipt); PR merges are observed/verified, never auto-merged from a verdict alone (U4 M5A4HYY7-3BCA retired the legacy PR auto-merge path)
 - Reviewer occupancy: `POST /issues/{id}/claim-review` (review state only) marks the reviewer — state, contract, and attempt are unchanged (`server/routers/issues.py`, `ReviewClaimIn`). The reviewer column is cleared at dispatch time, not at verdict time: a dead/unreachable reviewer's mark is released before a re-dispatch (ME5W) and on a `tt-review-fix` dispatch (`server/probe/tt_lifecycle.py` `_claim_review_target` / `_exec_review_or_fix`); done cards therefore keep the last reviewer for audit. When a new claim-review takes over, the previous worker's assignee is preserved. `tt show` shows a 🔍reviewer mark
-- Review contract: review dispatches carry `review-v2` (inspect TT evidence/artifacts, judge rather than fix code) instead of the implementation contract
+- Review contract: review dispatches carry `review-v3` (inspect TT evidence/artifacts, judge rather than fix code) instead of the implementation contract
 - Verdict-posting harvester: because agent sandbox posting policies can block post commands (measured), the runner harvests the verdict marker from the final message after the run completes and posts it on behalf to TT (reviewer author) + the PR — agents judge, code posts
 
 ## Development
 
 ```
-.venv/bin/pytest -q                              # tests (python 3.10+)
+.venv/bin/pytest -q -n auto                      # full suite in parallel (pytest-xdist; python 3.10+)
+.venv/bin/pytest -q tests/test_<area>.py         # per round: only the tests your change touches (FY4K)
 (cd server && ../.venv/bin/uvicorn app:app --port 7800)
 scripts/secret-scan.sh                           # secret scan before push
 ```

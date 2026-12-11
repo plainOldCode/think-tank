@@ -128,6 +128,11 @@ The legacy adapter's limitations are documented in
   check does not attest your behavior; your own evidence blocks must). `failed`/`inconclusive` accept
   any level. Under v2.1 the field is optional but validated when present. Flat top-level fields
   (`red_*`/`command`/`evidence`) stay forbidden for v2-family reports.
+- Test scope (FY4K): per round run only the tests that exercise your change (changed modules'
+  tests, new regression tests and their red run, contract/doc parity tests). The full regression
+  is the CI run on the same head — cite it as an evidence block (`CI run <id> tests @<sha8>`)
+  instead of re-running the whole suite on every resubmission. Run the full suite locally only
+  when CI is unavailable for that head or you changed shared fixtures/test infrastructure.
 - To submit the completion report use `tt submit ID --report report.json --json`
   (alias `tt done`); manual `tt verify ID --report report.json --json` is only the
   review-state fallback (probe auto-verifies after current TT approval). Resolve unfinished children first.
