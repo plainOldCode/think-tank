@@ -29,11 +29,14 @@ ISSUE_ID_RE = config.ISSUE_ID_RE
 # 리뷰 계약 (M42KC1XR-2DD1 R2): 리뷰 dispatch·claim-review는 구현 계약 대신 이것을 전달 —
 # 판정이 목적임을 명시해 에이전트가 구현을 시도하지 않게 한다.
 REVIEW_CONTRACT = {
-    "version": "review-v2",
+    "version": "review-v3",
     "role": "reviewer",
     "purpose": "구현이 아니라 판정이 목적 — TT 제출 보고와 산출물을 독립 검증한다. 코드를 고치지 않는다.",
     "instructions": "리뷰 방식: 변경 파일 통독 + 변경 심볼 grep으로 호출자 확인(공용 모듈은 필수). "
                     "판정 기준: 계약 준수·시크릿 노출·테스트 적절성·놓친 엣지. "
+                    "시험 범위(FY4K): 보고 head와 일치하는 CI 성공을 전체 회귀 증거로 인정한다 — "
+                    "독립 실행은 변경 관련 시험과 경계 재현에 쓰고, 전체 시험 재실행은 그 head의 CI가 "
+                    "없거나 실패·불일치일 때만 한다. "
                     "판정 정본은 TT 카드 코멘트, PR 코멘트는 선택적 미러다. "
                     "첫 줄 'review: approve' 또는 'review: request-changes', 둘째 줄은 "
                     "GET /issues/ID의 review_subject(TT#ID@aN/hash)를 그대로 쓴다. "
