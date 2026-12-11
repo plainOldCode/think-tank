@@ -743,14 +743,16 @@ def deliver(url, secret, payload):
     return code, ctx
 
 
-# 31RN 리뷰 17262: 보류·재전달이 아직 유효한 행 — 카드가 열려 있고, 같은 회차이며,
-# 발령 당시 카드 상태 그대로다(dispatches 행 문맥의 SQL 조건). 판정과 갱신을 한 문장에
-# 넣어 상태 전환과 겹쳐도 원자적이다.
+# 31RN: 보류·재전달이 아직 유효한 행 — 발령 당시 카드 생애주기 스냅샷(회차·상태·제출
+# 개정)이 그대로이고 카드가 열려 있다(dispatches 행 문맥의 SQL 조건). 하나라도 바뀌면
+# 지시는 낡았다(사람이 직접 처리·재제출·전이). 판정과 갱신을 한 문장에 넣어 어떤
+# 경로의 전환과 겹쳐도 원자적이다(리뷰 17262 상태, 17268 같은 회차 재제출).
 DEFERRABLE_SQL = (
     "EXISTS (SELECT 1 FROM issues i WHERE i.id=dispatches.issue_id "
     "AND i.state NOT IN ('done','cancelled') AND i.archived=0 "
     "AND (dispatches.attempt IS NULL OR dispatches.attempt >= i.execution_attempt) "
-    "AND (dispatches.issue_state IS NULL OR dispatches.issue_state = i.state))")
+    "AND (dispatches.issue_state IS NULL OR dispatches.issue_state = i.state) "
+    "AND (dispatches.issue_rev IS NULL OR dispatches.issue_rev = i.submission_revision))")
 
 
 def supersede_stale_deferrable(c, did, via):
@@ -819,8 +821,9 @@ def insert_dispatch_row(c, issue_id, p, ag, agent_name, idem, attempt, inh_ctx):
                      dbmod.now(), "queued" if _poll else "")).lastrowid
     # 31RN 리뷰 17262: 발령 당시 카드 상태 — 첫 전달의 늦은 보류 응답이 상태가 바뀐
     # 카드에 낡은 지시를 남기지 않게(DEFERRABLE_SQL).
-    c.execute("UPDATE dispatches SET issue_state=(SELECT state FROM issues WHERE id=?) "
-              "WHERE id=?", (issue_id, did))
+    c.execute("UPDATE dispatches SET issue_state=(SELECT state FROM issues WHERE id=?), "
+              "issue_rev=(SELECT submission_revision FROM issues WHERE id=?) WHERE id=?",
+              (issue_id, issue_id, did))
     log_event(c, "dispatch.created", "dispatch", did,
               {"agent": agent_name, "issue_id": issue_id,
                "preview": p.message[:120]})

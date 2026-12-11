@@ -334,3 +334,49 @@ def test_17262_발령_당시_상태와_다른_보류행은_sweep이_닫는다(cl
     Hook.mode = "ok"
     assert client.post("/dispatches/deferred/redeliver").json() == {"redelivered": []}
     assert Hook.received == [] and _row(client, d["id"])["status"] == "superseded"
+
+
+# ── 리뷰 17268 반영 ─────────────────────────────────────────────────────────
+
+def test_17268_같은_회차_재제출과_첫_전달의_늦은_503이_겹치면_이전_지시를_폐기한다(client, hook_server,
+                                                                           monkeypatch):
+    """review→review 재제출: 상태·회차는 그대로, 제출 개정만 바뀐다."""
+    from test_tt_lifecycle import submitted
+    issue = submitted(client)
+    assert issue["state"] == "review" and issue["execution_attempt"] == 1
+    client.post("/agents", json={"name": "worker", "base_url": hook_server})
+    proof = issue["completion_report"]
+    old_subject = issue["review_subject"]
+
+    def resubmit():
+        r = client.patch(f"/issues/{issue['id']}",
+                         json={"state": "done", "completion_report": proof})
+        assert r.status_code == 200, r.text
+    monkeypatch.setattr(service, "deliver", _human_503_after(client, resubmit))
+    d = client.post(f"/issues/{issue['id']}/dispatch",
+                    json={"agent": "worker", "message": f"[review-fix] {old_subject}"}).json()
+    cur = client.get(f"/issues/{issue['id']}").json()
+    assert cur["state"] == "review" and cur["execution_attempt"] == 1
+    assert cur["review_subject"] != old_subject
+    assert d["status"] == "superseded"
+    monkeypatch.undo()
+    _set(client, d["id"], retry_after=_ts(-1))
+    Hook.received.clear()
+    Hook.mode = "ok"
+    assert client.post("/dispatches/deferred/redeliver").json() == {"redelivered": []}
+    assert Hook.received == []
+
+
+def test_17268_보류_뒤_제출_개정이_바뀌면_sweep이_닫는다(client, hook_server):
+    issue, d = _held(client, hook_server)
+    assert _row(client, d["id"])["issue_rev"] == 0
+    _set(client, d["id"], retry_after=_ts(-1))
+    con = sqlite3.connect(client.app.state.ctx.db_path)
+    con.execute("UPDATE issues SET submission_revision=submission_revision+1 WHERE id=?",
+                (issue["id"],))
+    con.commit()
+    con.close()
+    Hook.received.clear()
+    Hook.mode = "ok"
+    assert client.post("/dispatches/deferred/redeliver").json() == {"redelivered": []}
+    assert Hook.received == [] and _row(client, d["id"])["status"] == "superseded"
