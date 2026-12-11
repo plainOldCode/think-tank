@@ -624,13 +624,21 @@ def send_command(ag, command, issue_id, reason, dispatch_id=None, text=None, url
         payload["dispatch_id"] = dispatch_id
     if text is not None:
         payload["text"] = text
-    req = urllib.request.Request(
-        url or ag["base_url"], data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={"content-type": "application/json", "x-tt-command": command},
-        method="POST")
-    if ag["secret"]:
-        req.add_header("authorization", "Bearer " + ag["secret"])
+    target = url or ag["base_url"] or ""
+    if target.startswith("/"):
+        # "/hook" 상대경로 수신기 — TT_NOTIFY_BASE 접두어로 해석(9F0S B). 호출부가 빠뜨려도 여기서
+        # 해석하고, 접두어가 없으면 이 수신기만 실패로 돌려준다(리뷰 DSZA 17006 — 예외로 요청 전체 500)
+        nb = config.notify_base()
+        if not nb:
+            return "error", "relative receiver %s but TT_NOTIFY_BASE unset" % target[:80]
+        target = nb + target
     try:
+        req = urllib.request.Request(
+            target, data=json.dumps(payload, ensure_ascii=False).encode(),
+            headers={"content-type": "application/json", "x-tt-command": command},
+            method="POST")
+        if ag["secret"]:
+            req.add_header("authorization", "Bearer " + ag["secret"])
         with urllib.request.urlopen(req, timeout=10) as resp:
             body = resp.read(4096)
             return "ok", f"HTTP {resp.status} {body.decode('utf-8', 'replace')[:120]}"

@@ -188,6 +188,8 @@ def connect(path):
         pass
     from approval import SCHEMA as APPROVAL_SCHEMA  # P34D 사람 승인 시도 기록
     con.executescript(APPROVAL_SCHEMA)
+    from decisions import DDL as DECISION_SCHEMA  # DSZA 작업 중 선택
+    con.executescript(DECISION_SCHEMA)
     for col in ("acceptance TEXT NOT NULL DEFAULT ''",  # TT 개선#3a: 완료 기준
                 "archived INTEGER NOT NULL DEFAULT 0",
                 "lease_by TEXT NOT NULL DEFAULT ''",
