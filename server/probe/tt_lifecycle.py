@@ -453,7 +453,9 @@ def _exec_review_or_fix(core, url, act, cur, decision):
         if kind == "tt-review":
             _release_review_claim(core, url, iid, target)
         raise
-    if (delivered or {}).get("status") == "error":
+    if (delivered or {}).get("status") in ("error", "deferred"):
+        # 31RN: deferred(수신기 사람 제어 보류)도 미전달 — 마커 없이 다음 사이클에 같은
+        # 발령을 다시 POST하고, 서버가 retry_after 전에는 기수락으로 막는다.
         # no success marker. P4A5 F1 — 리뷰 점유(claim-review lease 1h)를 즉시 푼다:
         # 남겨 두면 폴백 리뷰어가 review_occupied로 막히고, 만료 뒤 같은 리뷰어를
         # 다시 고른다. 다음 사이클은 unreachable_agents로 이 리뷰어를 건너뛴다.

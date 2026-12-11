@@ -52,7 +52,7 @@ function renderBanner() {
   banner.innerHTML = `실행(Active) ${ACTIVE_ROWS.length}: ${parts.join(" · ")}`;
 }
 function renderRunSection(dsp) {
-  const rows = (dsp || []).filter(r => (r.run_state || "") !== "" || r.status === "error");
+  const rows = (dsp || []).filter(r => (r.run_state || "") !== "" || r.status === "error" || r.status === "deferred");
   if (!rows.length) return "";
   const line = r => {
     let chip = "";
@@ -62,7 +62,8 @@ function renderRunSection(dsp) {
       chip = `<span class="run-chip run-${esc(r.run_state)}${r.run_state==="running"?(aging?" aging":" blink"):""}">${esc(r.run_state)}</span>`;
     }
     const tt = r.status === "error" ? ` <span style="color:#f85149" title="dispatch 웹훅 전달 실패(러너 실행 실패와 별개)">전달 error</span>` : "";
-    return `<div class="cmt"><small>dispatch#${esc(String(r.id))} · ${esc(r.agent)} · ${chip || (r.status==="ok"?"전달 ok":"")}</small>${tt}${tt&&!chip?` <small style="color:var(--dim)">— 실행 수신 기록 없음(러너 진행 미표시)</small>`:""}`
+    const held = r.status === "deferred" ? ` <span style="color:#d29922" title="수신기가 사람 입력 중이라 보류(실패 아님) — 재전달 예정 시각 뒤 다시 보낸다">보류 ${esc(String(r.retry_after || "").slice(11,16))} 이후</span>` : "";
+    return `<div class="cmt"><small>dispatch#${esc(String(r.id))} · ${esc(r.agent)} · ${chip || (r.status==="ok"?"전달 ok":"")}</small>${tt}${held}${tt&&!chip?` <small style="color:var(--dim)">— 실행 수신 기록 없음(러너 진행 미표시)</small>`:""}`
       + `${r.machine ? `<br><small style="color:var(--dim)">${esc(r.machine)}${r.session?" · "+esc(r.session):""}</small>`:""}`
       + `${r.started_at ? `<br><small style="color:var(--dim)">시작 ${esc(String(r.started_at).slice(5,16))}</small>`:""}`
       + `${r.last_progress_at && (r.run_state==="running"||r.run_state==="stalled") ? `<br><small style="color:var(--dim)">마지막 진행 관측 ${esc(String(r.last_progress_at).slice(5,16))}</small>`:""}`

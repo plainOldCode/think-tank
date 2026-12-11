@@ -25,6 +25,31 @@ DELIVERY_BACKOFF_CAP_S = 600
 DELIVERY_NOTIFY_FAILS = 5  # webhook 타임아웃(10s)의 3배 — 전달 lease 만료 기준 (R4)
 
 
+def _age_s(ts, default):
+    try:
+        return (datetime.now().astimezone() - datetime.fromisoformat(ts)).total_seconds()
+    except (TypeError, ValueError):
+        return default
+
+
+def _not_yet_due(row) -> bool:
+    """재전달 시각 전인가 — TPRQ error backoff, 31RN deferred retry_after.
+
+    _claim_redelivery·_redeliver_wanted 공용(두 경로가 같은 조건이어야 경합에서
+    한쪽만 웹훅을 친다)."""
+    keys = row.keys()
+    if row["status"] == "error":
+        fc = (row["fail_count"] if "fail_count" in keys else 0) or 0
+        lfa = row["last_fail_at"] if "last_fail_at" in keys else None
+        if fc and lfa:
+            delay = min(DELIVERY_RECOVER_S * 2 ** (fc - 1), DELIVERY_BACKOFF_CAP_S)
+            return _age_s(lfa, delay) < delay
+    if row["status"] == "deferred":
+        ra = row["retry_after"] if "retry_after" in keys else None
+        return bool(ra) and _age_s(ra, 0) < 0
+    return False
+
+
 def _claim_redelivery(c, row):
     """복구 재전달 선점 (리뷰 R4) — 재전달 자격(status ∈ error/queued)과 전달
     lease 신선도를 조건부 갱신 하나로 원자 검사한다. 성공 시 행에 보존된 resume
@@ -33,21 +58,12 @@ def _claim_redelivery(c, row):
     진입점이 이 함수 하나를 통과해야 동일 did 이중 웹훅이 불가능하다."""
     # TPRQ: 연속 실패 error 행은 지수 backoff 경과 전에 선점하지 않는다
     # (30s→60s→120s… 상한 600s). queued(크래시 잔재)는 기존 30s 회복 그대로.
-    if row["status"] == "error":
-        fc = (row["fail_count"] if "fail_count" in row.keys() else 0) or 0
-        lfa = row["last_fail_at"] if "last_fail_at" in row.keys() else None
-        if fc and lfa:
-            delay = min(DELIVERY_RECOVER_S * 2 ** (fc - 1), DELIVERY_BACKOFF_CAP_S)
-            try:
-                age = (datetime.now().astimezone()
-                       - datetime.fromisoformat(lfa)).total_seconds()
-            except ValueError:
-                age = delay
-            if age < delay:
-                return None
+    # 31RN: deferred(사람 제어 보류)는 retry_after 전에 선점하지 않는다.
+    if _not_yet_due(row):
+        return None
     res = c.execute(
         "UPDATE dispatches SET delivery_lease=? WHERE id=? AND "
-        "status IN ('error','queued') AND "
+        "status IN ('error','queued','deferred') AND "
         "(delivery_lease IS NULL OR delivery_lease < ?)",
         (dbmod.now(), row["id"],
          (datetime.now().astimezone() - timedelta(seconds=DELIVERY_RECOVER_S))
@@ -62,21 +78,10 @@ def _redeliver_wanted(row) -> bool:
     신선도를 함께 본다. lease는 "전달 소유권" — 신선한 lease(복구 전달 진행 중인
     error 포함)는 기수락, 무 lease·만료(전달 전 크래시 잔재)만 복구 대상이다.
     선점 UPDATE와 동일 조건이라 경합에서도 한쪽만 웹훅을 친다."""
-    if row["status"] not in ("error", "queued"):
+    if row["status"] not in ("error", "queued", "deferred"):
         return False
-    if row["status"] == "error":
-        # TPRQ: backoff 미경과 재전송은 기수락 — _claim_redelivery와 동일 조건.
-        fc = (row["fail_count"] if "fail_count" in row.keys() else 0) or 0
-        lfa = row["last_fail_at"] if "last_fail_at" in row.keys() else None
-        if fc and lfa:
-            delay = min(DELIVERY_RECOVER_S * 2 ** (fc - 1), DELIVERY_BACKOFF_CAP_S)
-            try:
-                age = (datetime.now().astimezone()
-                       - datetime.fromisoformat(lfa)).total_seconds()
-            except ValueError:
-                age = delay
-            if age < delay:
-                return False
+    if _not_yet_due(row):
+        return False
     lease = row["delivery_lease"]
     if not lease:
         return True

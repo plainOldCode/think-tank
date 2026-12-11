@@ -376,7 +376,21 @@ def _unreachable_reviewers(rows, now=None):
     window = _unreachable_cooldown_sec()
     out = set()
     for x in rows or []:
-        if not isinstance(x, dict) or x.get("status") != "error" or not x.get("agent"):
+        if not isinstance(x, dict) or not x.get("agent"):
+            continue
+        if x.get("status") == "deferred":
+            # 31RN: 사람 제어 보류 중인 리뷰어 — 재전달 시각 전에는 폴백 리뷰어를 고른다.
+            if (x.get("message") or "").startswith(REVIEW_DISPATCH_PREFIX):
+                try:
+                    ra = datetime.fromisoformat(x.get("retry_after") or "")
+                    if ra.tzinfo is None:
+                        ra = ra.replace(tzinfo=timezone.utc)
+                    if ra > now:
+                        out.add(x["agent"])
+                except ValueError:
+                    pass
+            continue
+        if x.get("status") != "error":
             continue
         if not (x.get("message") or "").startswith(REVIEW_DISPATCH_PREFIX):
             continue
