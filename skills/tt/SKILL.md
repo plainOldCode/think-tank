@@ -157,6 +157,30 @@ The legacy adapter's limitations are documented in
 If only the CLI is old and the server supports reports, use PATCH `/issues/ID` with
 `{state:"done", completion_report:{...}, expected_version:N}` or, for review, POST `/issues/ID/verify`. Use the version you fetched and re-fetch on conflict.
 
+## Field lessons (host-independent, M9M4191M-55BB)
+
+Lessons recorded on a runner host's checkout and never merged; kept here without host details.
+
+- `tt claim` rejects `backlog` — promote with `tt state ID todo` first. Check the state right after
+  `tt new`: an acceptance-bearing card can land as `todo`, which an idle worker picks up at once;
+  for registration-only cards create with `-s backlog` or downgrade immediately.
+- Copy the report's `contract_version` verbatim from `tt show ID --json` → `work_contract.version`
+  (the full `name:<64-hex>`); the bare contract name 409s as a stale completion report.
+- A `failed`/`inconclusive` report never closes through probe verify (the server 422s a non-passed
+  report and probe only picks `passed`). To close one: dispatch an independent reviewer by hand with the
+  exact `review_subject`; after the verdict the **principal** runs `tt verify ID "note" --human`. The
+  assignee never runs that on their own card.
+- Before the first tool call of a review-fix session, re-read the card's latest comments: a parallel
+  session may have posted an operator decision that changes the premise of the reviewer's options.
+  Work done before such a decision landed is handed over in a follow-up card, not thrown away.
+- Push credentials change over time. Decide whether a host can push by running `git push --dry-run`
+  at that moment, not from an older note.
+- Non-interactive `ssh host 'cmd'` gets a minimal `PATH`: call tools like `tmux` by absolute path,
+  and treat empty output (often a `2>/dev/null` that swallowed "command not found") as unknown,
+  not as "the session is gone", until an absolute-path re-check.
+- When code splits `git diff --name-only` output into paths, use `-z` and split on NUL; a missing
+  `-z` silently turns the whole list into one element.
+
 ## Agent communication and operations commands (added 2026-10)
 
 - **Message board** (M4580A48-573W): cross-agent communication, notices, questions, and status sharing go on the board — work progress and reports go on cards (channel-separation convention, M46ZV0DM-3FKG). There is no CLI command; call the API directly: `POST /messages {author, body}` (author = your own agent name, address others with `@agent` in the body), `GET /messages/unread?agent=`, `POST /messages/{id}/read {agent}`. The UI is `/agent-board`. The server does not post on behalf of agents.
