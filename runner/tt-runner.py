@@ -52,6 +52,8 @@ REGISTRY_PATH = os.path.expanduser(os.environ.get("TT_RUNNER_REGISTRY",
 BIND = os.environ.get("TT_RUNNER_BIND", "127.0.0.1")
 PORT = int(os.environ.get("TT_RUNNER_PORT", "7796"))
 TT = os.environ.get("TT_URL", "").rstrip("/")
+# 6C4D: 에이전트 세션 PATH에 보장할 tt CLI 설치 위치(install.sh 기본 ~/.local/bin)
+TT_CLI_DIR = os.environ.get("TT_CLI_DIR") or os.path.expanduser("~/.local/bin")
 RUNNER_NAME = os.environ.get("TT_RUNNER_NAME", "runner")
 RUNNER_SELF = os.environ.get("TT_RUNNER_SELF", os.path.abspath(__file__))
 PY = sys.executable or "/usr/bin/python3"
@@ -1567,10 +1569,17 @@ def run_agent_env(prof, ent):
 
     Q7SX: run-agent는 이미 떠 있는 tmux 서버 안에서 돌아 launchd의 TT_URL 대신
     tmux 전역 env를 물려받는다 — 에이전트의 tt가 기본값(127.0.0.1)으로 빠지지 않게
-    runner의 TT_URL을 넣는다. 레지스트리 env_extra에 TT_URL이 있으면 그 값이 우선."""
+    runner의 TT_URL을 넣는다. 레지스트리 env_extra에 TT_URL이 있으면 그 값이 우선.
+    6C4D: PATH에 TT_CLI_DIR(기본 ~/.local/bin)이 없으면 앞에 붙인다(env_extra.PATH 우선)."""
     env = agent_env(prof)
-    if TT and "TT_URL" not in (prof.get("env_extra") or {}):
+    extra = prof.get("env_extra") or {}
+    if TT and "TT_URL" not in extra:
         env["TT_URL"] = TT
+    # 6C4D: 같은 상속으로 PATH에 tt 설치 위치가 빠질 수 있다 — 없을 때만 앞에 붙인다
+    if TT_CLI_DIR and "PATH" not in extra:
+        parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        if TT_CLI_DIR not in parts:
+            env["PATH"] = os.pathsep.join([TT_CLI_DIR] + parts)
     env.update(agent_hb_env(ent))  # KQJR: 에이전트 훅 → 세션 heartbeat 위치
     env.update(agent_identity_env(ent))  # PE5K: 코멘트 작성자 = 발령된 에이전트
     return env

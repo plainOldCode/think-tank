@@ -342,6 +342,30 @@ class TestWatchUpgrade(unittest.TestCase):
             else:
                 os.environ["TT_URL"] = saved
 
+    # 6C4D: tmux 전역 env의 PATH에는 tt 설치 위치(~/.local/bin)가 없을 수 있다
+    def test_run_agent_env_puts_tt_cli_dir_on_path(self):
+        saved = os.environ.get("PATH")
+        cli = R.TT_CLI_DIR
+        try:
+            os.environ["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin"
+            env = R.run_agent_env({}, {})
+            self.assertEqual(env["PATH"], cli + ":/opt/homebrew/bin:/usr/bin:/bin")  # 앞에, 순서 유지
+            os.environ["PATH"] = "/usr/bin:" + cli + ":/bin"
+            self.assertEqual(R.run_agent_env({}, {})["PATH"], "/usr/bin:" + cli + ":/bin")  # 중복 없음
+            env = R.run_agent_env({"env_extra": {"PATH": "/only/this"}}, {})
+            self.assertEqual(env["PATH"], "/only/this")                       # env_extra 우선
+            os.environ.pop("PATH")
+            self.assertEqual(R.run_agent_env({}, {})["PATH"], cli)             # PATH 자체가 없을 때
+        finally:
+            if saved is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = saved
+
+    def test_tt_cli_dir_defaults_to_user_local_bin(self):
+        self.assertEqual(R.TT_CLI_DIR,
+                         os.environ.get("TT_CLI_DIR") or os.path.expanduser("~/.local/bin"))
+
 
 class TestLedgerGate(unittest.TestCase):
     P = {"dispatch_id": 101, "issue_id": "T-1", "agent": "p-read",
