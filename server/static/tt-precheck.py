@@ -55,7 +55,7 @@ DEPLOY_PLAN = re.compile(r"필요|예정|후\b|후\s|뒤|전에|전\s|전$|할\s
 OPS_STEP = re.compile(HOST_CHANGE.pattern + r"|재시작|restart|reload|plist|bootstrap|서버\s*로그|러너\s*로그|"
                       r"(?:배포|설치)\s*(?:후|뒤|이후)|"
                       # 리뷰 18077: 호스트·운영 한정어가 붙은 적용·반영 — '값 적용 후 재측정'은 아니다
-                      r"(?:mini|운영|서버|호스트|러너|워커|prod\w*|production|live)[^,;.\n]{0,8}?"
+                      r"(?:mini|운영|서버(?!\s*코드)|호스트|러너|워커|prod\w*|production|live)[^,;.\n]{0,8}?"
                       r"(?:적용|반영)\s*(?:후|뒤|이후)|"
                       r"\bafter\s+(?:the\s+)?(?:deploy\w*|restart\w*|install\w*|reboot\w*|rollout)\b|"
                       r"(?<![\w/.-])deploy(?:ed|s|ing|ment)?(?![\w/.-])(?=[^;.\n]{0,24}?\bthen\b)",
@@ -68,7 +68,9 @@ OPS_REQ_NEG = re.compile(r"(?:확인|검증|실측|점검)\s*(?:은|는|이|가|
                          r"\bno\s+need\b|\bnot\s+(?:needed|required)\b", re.I)
 # 리뷰 18069: 요구 부정은 확인·검증 자체를 부정할 때만 — '오류가 발생하지 않음을 확인'·'유실되지
 # 않음을 실측'·'손실 금지'는 운영 결과의 보장이라 단계는 여전히 필요하다
-OPS_DOC = re.compile(r"changelog|README|문서|\.md\b|설명|기술(?:한다|하다|$|\s|\.)", re.I)  # 문서 작업 항목
+# 리뷰 18087: 문서 작업 제외는 신호가 문서 동사의 목적어일 때만('재시작 절차 기술'·'launchctl 사용법 설명')
+OPS_DOC_OBJ = re.compile(r"^[^,;·\n]{0,12}?(?:절차|방법|사용법|순서|명령)\s*(?:을|를|과|와)?\s*"
+                         r"(?:기술|설명|갱신|작성|기록|문서화|정리|안내)", re.I)
 OPS_TESTED = re.compile(r"시험|테스트|\btests?\b|pytest", re.I)   # 동작을 시험으로 확인하는 항목
 OPS_SPLIT = re.compile(r"분리|후속|follow", re.I)
 CARD_ID = re.compile(r"(?<![0-9A-Za-z])M[0-9A-Z]{7}-[0-9A-Z]{4}(?![0-9A-Za-z])")   # 뒤에 조사(…로) 허용
@@ -234,7 +236,7 @@ def ops_acceptance_items(text):
                 return False
             if _ops_sequenced(item, m):
                 return True
-            return not (tested or OPS_DOC.search(item) or _in_parens(item, m.start())
+            return not (tested or OPS_DOC_OBJ.match(item[m.end():]) or _in_parens(item, m.start())
                         or m.group(0).lower().endswith(".sh"))
         m = next((m for m in OPS_STEP.finditer(item) if counts(m)), None)
         if m:

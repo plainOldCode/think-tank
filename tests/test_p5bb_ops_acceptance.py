@@ -321,3 +321,45 @@ def test_순서_없는_신호가_문서_작업_항목이면_제외(text):
 def test_문서_단어가_있어도_순서로_요구한_단계는_잡는다():
     rc, out = _lint("1) mini 재시작 후 로그 확인, 결과를 문서에 기록")
     assert "완료 기준 경고: 1)" in out, out
+
+
+# ── 리뷰 18087 반영: 문서 단어가 덧붙은 운영 항목은 잡는다 ────────────────────
+
+EDGES5 = ["1) 러너 plist에 TT_RUNNER_POLL=0 적용, 문서에 기록",
+          "1) mini plist 수정·launchctl kickstart, README 갱신",
+          "1) mini 서버 재시작하고 서버 로그에서 401 소멸, 설명 추가",
+          "1) 서버 로그 확인 (api.md 참조)",
+          "1) launchctl bootstrap으로 에이전트 등록, 기술 노트 작성"]
+
+
+@pytest.mark.parametrize("text", EDGES5)
+def test_문서_작업이_덧붙은_운영_항목은_잡는다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and "완료 기준 경고: 1)" in out, out
+
+
+@pytest.mark.parametrize("text", EDGES5)
+def test_같은_기준에_unit_보고는_precheck_실패_18087(repo, tt_url, text):
+    CARDS["EDGE-5"] = text
+    try:
+        rc, out = precheck(repo, _unit(repo), "--issue", "EDGE-5", "--tt", tt_url)
+    finally:
+        CARDS.pop("EDGE-5")
+    assert rc == 1 and "완료 기준 1)" in out, out
+
+
+@pytest.mark.parametrize("text", ["1) changelog에 재시작 절차 기술", "1) README에 launchctl 사용법 설명"])
+def test_신호가_문서_동사의_목적어면_제외_두_경로(repo, tt_url, text):
+    rc, out = _lint(text)
+    assert rc == 0 and out.strip() == "", out
+    CARDS["EDGE-6"] = text
+    try:
+        rc, out = precheck(repo, _unit(repo), "--issue", "EDGE-6", "--tt", tt_url)
+    finally:
+        CARDS.pop("EDGE-6")
+    assert rc == 0, out
+
+
+def test_서버_코드에_패치_적용은_운영_단계가_아니다():
+    rc, out = _lint("1) 서버 코드에 패치 적용 후 pytest 통과")
+    assert rc == 0 and out.strip() == "", out
