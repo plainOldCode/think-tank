@@ -88,3 +88,31 @@ def test_human_보류는_busy_카운터를_올리지_않는다(client, hook_serv
     Hook.mode, Hook.until = "human", _ts(600)
     assert _redeliver_due(client, d["id"])["redelivered"][0]["status"] == "deferred"
     assert (_row(client, d["id"])["busy_holds"] or 0) == 0
+
+
+def test_17558_기존_실패_이력이_있어도_busy_상한_초과는_경고를_남긴다(client, hook_server):
+    """리뷰 17558: 최초 500(fail_count=1) → 재전달 중 사람 제어 보류(fail_count 유지) →
+    busy 상한 → 초과 시점에 fail_n이 1이 아니어도 상한 사유를 담은 ⚠가 한 번 남아야 한다."""
+    from conftest import mk
+    client.post("/agents", json={"name": "demo", "base_url": hook_server})
+    issue = mk(client, title="fail then hold then busy")
+    Hook.mode = "fail"
+    d = client.post(f"/issues/{issue['id']}/dispatch", json=MSG).json()
+    assert d["status"] == "error" and _row(client, d["id"])["fail_count"] == 1
+    _set(client, d["id"], last_fail_at="2000-01-01T00:00:00+0000")   # backoff 경과
+    Hook.mode, Hook.until = "human", _ts(1800)
+    assert client.post(f"/issues/{issue['id']}/dispatch", json=MSG).json()["status"] == "deferred"
+    assert _row(client, d["id"])["fail_count"] == 1
+    Hook.mode = "busy"
+    for i in range(service.BUSY_HOLD_MAX):
+        assert _redeliver_due(client, d["id"])["redelivered"][0]["status"] == "deferred", i
+    before = _server_comments(client, issue["id"])
+    assert _redeliver_due(client, d["id"])["redelivered"][0]["status"] == "error"
+    after = _server_comments(client, issue["id"])
+    assert len(after) == len(before) + 1, after                      # 정확히 한 건 추가
+    assert after[-1].startswith("⚠") and str(service.BUSY_HOLD_MAX) in after[-1]
+    # 같은 error 행의 이후 일반 재시도는 상한 경고를 다시 남기지 않는다
+    _set(client, d["id"], last_fail_at="2000-01-01T00:00:00+0000")
+    client.post(f"/issues/{issue['id']}/dispatch", json=MSG)
+    again = _server_comments(client, issue["id"])
+    assert sum(str(service.BUSY_HOLD_MAX) in b and "busy" in b for b in again) == 1

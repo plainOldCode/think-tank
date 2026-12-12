@@ -875,6 +875,7 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
             status, detail = "error", f"{type(e).__name__}: {e}"[:300]
     with ctx.con() as c:
         busy_n = 0
+        busy_capped = False
         if status == "error" and busy:
             # JWM2: 보류 중이던 행의 재전달이 수신기 busy에 걸렸다 — 사람 제어가 끝났어도
             # 작업 중일 수 있다. error로 굳히면 probe가 다시 보내지 않아 지시가 멈추므로
@@ -888,6 +889,7 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
                     status, detail = "deferred", f"receiver busy ({busy_n}/{BUSY_HOLD_MAX}) — retry {retry_after}"
                 else:
                     detail = f"{detail} — 보류 중 busy {BUSY_HOLD_MAX}회 초과"
+                    busy_capped = True
         if status == "deferred":
             # 31RN: 수신기가 사람 제어 중이라 의도적으로 거절했다 — 장애가 아니다.
             # fail_count·실패 댓글·last_err를 건드리지 않고 until 뒤 재전달을 기다린다.
@@ -938,7 +940,16 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
                       (dbmod.now() if status == "ok" else ag["last_ok"],
                        "" if status == "ok" else detail, ag["name"]))
         if status == "error":
-            if fail_n == 1:
+            if busy_capped:
+                # 리뷰 17558: 보류 → error 확정은 이전 일반 실패 횟수와 무관하게 한 번 알린다.
+                # deferred에서 넘어오는 순간에만 참이라 같은 error 행의 이후 재시도에서는 반복 없음.
+                cap_body = (f"⚠ hook dispatch #{did} → {p.agent} 보류 중 수신기 busy "
+                            f"{BUSY_HOLD_MAX}회 초과 — 실패로 확정(자동 재전달 중단): {detail}")
+                c.execute("INSERT INTO comments (issue_id, author, body, ts) VALUES (?,?,?,?)",
+                          (issue_id, "tt-server", cap_body, dbmod.now()))
+                log_event(c, "comment.added", "issue", issue_id,
+                          {"author": "tt-server", "preview": cap_body[:120]})
+            elif fail_n == 1:
                 fail_body = f"⚠ hook dispatch #{did} → {p.agent} 실패: {detail}"
                 c.execute("INSERT INTO comments (issue_id, author, body, ts) VALUES (?,?,?,?)",
                           (issue_id, "tt-server", fail_body, dbmod.now()))
