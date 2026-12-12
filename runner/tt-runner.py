@@ -52,6 +52,8 @@ REGISTRY_PATH = os.path.expanduser(os.environ.get("TT_RUNNER_REGISTRY",
 BIND = os.environ.get("TT_RUNNER_BIND", "127.0.0.1")
 PORT = int(os.environ.get("TT_RUNNER_PORT", "7796"))
 TT = os.environ.get("TT_URL", "").rstrip("/")
+# 6C4D: 에이전트 세션 PATH에 보장할 tt CLI 설치 위치(install.sh 기본 ~/.local/bin)
+TT_CLI_DIR = os.environ.get("TT_CLI_DIR") or os.path.expanduser("~/.local/bin")
 RUNNER_NAME = os.environ.get("TT_RUNNER_NAME", "runner")
 RUNNER_SELF = os.environ.get("TT_RUNNER_SELF", os.path.abspath(__file__))
 PY = sys.executable or "/usr/bin/python3"
@@ -1025,10 +1027,10 @@ def session_tail(name, limit=200):
         return ""
 
 
-def set_runtime(state_dir=None, secret=None, registry=None, tt_url=None):
+def set_runtime(state_dir=None, secret=None, registry=None, tt_url=None, cli_dir=None):
     """tmux pane는 tmux 서버 환경만 상속 — env 전파에 의존하지 않고 경로를 argv로 받는다."""
     global STATE_DIR, RUNS_PATH, RUNTIME_DIR, INBOX_DIR, LOG_PATH
-    global SECRET_PATH, REGISTRY_PATH, TT, _secret_cache
+    global SECRET_PATH, REGISTRY_PATH, TT, TT_CLI_DIR, _secret_cache
     if state_dir:
         STATE_DIR = state_dir
         RUNS_PATH = os.path.join(STATE_DIR, "runs.json")
@@ -1042,6 +1044,8 @@ def set_runtime(state_dir=None, secret=None, registry=None, tt_url=None):
         REGISTRY_PATH = registry
     if tt_url:
         TT = tt_url
+    if cli_dir:
+        TT_CLI_DIR = cli_dir
     ensure_dirs()
 
 
@@ -1075,7 +1079,8 @@ def start_session(key, prof, session, workspace):
         f.write(task_prompt(get_run(key) or {}))
     os.chmod(msgfile, 0o600)
     argv = tmux_cmd("new-session", "-d", "-s", session, "-c", workspace,
-                    PY, RUNNER_SELF, "run-agent", key, STATE_DIR, SECRET_PATH, REGISTRY_PATH, TT)
+                    PY, RUNNER_SELF, "run-agent", key, STATE_DIR, SECRET_PATH, REGISTRY_PATH, TT,
+                    TT_CLI_DIR)  # 6C4D 리뷰 17388: launchd env의 재정의도 argv로
     r = subprocess.run(argv, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("tmux new-session rc=%d %s" % (r.returncode, mask(r.stderr)[:200]))
@@ -1567,10 +1572,19 @@ def run_agent_env(prof, ent):
 
     Q7SX: run-agent는 이미 떠 있는 tmux 서버 안에서 돌아 launchd의 TT_URL 대신
     tmux 전역 env를 물려받는다 — 에이전트의 tt가 기본값(127.0.0.1)으로 빠지지 않게
-    runner의 TT_URL을 넣는다. 레지스트리 env_extra에 TT_URL이 있으면 그 값이 우선."""
+    runner의 TT_URL을 넣는다. 레지스트리 env_extra에 TT_URL이 있으면 그 값이 우선.
+    6C4D: PATH에 TT_CLI_DIR(기본 ~/.local/bin)이 없으면 앞에 붙인다(env_extra.PATH 우선)."""
     env = agent_env(prof)
-    if TT and "TT_URL" not in (prof.get("env_extra") or {}):
+    extra = prof.get("env_extra") or {}
+    if TT and "TT_URL" not in extra:
         env["TT_URL"] = TT
+    # 6C4D: 같은 상속으로 PATH에 tt 설치 위치가 빠질 수 있다 — 없을 때만 앞에 붙인다
+    if TT_CLI_DIR and "PATH" not in extra:
+        cli = os.path.normpath(os.path.expanduser(TT_CLI_DIR))
+        path = env["PATH"] if "PATH" in env else os.defpath  # 없으면 exec 폴백 경로 유지
+        parts = [p for p in path.split(os.pathsep) if p]
+        if cli not in [os.path.normpath(os.path.expanduser(p)) for p in parts]:
+            env["PATH"] = os.pathsep.join([cli] + parts)
     env.update(agent_hb_env(ent))  # KQJR: 에이전트 훅 → 세션 heartbeat 위치
     env.update(agent_identity_env(ent))  # PE5K: 코멘트 작성자 = 발령된 에이전트
     return env
@@ -2195,9 +2209,9 @@ def main(argv):
     elif cmd == "stop":
         return cmd_stop(argv[2])
     elif cmd == "run-agent":
-        # argv: run-agent <key> <state_dir> <secret_path> <registry> <tt_url>
-        a = argv[2:7] + ["", "", "", "", ""]
-        set_runtime(a[1] or None, a[2] or None, a[3] or None, a[4] or None)
+        # argv: run-agent <key> <state_dir> <secret_path> <registry> <tt_url> [<tt_cli_dir>]
+        a = argv[2:8] + ["", "", "", "", "", ""]
+        set_runtime(a[1] or None, a[2] or None, a[3] or None, a[4] or None, a[5] or None)
         return run_agent(a[0])
     else:
         print("usage: tt-runner.py [serve|poll|status [key]|attach <key>|stop <key>]")
