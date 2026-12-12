@@ -36,6 +36,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -44,7 +45,8 @@ import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-TMUX = os.environ.get("TT_ADAPTER_TMUX", "/opt/homebrew/bin/tmux")
+# 5JF5: 설치기가 TT_ADAPTER_TMUX를 싣는다. 없으면 PATH에서(Linux /usr/bin), 그것도 없으면 Homebrew.
+TMUX = os.environ.get("TT_ADAPTER_TMUX") or shutil.which("tmux") or "/opt/homebrew/bin/tmux"
 TT = os.environ.get("TT_URL", "http://127.0.0.1:7800")
 TARGET = os.environ.get("TT_ADAPTER_TARGET", "0:3")        # tmux 대상(window 또는 %pane)
 PORT = int(os.environ.get("TT_ADAPTER_PORT", "7797"))
