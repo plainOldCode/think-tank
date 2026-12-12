@@ -127,6 +127,12 @@ The legacy adapter's limitations are documented in
   replaced unit's state; secrets as path and mode only) and list it in
   `verification.host_artifacts[{host, at, location: "#<comment id>", covers}]` — `tt precheck`
   fails a `live-verified` report that mentions such changes without it (C22N).
+- Approval merges and closes the card, so an acceptance item that can only happen after the merge
+  (restart a service, edit a plist, check a production log, deploy then verify) can never be met by
+  a unit-level report. Either do it in this round and report `live-verified` with host artifacts,
+  or move it to a follow-up ops card and write that card's ID into the item (not as a child card:
+  an open child blocks the parent's submit). `tt precheck` fails otherwise; `tt new`/`tt claim`
+  warn (P5BB).
 - Contract v2.2 requires `verification.verification_level` — one of `live-verified`,
   `unit-test-verified`, `type-check-only`, `planned-only`, `blocked`. `result: "passed"` is accepted
   only with `live-verified` or `unit-test-verified` ("CI green은 판정이 아니다" — someone else's green

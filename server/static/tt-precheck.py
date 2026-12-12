@@ -51,6 +51,32 @@ DEPLOY_INTENT = re.compile(r"필요|예정|할\s|할$|할\s*것|하면|하기로
                            r"\bto\s+(?:verify|check|confirm)\b", re.I)
 DEPLOY_PLAN = re.compile(r"필요|예정|후\b|후\s|뒤|전에|전\s|전$|할\s|하면|\bafter\b|\bneeds?\b|\bwill\b|"
                          r"\bonce\b|\bpending\b|\bbefore\b|\bto\s*$|\bshould\b", re.I)
+# P5BB: 완료 기준 항목이 병합 뒤 운영 단계(실 호스트 적용·재시작·운영 로그 확인)를 요구하는가
+OPS_STEP = re.compile(HOST_CHANGE.pattern + r"|재시작|restart|reload|plist|bootstrap|서버\s*로그|러너\s*로그|"
+                      r"(?:배포|설치)\s*(?:후|뒤|이후)|"
+                      # 리뷰 18077: 호스트·운영 한정어가 붙은 적용·반영 — '값 적용 후 재측정'은 아니다
+                      r"(?:mini|운영|서버(?!\s*코드)|호스트|러너|워커|prod\w*|production|live)[^,;.\n]{0,8}?"
+                      r"(?:적용|반영)\s*(?:후|뒤|이후)|"
+                      r"\bafter\s+(?:the\s+)?(?:deploy\w*|restart\w*|install\w*|reboot\w*|rollout)\b|"
+                      r"(?<![\w/.-])deploy(?:ed|s|ing|ment)?(?![\w/.-])(?=[^;.\n]{0,24}?\bthen\b)",
+                      re.I)   # 92E2·VHCR 호스트 변경 신호 + 운영 단계(영어는 순서 표현일 때만)
+# '재시작 없이'·'재시작 후에도 유지'(동작 서술)는 운영 단계가 아니다
+OPS_NEG = re.compile(r"없이|않|불필요|금지|안\s*함|에도|without|\bno\b|\bnot\b", re.I)
+# 요구 자체를 부정('확인 불필요'·'확인은 하지 않는다') — '없이'는 명사를 부정하므로 여기 없다('오류 없이')
+OPS_REQ_NEG = re.compile(r"(?:확인|검증|실측|점검)\s*(?:은|는|이|가|도|을|를)?\s*"
+                         r"(?:불필요|필요\s*(?:없|하지\s*않)|하지\s*않|안\s*함|생략|금지)|"
+                         r"\bno\s+need\b|\bnot\s+(?:needed|required)\b", re.I)
+# 리뷰 18069: 요구 부정은 확인·검증 자체를 부정할 때만 — '오류가 발생하지 않음을 확인'·'유실되지
+# 않음을 실측'·'손실 금지'는 운영 결과의 보장이라 단계는 여전히 필요하다
+# 리뷰 18087: 문서 작업 제외는 신호가 문서 동사의 목적어일 때만('재시작 절차 기술'·'launchctl 사용법 설명')
+OPS_DOC_OBJ = re.compile(r"^[^,;·\n]{0,12}?(?:절차|방법|사용법|순서|명령)\s*(?:을|를|과|와)?\s*"
+                         r"(?:기술|설명|갱신|작성|기록|문서화|정리|안내)", re.I)
+OPS_TESTED = re.compile(r"시험|테스트|\btests?\b|pytest", re.I)   # 동작을 시험으로 확인하는 항목
+OPS_SPLIT = re.compile(r"분리|후속|follow", re.I)
+CARD_ID = re.compile(r"(?<![0-9A-Za-z])M[0-9A-Z]{7}-[0-9A-Z]{4}(?![0-9A-Za-z])")   # 뒤에 조사(…로) 허용
+OPS_HINT = ("승인=병합=종결이라 병합 뒤 단계는 이 회차에서 충족할 수 없다 — 이 회차에 실제 적용·실측해 "
+            "live-verified(host_artifacts)로 보고하거나, 그 단계를 후속 운영 카드로 분리하고 "
+            "acceptance 항목에 그 카드 ID를 적을 것(P5BB)")
 TT_COMMENT = re.compile(r"^(?:#|comment:)(\d+)$")                 # 이 카드의 코멘트 #N
 TT_URL = re.compile(r"^(https?://[^/]+)/issues/([^/#?]+)#c?(\d+)$")  # <TT>/issues/<카드>#c<N>
 HOST_ARTIFACT_HINT = ("verification.host_artifacts[{host, at, location, covers}]에 리뷰어가 접근 가능한 "
@@ -117,16 +143,118 @@ def host_change_signal(rep):
     return None
 
 
-def _fetch_comments(tt, issue):
-    """(코멘트 id 집합, 실패 사유, 일시 장애 여부). 4xx는 참조가 틀린 것 — 실패, 그 밖은 경고."""
+def _fetch_issue(tt, issue):
+    """(카드 dict, 실패 사유, 일시 장애 여부). 4xx는 참조가 틀린 것, 그 밖은 일시 장애."""
     try:
         with urllib.request.urlopen("%s/issues/%s" % (tt.rstrip("/"), urllib.parse.quote(issue)),
                                     timeout=10) as r:
-            return {c.get("id") for c in (json.load(r).get("comments") or [])}, None, False
+            return json.load(r), None, False
     except urllib.error.HTTPError as e:
         return None, "HTTP %d" % e.code, e.code >= 500
     except Exception as e:  # noqa: BLE001 — 연결 불가·시간 초과 등
         return None, type(e).__name__, True
+
+
+def _fetch_comments(tt, issue):
+    """(코멘트 id 집합, 실패 사유, 일시 장애 여부). 4xx는 참조가 틀린 것 — 실패, 그 밖은 경고."""
+    card, err, transient = _fetch_issue(tt, issue)
+    if card is None:
+        return None, err, transient
+    return {c.get("id") for c in (card.get("comments") or [])}, None, False
+
+
+def _in_parens(text, i):
+    """괄호 안 — 예시 나열('신호(재시작·plist·…)')이지 요구 단계가 아니다."""
+    head = text[:i]
+    return head.count("(") + head.count("（") > head.count(")") + head.count("）")
+
+
+OPS_SEQ = re.compile(r"^[^,;)\n]{0,12}?(?:후|뒤|이후|\bafter\b|\bthen\b)", re.I)
+
+
+def _quoted(text, i):
+    """따옴표 안 — 인용한 예시('배포 후 실사용 확인')이지 이 카드의 요구가 아니다.
+    백틱은 명령 표기라 인용이 아니다(리뷰 18065: 'mini에서 `launchctl kickstart` 실행 후')."""
+    head = text[:i]
+    return (head.count("'") % 2 == 1 or head.count('"') % 2 == 1
+            or head.count("‘") > head.count("’") or head.count("“") > head.count("”"))
+
+
+def _paren_example(text, i):
+    """'(…·배포 후·서버 로그 확인 등)'처럼 '등'·'예:'·e.g.로 끝나는 괄호는 예시 나열이다."""
+    if not _in_parens(text, i):
+        return False
+    start = max(text.rfind("(", 0, i), text.rfind("（", 0, i))
+    ends = [e for e in (text.find(")", i), text.find("）", i)) if e >= 0]
+    inner = text[start + 1:min(ends) if ends else len(text)]
+    return bool(re.search(r"등\s*$|예\s*:|\be\.g\.|\betc\b", inner, re.I))
+
+
+def _ops_negated(item, m):
+    """부정·동작 서술. 부정은 92E2·VHCR의 DEPLOY_NEG를 함께 쓴다.
+    DEPLOY_PLAN(계획 판정)은 쓰지 않는다 — 완료 기준은 본래 앞으로 할 일이라 '후'가 곧 요구다."""
+    after = item[m.end():m.end() + 12]
+    if re.match(r"^\s*(?:후|뒤|이후)?\s*에도", after) or (re.search(r"후|뒤|이후", m.group(0))
+                                                     and re.match(r"^에도", after)):
+        return True              # '재시작 후에도 유지' — 동작 서술
+    if DEPLOY_NEG.search(item[max(0, m.start() - 12):m.start()]):
+        return True              # '아직 안 배포'
+    if OPS_REQ_NEG.search(item[m.end():m.end() + 20]):
+        return True              # '배포 후 확인 불필요' — 요구 자체의 부정
+    if re.search(r"후|뒤|이후|\bafter\b", m.group(0), re.I):
+        return False             # '배포 후 오류 없이' — 순서 뒤의 부정은 다른 것(오류)을 부정한다
+    # 리뷰 18065: 단계 부정은 순서어(후·뒤·then) 앞에서만 — '재시작 후 오류 없이'는 단계가 필요하다
+    seq = re.search(r"후|뒤|이후|\bafter\b|\bthen\b", after, re.I)
+    own = after[:seq.start()] if seq else after
+    return bool(OPS_NEG.search(own) or DEPLOY_NEG.search(own))
+
+
+def _ops_sequenced(item, m):
+    """리뷰 18054: 'X 후/뒤/then …'처럼 운영 단계를 순서로 요구하면 절차다 — 시험 단어·괄호·
+    스크립트 이름 제외보다 우선한다('배포 후 smoke test', '(kickstart 후 서버 로그 확인)',
+    './scripts/deploy.sh 실행 후 /health')."""
+    return bool(re.search(r"후|뒤|이후|\bafter\b", m.group(0), re.I) or OPS_SEQ.match(item[m.end():])
+                or re.fullmatch(r"deploy(?:ed|s|ing|ment)?", m.group(0), re.I))   # 영어 deploy는 'then' 앞일 때만 신호
+
+
+def ops_acceptance_items(text):
+    """P5BB — [(항목 번호, 근거 문맥)]: 병합 뒤 운영 단계를 요구하는 완료 기준 항목.
+    부정('재시작 없이'·'재시작 후에도 유지')과 후속 카드 ID로 분리한 항목은 아니다. 순서로 요구한
+    단계('… 후')는 늘 잡고, 순서 없이 이름만 든 신호는 시험 항목·괄호 안 예시·.sh 파일 이름이면 뺀다."""
+    text = str(text or "")
+    marks = list(re.finditer(r"(?:^|\s)(\d{1,2})\)\s", text))
+    items = ([(m.group(1), text[m.end():(marks[i + 1].start() if i + 1 < len(marks) else len(text))])
+              for i, m in enumerate(marks)] if marks else [("", text)])
+    out = []
+    for num, item in items:
+        if CARD_ID.search(item) and OPS_SPLIT.search(item):
+            continue
+        tested = OPS_TESTED.search(item)
+
+        def counts(m):
+            if _ops_negated(item, m) or _quoted(item, m.start()) or _paren_example(item, m.start()):
+                return False
+            if _ops_sequenced(item, m):
+                return True
+            return not (tested or OPS_DOC_OBJ.match(item[m.end():]) or _in_parens(item, m.start())
+                        or m.group(0).lower().endswith(".sh"))
+        m = next((m for m in OPS_STEP.finditer(item) if counts(m)), None)
+        if m:
+            out.append((num, item[max(0, m.start() - 25):m.end() + 25].replace("\n", " ").strip()))
+    return out
+
+
+def check_ops_acceptance(rep, issue=None, tt=None):
+    """P5BB — 운영 단계 완료 기준인데 live 보고가 아니면 실패. (fails, warns)"""
+    ver = rep.get("verification") or {}
+    if not (issue and tt) or rep.get("result") != "passed" or ver.get("verification_level") == "live-verified":
+        return [], []
+    card, err, _ = _fetch_issue(tt, issue)
+    if card is None:
+        return [], ["완료 기준 운영 단계 확인 생략 — 카드 %s를 읽지 못함(%s)" % (issue, err)]
+    return (["완료 기준 %s)이 병합 뒤 운영 단계를 요구한다(…%s…)는데 보고가 %s다 — %s"
+             % (n or "?", ctx, ver.get("verification_level") or "검증 수준 미기재", OPS_HINT)
+             for n, ctx in ops_acceptance_items(card.get("acceptance"))], [])
 
 
 def _origin(url):
@@ -222,6 +350,9 @@ def check(report_path, repo, base_ref, head_override=None, base_name=None, issue
     hf, hw = check_host_artifacts(rep, issue, tt)
     fails += hf
     warns += hw
+    of, ow = check_ops_acceptance(rep, issue, tt)
+    fails += of
+    warns += ow
 
     d = dict(rep.get("delivery") or {})
     if head_override:                       # tt submit --pr … --head SHA (보고 밖 delivery)
@@ -272,7 +403,8 @@ def check(report_path, repo, base_ref, head_override=None, base_name=None, issue
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--report", required=True)
+    ap.add_argument("--report")
+    ap.add_argument("--acceptance", help="완료 기준 문구만 검사해 경고(tt new·claim, P5BB) — 항상 0")
     ap.add_argument("--repo", default=".")
     ap.add_argument("--base-ref", default=os.environ.get("TT_PRECHECK_BASE"))
     ap.add_argument("--head", help="보고 밖에서 준 PR head(tt submit --head)")
@@ -280,6 +412,12 @@ def main(argv=None):
     ap.add_argument("--issue", help="제출 카드 ID — host_artifacts의 TT 코멘트 위치 확인(C22N)")
     ap.add_argument("--tt", default=os.environ.get("TT_URL"), help="TT 서버 URL(위치 확인용)")
     a = ap.parse_args(argv)
+    if a.acceptance is not None:
+        for n, ctx in ops_acceptance_items(a.acceptance):
+            print("완료 기준 경고: %s) …%s… — 병합 뒤 운영 단계. %s" % (n or "?", ctx, OPS_HINT))
+        return 0
+    if not a.report:
+        ap.error("--report 또는 --acceptance 필요")
     fails, warns = check(a.report, os.path.abspath(a.repo), a.base_ref, a.head, a.base, a.issue, a.tt)
     for w in warns:
         print("precheck 경고: " + w)
