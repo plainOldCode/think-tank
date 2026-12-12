@@ -14,7 +14,7 @@ tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ─�
 |---|---|---|
 | dispatch 수신 | Bearer ≠ secret → 401, secret 파일 없음 → 503(fail-closed) — 키 입력 전에 거절 | 서버 재시도 |
 | dispatch 수신 | 사람 입력 중 → 503 `{"error":"human-in-control","until"}` | 서버가 `deferred`로 보류, `until` 뒤 재전달(실패 아님, 31RN) |
-| dispatch 수신 | 훅상 작업 중·다른 job이 pane 예약 중 → 503 `claude busy` | 서버 재시도(backoff) |
+| dispatch 수신 | 훅상 작업 중·다른 job이 pane 예약 중 → 503 `claude busy` | 첫 전달이면 서버 재시도(backoff); 보류 행 재전달이면 5분 뒤로 보류 유지, 6회 초과 시 실패(JWM2) |
 | 입력 후 `UserPromptSubmit`에 `[job:N]` | 진짜 수령 | `progress running` |
 | 입력 후 수령 훅 없음 | 예약·사람 제어 재확인 후 Enter 1회 재전송 → 그래도 없으면 `ENTER-LOST` | `progress failed` + 미제출 코멘트 |
 | 수령 전 사람 입력 | 자동 키 입력 중단(`HUMAN-CANCEL`) | `progress failed` + 취소 코멘트 |

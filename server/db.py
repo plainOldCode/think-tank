@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
   fail_count INTEGER NOT NULL DEFAULT 0,
   last_fail_at TEXT,
   retry_after TEXT,
+  busy_holds INTEGER NOT NULL DEFAULT 0,
   issue_state TEXT,
   issue_rev INTEGER
 );
@@ -331,7 +332,9 @@ def connect(path):
                 # 31RN 리뷰 17262: 발령 당시 카드 상태 — 늦은 보류 응답의 유효성 판정용.
                 "issue_state TEXT",
                 # 31RN 리뷰 17268: 발령 당시 제출 개정(submission_revision) — 같은 회차 재제출 판정.
-                "issue_rev INTEGER"):
+                "issue_rev INTEGER",
+                # JWM2: 보류 재전달 중 수신기 busy로 다시 보류한 횟수(상한 BUSY_HOLD_MAX).
+                "busy_holds INTEGER NOT NULL DEFAULT 0"):
         try:
             con.execute(f"ALTER TABLE dispatches ADD COLUMN {col}")
         except sqlite3.OperationalError:
