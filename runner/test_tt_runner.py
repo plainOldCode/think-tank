@@ -407,6 +407,31 @@ class TestWatchUpgrade(unittest.TestCase):
                          os.environ.get("TT_CLI_DIR") or os.path.expanduser("~/.local/bin"))
 
 
+class TestAgyLane(unittest.TestCase):
+    """55BB: agy 프로필들이 쓰는 레인 래퍼(runner/agy-lane.py) — 입력줄 판정."""
+
+    def setUp(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agy-lane.py")
+        spec = _ilu.spec_from_file_location("agy_lane", path)
+        self.L = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(self.L)
+
+    def _clean(self, screen):
+        self.L.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 0, screen, "")
+        return self.L.input_line_clean()
+
+    def test_empty_prompt_and_auto_mode_line_count_as_clean(self):
+        bar = "─" * 20
+        self.assertTrue(self._clean("응답\n" + bar + "\n>\n" + bar + "\n? for shortcuts\n"))
+        # agy 1.5.20+는 빈 입력줄을 "> Auto mode: …"로 그린다
+        self.assertTrue(self._clean("응답\n" + bar + "\n> Auto mode: on\n" + bar + "\n"))
+
+    def test_typed_text_or_missing_prompt_is_not_clean(self):
+        self.assertFalse(self._clean("> 남은 입력\n"))
+        self.assertFalse(self._clean("작업 중…\n"))
+        self.assertFalse(self._clean(""))
+
+
 class TestLedgerGate(unittest.TestCase):
     P = {"dispatch_id": 101, "issue_id": "T-1", "agent": "p-read",
          "message": "hello", "context": ""}
@@ -566,33 +591,53 @@ class TestProgressProjection(unittest.TestCase):
         self.assertIn("BLOCKED", p5[2].get("comment", ""))
 
     # 55BB(8G4V #1323 실증): 리뷰 판정 응답은 꼬리 2000자 절단으로 헤더가 유실되면
-    # probe가 판정 코멘트를 못 봐 영구 대기 — 전문 보존 + 판정 헤더를 코멘트 선두에
-    def test_review_verdict_reply_keeps_header_at_comment_start(self):
+    # probe가 판정 코멘트를 못 봐 영구 대기 — 판정 헤더를 코멘트 선두에 두고,
+    # 리뷰 17437: 최종 코멘트는 runner·서버 모두 4000자로 자르므로 그 안에 헤더·꼬리·메타를 맞춘다
+    def _verdict_comment(self, n, key_no):
         os.makedirs(R.RUNTIME_DIR, exist_ok=True)
-        verdict = ("review: approve TT#P-7@a1/" + "f" * 64 + "\n\n근거\n" + "x" * 2500)  # 꼬리 2000자 초과·투영 상한 4000자 이내
-        R.save_runs({"P-7#507": {"status": "running", "issue_id": "P-7",
-                                 "dispatch_id": 507, "session": "tt-p-507"}})
-        with open(os.path.join(R.RUNTIME_DIR, "P-7_507.out"), "w") as f:
-            f.write(verdict)
-        self.assertEqual(R._run_summary("P-7#507"), verdict)          # 2000자 넘어도 전문
-        R.finalize(None, "P-7#507", R.get_run("P-7#507"), 0)
-        body = [c for c in self.calls if c[0] == "P-7"][-1][2].get("comment", "")
-        self.assertTrue(body.startswith("review: approve TT#P-7@a1/"), body[:80])
-        self.assertIn("runner:", body.splitlines()[-1])                # 러너 메타는 꼬리
+        iid, did = "P-%d" % key_no, 500 + key_no
+        head = "review: approve\nTT#%s@a1/%s\n\n근거\n" % (iid, "f" * 64)
+        text = head + "x" * max(0, n - len(head) - len("TAIL-SENTINEL")) + "TAIL-SENTINEL"
+        R.save_runs({"%s#%d" % (iid, did): {"status": "running", "issue_id": iid,
+                                             "dispatch_id": did, "session": "tt-p-%d" % did}})
+        with open(os.path.join(R.RUNTIME_DIR, "%s_%d.out" % (iid, did)), "w") as f:
+            f.write(text)
+        R.finalize(None, "%s#%d" % (iid, did), R.get_run("%s#%d" % (iid, did)), 0)
+        return text, [c for c in self.calls if c[0] == iid][-1][2].get("comment", "")
+
+    def test_review_verdict_reply_keeps_header_tail_and_meta_within_limit(self):
+        for n, key_no in ((2500, 7), (5108, 8), (30108, 9)):
+            text, body = self._verdict_comment(n, key_no)
+            self.assertLessEqual(len(body), R.COMMENT_MAX, n)               # 4000 절단에 걸리지 않음
+            self.assertTrue(body.startswith("review: approve\nTT#P-%d@a1/" % key_no), n)
+            self.assertIn("TAIL-SENTINEL", body, n)                         # 근거 꼬리 보존
+            self.assertIn("runner:", body.splitlines()[-1], n)              # 러너 메타는 꼬리
+            self.assertEqual("…(중략)…" in body, len(text) + 80 > R.COMMENT_MAX, n)
+
+    def test_verdict_fit_boundary(self):
+        meta = "\n\n— runner:m dispatch#1 done exit=0 session=s"
+        exact = "review: approve\n" + "y" * (R.COMMENT_MAX - len(meta) - 16)
+        self.assertEqual(len(exact) + len(meta), R.COMMENT_MAX)
+        self.assertEqual(R._fit_verdict(exact, meta), exact + meta)         # 정확히 한도면 그대로
+        over = exact + "z"
+        fit = R._fit_verdict(over, meta)
+        self.assertEqual(len(fit), R.COMMENT_MAX)
+        self.assertTrue(fit.startswith("review: approve\n") and fit.endswith(meta))
+        self.assertIn("…(중략)…", fit)
+        self.assertTrue(fit[:-len(meta)].endswith("z"))
 
     def test_run_summary_bounds_long_verdict_and_keeps_plain_tail(self):
         os.makedirs(R.RUNTIME_DIR, exist_ok=True)
-        base = os.path.join(R.RUNTIME_DIR, "P-8_508")
+        base = os.path.join(R.RUNTIME_DIR, "P-10_510")
         with open(base + ".out", "w") as f:
-            f.write("review: request-changes TT#P-8@a1/x\n" + "y" * 30000 + "END")
-        s = R._run_summary("P-8#508")
+            f.write("review: request-changes TT#P-10@a1/x\n" + "y" * 30000 + "END")
+        s = R._run_summary("P-10#510")
         self.assertTrue(s.startswith("review: request-changes"))
-        self.assertIn("…(중략)…", s)
         self.assertTrue(s.endswith("END"))
-        self.assertLess(len(s), 20000)
+        self.assertLessEqual(len(s), 20000)
         with open(base + ".out", "w") as f:
             f.write("ordinary output " + "z" * 5000)
-        self.assertEqual(len(R._run_summary("P-8#508")), 2000)        # 일반 출력은 기존 꼬리 2000자
+        self.assertEqual(len(R._run_summary("P-10#510")), 2000)       # 일반 출력은 기존 꼬리 2000자
 
     def test_stall_check_projects_stalled_once_and_kill_failed(self):
         ent = R.get_run("P-1#301") if R.get_run("P-1#301") else None

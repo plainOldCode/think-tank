@@ -54,6 +54,8 @@ PORT = int(os.environ.get("TT_RUNNER_PORT", "7796"))
 TT = os.environ.get("TT_URL", "").rstrip("/")
 # 6C4D: 에이전트 세션 PATH에 보장할 tt CLI 설치 위치(install.sh 기본 ~/.local/bin)
 TT_CLI_DIR = os.environ.get("TT_CLI_DIR") or os.path.expanduser("~/.local/bin")
+# 코멘트 본문 상한 — 서버(service.record_progress)도 같은 길이로 자른다
+COMMENT_MAX = 4000
 RUNNER_NAME = os.environ.get("TT_RUNNER_NAME", "runner")
 RUNNER_SELF = os.environ.get("TT_RUNNER_SELF", os.path.abspath(__file__))
 PY = sys.executable or "/usr/bin/python3"
@@ -242,7 +244,7 @@ def _status_comment(issue_id, body):
 def tt_comment(issue_id, body):
     author = os.environ.get("TT_AGENT", "runner@" + machine_name())
     r = tt_http_raw("POST", "/issues/%s/comments" % issue_id,
-                    {"author": author, "body": mask(body)[:4000]})
+                    {"author": author, "body": mask(body)[:COMMENT_MAX]})
     if isinstance(r, dict) and r.get("HTTP") not in (None, 0):
         log("TT-COMMENT-FAIL #%s HTTP %s" % (issue_id, r["HTTP"]))
     return r
@@ -291,7 +293,7 @@ def progress_projection(ent, state, tail=None, session=None, comment=None):
         payload["tail"] = tail
     if comment is not None:
         # tt_comment와 동일한 마스킹·절단·작성자 규약 (시크릿 미기재 불변식)
-        payload["comment"] = mask(comment)[:4000]
+        payload["comment"] = mask(comment)[:COMMENT_MAX]
         payload["author"] = os.environ.get("TT_AGENT", "runner@" + machine_name())
     return tt_progress(ent["issue_id"], ent["dispatch_id"], payload)
 
@@ -1395,6 +1397,22 @@ def run_agent(key):
 
 # ---------- 감시자 ----------
 
+VERDICT_CUT = "\n…(중략)…\n"
+
+
+def _fit_verdict(text, meta, limit=None):
+    """55BB 리뷰 17437: 판정 코멘트를 COMMENT_MAX 안에 맞춘다 — runner·서버가 모두 앞에서
+    COMMENT_MAX로 자르므로 넘치면 꼬리(근거 끝·러너 메타)가 사라진다. 판정 헤더(앞)와
+    근거 끝(뒤)을 남기고 가운데를 줄인다. 메타는 항상 맨 끝."""
+    limit = limit or COMMENT_MAX
+    if len(text) + len(meta) <= limit:
+        return text + meta
+    room = max(0, limit - len(meta) - len(VERDICT_CUT))
+    head = room * 3 // 5
+    tail = room - head
+    return text[:head] + VERDICT_CUT + (text[-tail:] if tail else "") + meta
+
+
 def _run_summary(key):
     """run 산출 파일(.out→.log) 마지막 2000자 — finalize와 흡수 경로 공용."""
     base = key.replace("#", "_")
@@ -1472,8 +1490,8 @@ def finalize(runs_dir_name, key, ent, exit_code, tail="", summary=None, write=Tr
         if summary.lstrip().startswith("review: "):
             # 리뷰 판정 응답 — 정식 verdict 형식(첫 줄 판정·둘째 줄 subject)을 코멘트
             # 선두에 유지해 probe가 판정 코멘트로 인식한다. 러너 메타는 꼬리로.
-            body = "%s\n\n— runner:%s dispatch#%s done exit=0 session=%s" % (
-                mask(summary), machine_name(), did, session)
+            body = _fit_verdict(mask(summary), "\n\n— runner:%s dispatch#%s done exit=0 session=%s"
+                                % (machine_name(), did, session))
         else:
             body = ("runner:%s dispatch#%s done exit=0 session=%s\n%s"
                     % (machine_name(), did, session, mask(summary)))
