@@ -46,3 +46,24 @@ def test_방안_속_안은_부정이_아니다(repo):
 def test_띄어_쓴_안은_여전히_부정(repo):
     rc, out = precheck(repo, _rep(repo, limitations="아직 안 배포 — 승인 대기"))
     assert rc == 0, out
+
+
+# ── 리뷰 17784 반영 ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text", ["배포 전 확인", "배포 전 로컬 시험 통과", "배포 전에 스모크 통과 확인",
+                                  "deploy 전 smoke 통과", "배포는 리뷰어 승인 후 — 단위 시험 통과",
+                                  "deploy before merge; tests passed", "배포 후 확인하기로 함"])
+def test_배포_전·승인_후_서술의_검증어는_신호가_아니다(repo, text):
+    rc, out = precheck(repo, _rep(repo, limitations=text))
+    assert rc == 0, out
+
+
+@pytest.mark.parametrize("text", ["배포 안 함", "배포 안함", "배포 안 했음", "배포하지 않음", "배포 안 됨"])
+def test_뒤쪽_동사_부정은_신호가_아니다(repo, text):
+    rc, out = precheck(repo, _rep(repo, limitations=text))
+    assert rc == 0, out
+
+
+def test_1200_passed의_200은_검증어가_아니다(repo):
+    rc, out = precheck(repo, _rep(repo, limitations="배포 후 1200 passed 기록 예정"))
+    assert rc == 0, out
