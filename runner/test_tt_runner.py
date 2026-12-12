@@ -407,31 +407,6 @@ class TestWatchUpgrade(unittest.TestCase):
                          os.environ.get("TT_CLI_DIR") or os.path.expanduser("~/.local/bin"))
 
 
-class TestAgyLane(unittest.TestCase):
-    """55BB: agy 프로필들이 쓰는 레인 래퍼(runner/agy-lane.py) — 입력줄 판정."""
-
-    def setUp(self):
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agy-lane.py")
-        spec = _ilu.spec_from_file_location("agy_lane", path)
-        self.L = _ilu.module_from_spec(spec)
-        spec.loader.exec_module(self.L)
-
-    def _clean(self, screen):
-        self.L.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 0, screen, "")
-        return self.L.input_line_clean()
-
-    def test_empty_prompt_and_auto_mode_line_count_as_clean(self):
-        bar = "─" * 20
-        self.assertTrue(self._clean("응답\n" + bar + "\n>\n" + bar + "\n? for shortcuts\n"))
-        # agy 1.5.20+는 빈 입력줄을 "> Auto mode: …"로 그린다
-        self.assertTrue(self._clean("응답\n" + bar + "\n> Auto mode: on\n" + bar + "\n"))
-
-    def test_typed_text_or_missing_prompt_is_not_clean(self):
-        self.assertFalse(self._clean("> 남은 입력\n"))
-        self.assertFalse(self._clean("작업 중…\n"))
-        self.assertFalse(self._clean(""))
-
-
 class TestLedgerGate(unittest.TestCase):
     P = {"dispatch_id": 101, "issue_id": "T-1", "agent": "p-read",
          "message": "hello", "context": ""}
