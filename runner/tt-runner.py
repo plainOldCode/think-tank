@@ -1360,9 +1360,7 @@ def run_agent(key):
     argv = build_argv(prof, opts, out_file)
     driver = prof.get("driver", "codex")
     # (M3BZS1G3 ④) credential 격리: 이 프로세스 env 자체를 거른 뒤 자식/pane 셸로 승계.
-    filtered = agent_env(prof)
-    filtered.update(agent_hb_env(ent))  # KQJR: 에이전트 훅 → 세션 heartbeat 위치
-    filtered.update(agent_identity_env(ent))  # PE5K: 코멘트 작성자 = 발령된 에이전트
+    filtered = run_agent_env(prof, ent)
     os.environ.clear()
     os.environ.update(filtered)
     try:
@@ -1562,6 +1560,20 @@ def agent_hb_env(ent):
     """run_agent가 에이전트 env에 넣는 훅 기록 위치. 세션 없으면 없음."""
     session = (ent or {}).get("session")
     return {"TT_AGENT_HB_FILE": agent_hb_path(session)} if session else {}
+
+
+def run_agent_env(prof, ent):
+    """run_agent가 에이전트 CLI·pane 셸에 넘기는 env 전체.
+
+    Q7SX: run-agent는 이미 떠 있는 tmux 서버 안에서 돌아 launchd의 TT_URL 대신
+    tmux 전역 env를 물려받는다 — 에이전트의 tt가 기본값(127.0.0.1)으로 빠지지 않게
+    runner의 TT_URL을 넣는다. 레지스트리 env_extra에 TT_URL이 있으면 그 값이 우선."""
+    env = agent_env(prof)
+    if TT and "TT_URL" not in (prof.get("env_extra") or {}):
+        env["TT_URL"] = TT
+    env.update(agent_hb_env(ent))  # KQJR: 에이전트 훅 → 세션 heartbeat 위치
+    env.update(agent_identity_env(ent))  # PE5K: 코멘트 작성자 = 발령된 에이전트
+    return env
 
 
 def agent_identity_env(ent):
