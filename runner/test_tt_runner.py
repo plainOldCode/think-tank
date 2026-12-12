@@ -593,23 +593,29 @@ class TestProgressProjection(unittest.TestCase):
     # 55BB(8G4V #1323 실증): 리뷰 판정 응답은 꼬리 2000자 절단으로 헤더가 유실되면
     # probe가 판정 코멘트를 못 봐 영구 대기 — 판정 헤더를 코멘트 선두에 두고,
     # 리뷰 17437: 최종 코멘트는 runner·서버 모두 4000자로 자르므로 그 안에 헤더·꼬리·메타를 맞춘다
-    def _verdict_comment(self, n, key_no):
+    # 리뷰 17459: plain 드라이버(agy 레인)는 응답을 .log로 받는다 — 두 수집 경로 모두 최종 payload까지
+    def _verdict_comment(self, n, key_no, suffix=".out", prefix=""):
         os.makedirs(R.RUNTIME_DIR, exist_ok=True)
         iid, did = "P-%d" % key_no, 500 + key_no
         head = "review: approve\nTT#%s@a1/%s\n\n근거\n" % (iid, "f" * 64)
         text = head + "x" * max(0, n - len(head) - len("TAIL-SENTINEL")) + "TAIL-SENTINEL"
         R.save_runs({"%s#%d" % (iid, did): {"status": "running", "issue_id": iid,
                                              "dispatch_id": did, "session": "tt-p-%d" % did}})
-        with open(os.path.join(R.RUNTIME_DIR, "%s_%d.out" % (iid, did)), "w") as f:
-            f.write(text)
+        with open(os.path.join(R.RUNTIME_DIR, "%s_%d%s" % (iid, did, suffix)), "w") as f:
+            f.write(prefix + text)
         R.finalize(None, "%s#%d" % (iid, did), R.get_run("%s#%d" % (iid, did)), 0)
         return text, [c for c in self.calls if c[0] == iid][-1][2].get("comment", "")
 
     def test_review_verdict_reply_keeps_header_tail_and_meta_within_limit(self):
-        for n, key_no in ((2500, 7), (5108, 8), (30108, 9)):
-            text, body = self._verdict_comment(n, key_no)
+        cases = [(n, k, sfx, pre) for sfx, base in ((".out", 0), (".log", 20))
+                 for n, k in ((2500, 7 + base), (5108, 8 + base), (30108, 9 + base))
+                 for pre in ("",)]
+        # plain CLI가 판정 앞에 경고 줄을 찍는 경우(.log) — 판정 줄부터 보존
+        cases.append((5108, 31, ".log", "Warning: this sign-in can end at any time\n"))
+        for n, key_no, sfx, pre in cases:
+            text, body = self._verdict_comment(n, key_no, sfx, pre)
             self.assertLessEqual(len(body), R.COMMENT_MAX, n)               # 4000 절단에 걸리지 않음
-            self.assertTrue(body.startswith("review: approve\nTT#P-%d@a1/" % key_no), n)
+            self.assertTrue(body.startswith("review: approve\nTT#P-%d@a1/" % key_no), (n, sfx, body[:60]))
             self.assertIn("TAIL-SENTINEL", body, n)                         # 근거 꼬리 보존
             self.assertIn("runner:", body.splitlines()[-1], n)              # 러너 메타는 꼬리
             self.assertEqual("…(중략)…" in body, len(text) + 80 > R.COMMENT_MAX, n)
@@ -638,6 +644,22 @@ class TestProgressProjection(unittest.TestCase):
         with open(base + ".out", "w") as f:
             f.write("ordinary output " + "z" * 5000)
         self.assertEqual(len(R._run_summary("P-10#510")), 2000)       # 일반 출력은 기존 꼬리 2000자
+        os.remove(base + ".out")
+        with open(base + ".log", "w") as f:                            # plain 일반 로그도 꼬리 2000자
+            f.write("plain log " + "w" * 5000 + " mentions review: approve inline")
+        self.assertEqual(len(R._run_summary("P-10#510")), 2000)
+
+    def test_plain_log_ordinary_output_keeps_runner_comment_format(self):
+        os.makedirs(R.RUNTIME_DIR, exist_ok=True)
+        R.save_runs({"P-32#532": {"status": "running", "issue_id": "P-32",
+                                  "dispatch_id": 532, "session": "tt-p-532"}})
+        with open(os.path.join(R.RUNTIME_DIR, "P-32_532.log"), "w") as f:
+            f.write("done\n" + "q" * 3000 + "LAST")
+        R.finalize(None, "P-32#532", R.get_run("P-32#532"), 0)
+        body = [c for c in self.calls if c[0] == "P-32"][-1][2].get("comment", "")
+        self.assertTrue(body.startswith("runner:"), body[:40])
+        self.assertTrue(body.endswith("LAST"))
+        self.assertLessEqual(len(body), R.COMMENT_MAX)
 
     def test_stall_check_projects_stalled_once_and_kill_failed(self):
         ent = R.get_run("P-1#301") if R.get_run("P-1#301") else None

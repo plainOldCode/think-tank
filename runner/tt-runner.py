@@ -1398,6 +1398,14 @@ def run_agent(key):
 # ---------- 감시자 ----------
 
 VERDICT_CUT = "\n…(중략)…\n"
+# 서버 verdicts.VERDICT_LINE과 같은 판정 줄 — 줄 머리에 있을 때만(본문 속 인용은 제외)
+VERDICT_LINE_RE = re.compile(r"^[ \t]*review:\s*(approve|request-changes)\b", re.I | re.M)
+
+
+def _verdict_start(text):
+    """판정 줄이 시작하는 위치(없으면 -1). plain CLI가 앞에 찍은 경고 줄은 건너뛴다."""
+    m = VERDICT_LINE_RE.search(text or "")
+    return m.start() if m else -1
 
 
 def _fit_verdict(text, meta, limit=None):
@@ -1414,7 +1422,8 @@ def _fit_verdict(text, meta, limit=None):
 
 
 def _run_summary(key):
-    """run 산출 파일(.out→.log) 마지막 2000자 — finalize와 흡수 경로 공용."""
+    """run 산출 파일(.out→.log) 마지막 2000자 — finalize와 흡수 경로 공용.
+    리뷰 판정 응답은 수집 경로(codex .out / plain .log)와 무관하게 판정 줄부터 보존한다."""
     base = key.replace("#", "_")
     summary = ""
     for suffix in (".out", ".log"):  # codex는 .out, plain 드라이버는 .log가 stdout 수신
@@ -1426,9 +1435,11 @@ def _run_summary(key):
                 # 리뷰 판정 응답(첫 줄 'review: ')은 전문 보존 — 꼬리 2000자 절단으로
                 # 판정 헤더(review: approve + review_subject)가 유실되면 probe가
                 # verdict 코멘트를 못 봐 영구 대기한다(2026-11-29 8G4V dispatch#1323 실증).
-                if suffix == ".out" and text.lstrip().startswith("review: "):
+                at = _verdict_start(text)
+                if at >= 0:
+                    text = text[at:]
                     summary = (text if len(text) <= 20000
-                               else text[:18000] + "\n…(중략)…\n" + text[-1800:])
+                               else text[:18000] + VERDICT_CUT + text[-1800:])
                 else:
                     summary = text[-2000:]
             except OSError:
@@ -1487,7 +1498,7 @@ def finalize(runs_dir_name, key, ent, exit_code, tail="", summary=None, write=Tr
         # 기타 실패(타임아웃·오프라인)는 기존 best-effort대로 보고 진행 — 서버 장애가
         # 완료 보고를 지우면 안 된다. 단, 응답 유실(기록 후 타임아웃)은 재확인으로
         # 중복 발행을 막는다.
-        if summary.lstrip().startswith("review: "):
+        if _verdict_start(summary) == 0:
             # 리뷰 판정 응답 — 정식 verdict 형식(첫 줄 판정·둘째 줄 subject)을 코멘트
             # 선두에 유지해 probe가 판정 코멘트로 인식한다. 러너 메타는 꼬리로.
             body = _fit_verdict(mask(summary), "\n\n— runner:%s dispatch#%s done exit=0 session=%s"
