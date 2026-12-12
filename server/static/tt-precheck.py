@@ -23,6 +23,8 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 
 # 0이 아닌 실패 수, pytest의 대문자 FAILED 줄, 트레이스백만 — "0 failed"·"no failures"는 성공(리뷰 16837)
@@ -31,7 +33,8 @@ CHANGELOG_HEAD = re.compile(r"^## Changelog\b", re.M)
 # C22N: 리뷰어가 직접 볼 수 없는 호스트를 바꿨다는 신호(설치·서비스·배포)
 HOST_CHANGE = re.compile(r"systemctl|launchctl|kickstart|launchd|systemd|LaunchAgents|install\.sh|"
                          r"설치본|배포|deploy|\.service\b", re.I)
-TT_COMMENT = re.compile(r"^#(\d+)$|^comment:(\d+)$|#c?(\d+)$")
+TT_COMMENT = re.compile(r"^(?:#|comment:)(\d+)$")                 # 이 카드의 코멘트 #N
+TT_URL = re.compile(r"^(https?://[^/]+)/issues/([^/#?]+)#c?(\d+)$")  # <TT>/issues/<카드>#c<N>
 HOST_ARTIFACT_HINT = ("verification.host_artifacts[{host, at, location, covers}]에 리뷰어가 접근 가능한 "
                       "원본 위치(TT 코멘트 #N 등)를 실어라 — 원본: 설치 파일 해시, 서비스 show 결과(활성·enable·"
                       "실행 명령·환경), 교체 대상 상태, secret은 값 없이 경로·권한만")
@@ -70,6 +73,23 @@ def _texts(rep):
                                            ver.get("commands"), rep.get("limitations")))
 
 
+def _fetch_comments(tt, issue):
+    """(코멘트 id 집합, 실패 사유, 일시 장애 여부). 4xx는 참조가 틀린 것 — 실패, 그 밖은 경고."""
+    try:
+        with urllib.request.urlopen("%s/issues/%s" % (tt.rstrip("/"), urllib.parse.quote(issue)),
+                                    timeout=10) as r:
+            return {c.get("id") for c in (json.load(r).get("comments") or [])}, None, False
+    except urllib.error.HTTPError as e:
+        return None, "HTTP %d" % e.code, e.code >= 500
+    except Exception as e:  # noqa: BLE001 — 연결 불가·시간 초과 등
+        return None, type(e).__name__, True
+
+
+def _origin(url):
+    u = urllib.parse.urlsplit(url or "")
+    return "%s://%s" % (u.scheme, u.netloc) if u.scheme and u.netloc else ""
+
+
 def check_host_artifacts(rep, issue=None, tt=None):
     """C22N — 호스트 변경 live 보고의 원본 산출물 위치. (fails, warns)"""
     fails, warns = [], []
@@ -80,32 +100,50 @@ def check_host_artifacts(rep, issue=None, tt=None):
         if m:
             fails.append("live-verified 보고가 호스트 변경(%r)을 말하는데 host_artifacts가 없다 — %s"
                          % (m.group(0), HOST_ARTIFACT_HINT))
-    comments = None
+    cache = {}
     for i, a in enumerate(arts or []):
         if not isinstance(a, dict):
             fails.append("host_artifacts[%d]: 객체가 아님" % i)
             continue
-        miss = [k for k in ("host", "at", "location", "covers") if not str(a.get(k) or "").strip()
-                or (isinstance(a.get(k), list) and not a.get(k))]
+        miss = [k for k in ("host", "at", "location") if not str(a.get(k) or "").strip()]
+        cov = a.get("covers")
+        if not (cov.strip() if isinstance(cov, str) else
+                isinstance(cov, list) and cov and all(isinstance(x, str) and x.strip() for x in cov)):
+            miss.append("covers")                    # 리뷰 17689: 목록의 공백 항목도 빈 값
         if miss:
             fails.append("host_artifacts[%d]: %s 비어 있음" % (i, ", ".join(miss)))
             continue
-        m = TT_COMMENT.search(str(a["location"]).strip())
-        if not (m and issue and tt):
-            continue
-        cid = int(next(g for g in m.groups() if g))
-        if comments is None:
-            try:
-                with urllib.request.urlopen("%s/issues/%s" % (tt.rstrip("/"), issue), timeout=10) as r:
-                    comments = {c.get("id") for c in (json.load(r).get("comments") or [])}
-            except Exception as e:  # noqa: BLE001 — 오프라인 precheck는 위치 확인만 건너뛴다
-                warns.append("host_artifacts 위치 확인 생략 — TT(%s)에 닿지 않음: %s" % (tt, type(e).__name__))
-                comments = set()
-                tt = None
+        loc = str(a["location"]).strip()
+        m, u = TT_COMMENT.match(loc), TT_URL.match(loc)
+        if not (m or u):
+            continue                                 # TT 밖 위치 — 형식만
+        cid = int(m.group(1) if m else u.group(3))
+        card = u.group(2) if u else issue
+        if u:
+            # 리뷰 17689: URL의 서버·카드가 이 제출과 같아야 한다
+            if tt and u.group(1).rstrip("/") != _origin(tt):
+                fails.append("host_artifacts[%d]: 위치 %s는 다른 서버(%s) — 이 TT(%s)의 코멘트를 인용할 것"
+                             % (i, loc, u.group(1), _origin(tt)))
                 continue
-        if cid not in comments:
-            fails.append("host_artifacts[%d]: 위치 %s가 카드 %s의 코멘트가 아니다 — 같은 카드에 원본을 남길 것"
-                         % (i, a["location"], issue))
+            if issue and card != issue:
+                fails.append("host_artifacts[%d]: 위치 %s는 카드 %s의 코멘트 — 제출 카드 %s에 원본을 남길 것"
+                             % (i, loc, card, issue))
+                continue
+        if not (card and tt):
+            continue
+        if card not in cache:
+            cache[card] = _fetch_comments(tt, card)
+        ids, err, transient = cache[card]
+        if ids is None:
+            if transient:
+                warns.append("host_artifacts[%d] 위치 확인 생략 — TT(%s)에 닿지 않음: %s" % (i, tt, err))
+            else:
+                fails.append("host_artifacts[%d]: 카드 %s 조회 실패(%s) — 위치 %s를 확인할 수 없다"
+                             % (i, card, err, loc))
+            continue
+        if cid not in ids:
+            fails.append("host_artifacts[%d]: 위치 %s(코멘트 %d)가 카드 %s에 없다 — 같은 카드에 원본을 남길 것"
+                         % (i, loc, cid, card))
     return fails, warns
 
 

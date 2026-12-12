@@ -1,8 +1,8 @@
 """Validate completion reports, not the truth of externally executed tests."""
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from delivery import Delivery
 
 
@@ -43,7 +43,9 @@ class HostArtifact(_V2Stage):
     host: str = Field(min_length=1)
     at: str = Field(min_length=1)
     location: str = Field(min_length=1)
-    covers: str | list[str] = Field(min_length=1)
+    # 리뷰 17689: 목록의 각 항목도 공백만이면 거부
+    covers: str | list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = \
+        Field(min_length=1)
 
 
 class VerificationStage(_V2Stage):

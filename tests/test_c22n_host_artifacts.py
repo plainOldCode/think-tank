@@ -132,3 +132,41 @@ def test_TT에_닿지_않으면_위치_확인은_경고만(repo):
                  verification=_live(host_artifacts=[ART]))
     rc, out = precheck(repo, rep, "--issue", "X-1", "--tt", "http://127.0.0.1:9")
     assert rc == 0 and "경고" in out
+
+
+# ── 리뷰 17689 ───────────────────────────────────────────────────────────────
+
+def _art_rep(repo, **a):
+    return report(repo, implementation=_impl("systemctl restart"),
+                  verification=_live(host_artifacts=[{**ART, **a}]))
+
+
+def test_17689_TT_URL은_카드와_서버까지_맞아야_한다(repo, tt_url):
+    ok = _art_rep(repo, location=tt_url + "/issues/X-1#c17620")
+    rc, out = precheck(repo, ok, "--issue", "X-1", "--tt", tt_url)
+    assert rc == 0, out
+    other_card = _art_rep(repo, location=tt_url + "/issues/Y-2#c17620")      # 다른 카드 URL
+    rc, out = precheck(repo, other_card, "--issue", "X-1", "--tt", tt_url)
+    assert rc == 1 and "Y-2" in out and "X-1" in out
+    other_srv = _art_rep(repo, location="http://tt.elsewhere:7800/issues/X-1#c17620")  # 다른 서버
+    rc, out = precheck(repo, other_srv, "--issue", "X-1", "--tt", tt_url)
+    assert rc == 1 and "tt.elsewhere" in out
+    missing = _art_rep(repo, location=tt_url + "/issues/X-1#c99999")         # 없는 코멘트
+    rc, out = precheck(repo, missing, "--issue", "X-1", "--tt", tt_url)
+    assert rc == 1 and "99999" in out
+
+
+def test_17689_카드_조회_404는_실패고_네트워크_장애만_경고다(repo, tt_url):
+    rep = _art_rep(repo)
+    rc, out = precheck(repo, rep, "--issue", "NOPE-9", "--tt", tt_url)       # 서버가 404
+    assert rc == 1 and "404" in out
+    rc, out = precheck(repo, rep, "--issue", "X-1", "--tt", "http://127.0.0.1:9")
+    assert rc == 0 and "경고" in out
+
+
+@pytest.mark.parametrize("covers", [["  "], ["해시", ""], "   "])
+def test_17689_covers_빈_항목은_계약과_precheck_모두_거부(repo, covers):
+    with pytest.raises(ValidationError):
+        _cr(_live(host_artifacts=[{**ART, "covers": covers}]))
+    rc, out = precheck(repo, _art_rep(repo, covers=covers))
+    assert rc == 1 and "covers" in out
