@@ -86,6 +86,8 @@ def _unit(home):
 
 
 def test_Linux에서는_systemd_user_유닛으로_설치하고_launchd를_건드리지_않는다(host):
+    # 리뷰 17602: macOS python이 만드는 캐시를 흉내 — 어느 호스트에서 돌려도 같은 조건
+    (host.home / "Library" / "Caches" / "com.apple.python").mkdir(parents=True)
     r, calls = host.run("Linux")
     assert r.returncode == 0, r.stderr
     unit = _unit(host.home)
@@ -103,7 +105,8 @@ def test_Linux에서는_systemd_user_유닛으로_설치하고_launchd를_건드
     assert "systemctl --user enable tt-claude-adapter.service" in calls
     assert "systemctl --user restart tt-claude-adapter.service" in calls
     assert not [c for c in calls if c.startswith(("launchctl", "plutil"))]
-    assert not (host.home / "Library").exists()
+    # 리뷰 17602: macOS의 /usr/bin/python3는 HOME에 Library/Caches를 만든다 — launchd 산출물만 본다
+    assert not (host.home / "Library" / "LaunchAgents").exists()
     # 공통 단계는 그대로: secret 0600·TT 등록, 훅 등록
     secret = host.home / ".config" / "tt-claude-adapter" / "secret"
     assert stat.S_IMODE(secret.stat().st_mode) == 0o600
@@ -164,6 +167,32 @@ def test_human_hold_미지정이면_서비스_환경에_싣지_않는다(host):
     r, _ = host.run("Linux")
     assert r.returncode == 0, r.stderr
     assert "TT_ADAPTER_HUMAN_HOLD_S" not in _unit(host.home).read_text()
+
+
+def _hook_hold(tmp_path, monkeypatch, cfg_hold):
+    import time
+    fake = _shim(tmp_path, "tmux", 'if [[ "$1" == display-message ]]; then echo "%1"; fi\n')
+    monkeypatch.setenv("TT_ADAPTER_TMUX", str(fake))
+    monkeypatch.setenv("TT_ADAPTER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("TT_ADAPTER_TARGET", "%1")
+    monkeypatch.setenv("TMUX_PANE", "%1")
+    monkeypatch.delenv("TT_ADAPTER_HUMAN_HOLD_S", raising=False)
+    spec = importlib.util.spec_from_file_location("tt_claude_adapter_hold0", SRC)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with mod.state() as st:
+        st["config"] = {"human_hold_s": cfg_hold}
+    mod.adopt_config()
+    t0 = time.time()
+    mod.on_hook({"hook_event_name": "UserPromptSubmit", "prompt": "사람 입력"})
+    return mod, mod.read_state()["human_until"] - t0
+
+
+def test_17602_human_hold_0은_훅에서도_0이다(tmp_path, monkeypatch):
+    """리뷰 17602: 설치기가 허용한 0이 훅 환경변수 없는 경로에서 기본 1800으로 바뀌면 안 된다."""
+    mod, left = _hook_hold(tmp_path, monkeypatch, 0)
+    assert mod.HUMAN_HOLD_S == 0
+    assert left <= 1
 
 
 def test_훅_프로세스는_수신기의_human_hold_설정을_쓴다(tmp_path, monkeypatch):

@@ -560,7 +560,9 @@ def adopt_config():
     global TT, TARGET, AGENT, MACHINE, TMUX, SECRET_FILE, HUMAN_HOLD_S
     cfg = read_state().get("config") or {}
     # 5JF5: 보류 시간도 수신기(서비스 환경) 값을 따른다 — 훅은 claude 프로세스 환경에서 돈다
-    HUMAN_HOLD_S = _f("TT_ADAPTER_HUMAN_HOLD_S", cfg.get("human_hold_s") or HUMAN_HOLD_DEFAULT_S)
+    # 리뷰 17602: 0도 유효한 설정 — `or`로 기본값에 치환하지 않는다
+    hold = cfg.get("human_hold_s")
+    HUMAN_HOLD_S = _f("TT_ADAPTER_HUMAN_HOLD_S", HUMAN_HOLD_DEFAULT_S if hold is None else hold)
     SECRET_FILE = os.environ.get("TT_ADAPTER_SECRET_FILE") or cfg.get("secret_file") or SECRET_FILE
     TT = os.environ.get("TT_URL") or cfg.get("tt") or TT
     TARGET = os.environ.get("TT_ADAPTER_TARGET") or cfg.get("target") or TARGET
