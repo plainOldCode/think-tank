@@ -204,3 +204,38 @@ def test_같은_기준에_unit_보고는_precheck_실패(repo, tt_url, text):
 def test_인용·등으로_끝나는_예시_나열은_절차가_아니다(text):
     rc, out = _lint(text)
     assert rc == 0 and out.strip() == "", out
+
+
+# ── 리뷰 18065 반영: 백틱은 명령 표기, 순서 뒤의 부정은 단계 부정이 아니다 ──────
+
+EDGES2 = ["1) mini에서 `launchctl kickstart` 실행 후 /health 200 확인",
+          "1) mini에서 `./scripts/deploy.sh` 실행 후 /health 200 확인",
+          "1) mini 배포 후 오류 없이 smoke test 통과",
+          "1) mini 재시작 후 오류 없이 /health 200 확인"]
+
+
+@pytest.mark.parametrize("text", EDGES2)
+def test_백틱_명령과_순서_뒤_부정이_있어도_운영_단계는_잡는다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and "완료 기준 경고: 1)" in out, out
+
+
+@pytest.mark.parametrize("text", EDGES2)
+def test_같은_기준에_unit_보고는_precheck_실패_18065(repo, tt_url, text):
+    CARDS["EDGE-2"] = text
+    try:
+        rc, out = precheck(repo, _unit(repo), "--issue", "EDGE-2", "--tt", tt_url)
+    finally:
+        CARDS.pop("EDGE-2")
+    assert rc == 1 and "완료 기준 1)" in out, out
+
+
+@pytest.mark.parametrize("text", ["1) 러너 재시작 없이 설정을 다시 읽는다",
+                                  "1) 서버 재시작 후에도 큐가 유지된다",
+                                  "1) 배포하지 않고 문서만 고친다",
+                                  "1) `systemctl` 호출 없이 상태를 읽는다",
+                                  "1) 재시작 후 확인은 하지 않는다",
+                                  "1) 배포 후 확인 불필요한 문서 변경만"])
+def test_단계_자체의_부정과_동작_서술은_여전히_제외(text):
+    rc, out = _lint(text)
+    assert rc == 0 and out.strip() == "", out

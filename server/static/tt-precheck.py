@@ -56,6 +56,9 @@ OPS_STEP = re.compile(HOST_CHANGE.pattern + r"|재시작|restart|reload|plist|bo
                       r"(?:배포|설치)\s*(?:후|뒤|이후)", re.I)   # 92E2·VHCR 호스트 변경 신호 + 운영 단계
 # '재시작 없이'·'재시작 후에도 유지'(동작 서술)는 운영 단계가 아니다
 OPS_NEG = re.compile(r"없이|않|불필요|금지|안\s*함|에도|without|\bno\b|\bnot\b", re.I)
+# 요구 자체를 부정(불필요·금지·하지 않는다) — '없이'는 명사를 부정하므로 여기 없다('오류 없이')
+OPS_REQ_NEG = re.compile(r"불필요|필요\s*(?:없|하지\s*않)|금지|하지\s*않|않는다|않음|"
+                         r"\bnot\s+(?:needed|required)\b|\bno\s+need\b", re.I)
 OPS_TESTED = re.compile(r"시험|테스트|\btests?\b|pytest", re.I)   # 동작을 시험으로 확인하는 항목
 OPS_SPLIT = re.compile(r"분리|후속|follow", re.I)
 CARD_ID = re.compile(r"(?<![0-9A-Za-z])M[0-9A-Z]{7}-[0-9A-Z]{4}(?![0-9A-Za-z])")   # 뒤에 조사(…로) 허용
@@ -158,9 +161,10 @@ OPS_SEQ = re.compile(r"^[^,;)\n]{0,12}?(?:후|뒤|이후|\bafter\b|\bthen\b)", r
 
 
 def _quoted(text, i):
-    """따옴표·백틱 안 — 인용한 예시('배포 후 실사용 확인')이지 이 카드의 요구가 아니다."""
+    """따옴표 안 — 인용한 예시('배포 후 실사용 확인')이지 이 카드의 요구가 아니다.
+    백틱은 명령 표기라 인용이 아니다(리뷰 18065: 'mini에서 `launchctl kickstart` 실행 후')."""
     head = text[:i]
-    return (head.count("'") % 2 == 1 or head.count('"') % 2 == 1 or head.count("`") % 2 == 1
+    return (head.count("'") % 2 == 1 or head.count('"') % 2 == 1
             or head.count("‘") > head.count("’") or head.count("“") > head.count("”"))
 
 
@@ -178,8 +182,19 @@ def _ops_negated(item, m):
     """부정·동작 서술. 부정은 92E2·VHCR의 DEPLOY_NEG를 함께 쓴다.
     DEPLOY_PLAN(계획 판정)은 쓰지 않는다 — 완료 기준은 본래 앞으로 할 일이라 '후'가 곧 요구다."""
     after = item[m.end():m.end() + 12]
-    return bool(OPS_NEG.search(after) or DEPLOY_NEG.search(after)
-                or DEPLOY_NEG.search(item[max(0, m.start() - 12):m.start()]))
+    if re.match(r"^\s*(?:후|뒤|이후)?\s*에도", after) or (re.search(r"후|뒤|이후", m.group(0))
+                                                     and re.match(r"^에도", after)):
+        return True              # '재시작 후에도 유지' — 동작 서술
+    if DEPLOY_NEG.search(item[max(0, m.start() - 12):m.start()]):
+        return True              # '아직 안 배포'
+    if OPS_REQ_NEG.search(item[m.end():m.end() + 16]):
+        return True              # '배포 후 확인 불필요' — 요구 자체의 부정
+    if re.search(r"후|뒤|이후", m.group(0)):
+        return False             # '배포 후 오류 없이' — 순서 뒤의 부정은 다른 것(오류)을 부정한다
+    # 리뷰 18065: 단계 부정은 순서어(후·뒤·then) 앞에서만 — '재시작 후 오류 없이'는 단계가 필요하다
+    seq = re.search(r"후|뒤|이후|\bafter\b|\bthen\b", after, re.I)
+    own = after[:seq.start()] if seq else after
+    return bool(OPS_NEG.search(own) or DEPLOY_NEG.search(own))
 
 
 def _ops_sequenced(item, m):
