@@ -24,6 +24,8 @@ Spec: RUNTIME-SPEC.md (kanban t_27ca1582), follow-up proof: t_0d90b8eb.
 
 Non-tailnet binding or a missing secret file fails startup itself (rc=3, fail-closed).
 
+`TT_RUNNER_POLL` (default 60) is the interval in seconds for polling `GET /agents/<TT_RUNNER_NAME>/pending`. That inbox only serves agents with `receive_mode=poll` and `runner_name=<TT_RUNNER_NAME>`, and authenticates with one of their secrets. A hook-only runner (every agent it serves uses `receive_mode=hook`) gets 401 on every poll, so set `TT_RUNNER_POLL=0` there to turn polling off. The runner logs `BACKGROUND watcher poll=off` at start, and logs `POLL-UNAUTHORIZED` at most once an hour while polling gets 401 (63YX).
+
 ## Registry schema
 
 ```json
