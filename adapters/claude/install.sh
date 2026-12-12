@@ -2,7 +2,7 @@
 # TT claude 워커 어댑터 설치(macOS launchd·Linux systemd --user, 워커 호스트에서 실행) — M9FTYWMA-NEDZ, 5JF5
 #
 #   adapters/claude/install.sh --target %4 --bind <worker-ip> --port 7797 \
-#       --tt http://<tt-server>:7800 [--agent claude-mbp] [--replace LABEL|UNIT]
+#       --tt http://<tt-server>:7800 [--agent claude-mbp] [--replace LABEL|UNIT] [--human-hold SEC]
 #
 # 1) 어댑터를 ~/.local/share/tt-claude-adapter/ 로 복사
 # 2) ~/.claude/settings.json 에 훅 등록(백업 후, 기존 hooks 보존·중복 등록 방지)
@@ -14,16 +14,18 @@
 #    (--replace로 기존 수신기 — launchd 라벨 또는 systemd 유닛 — 을 내리고 대체)
 #    tmux 경로는 설치 시점 PATH에서 찾아 서비스 환경(TT_ADAPTER_TMUX)에 싣는다.
 set -euo pipefail
-TARGET="" BIND="127.0.0.1" PORT=7797 TTURL="" AGENT="claude-mbp" REPLACE=""
+TARGET="" BIND="127.0.0.1" PORT=7797 TTURL="" AGENT="claude-mbp" REPLACE="" HOLD=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) TARGET="$2"; shift 2;; --bind) BIND="$2"; shift 2;;
     --port) PORT="$2"; shift 2;; --tt) TTURL="$2"; shift 2;;
     --agent) AGENT="$2"; shift 2;; --replace) REPLACE="$2"; shift 2;;
+    --human-hold) HOLD="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
 [[ -n "$TARGET" && -n "$TTURL" ]] || { echo "usage: install.sh --target PANE --tt URL [...]" >&2; exit 2; }
+[[ -z "$HOLD" || "$HOLD" =~ ^[0-9]+$ ]] || { echo "--human-hold: 초 단위 정수" >&2; exit 2; }
 SRC="$(cd "$(dirname "$0")" && pwd)/tt_claude_adapter.py"
 DEST="$HOME/.local/share/tt-claude-adapter"
 PY=/usr/bin/python3
@@ -86,6 +88,7 @@ if [[ "$OS" == Linux ]]; then
     echo "Environment=TT_ADAPTER_AGENT=$AGENT"
     echo "Environment=TT_ADAPTER_SECRET_FILE=$SECRET"
     echo "Environment=TT_ADAPTER_TMUX=$TMUXBIN"
+    [[ -n "$HOLD" ]] && echo "Environment=TT_ADAPTER_HUMAN_HOLD_S=$HOLD"
     echo "Restart=always"
     echo "RestartSec=5"
     echo "StandardOutput=append:$HOME/.local/state/tt-claude-adapter/stdout"
@@ -122,6 +125,7 @@ cat > "$PLIST" <<EOF
     <key>TT_ADAPTER_AGENT</key><string>$AGENT</string>
     <key>TT_ADAPTER_SECRET_FILE</key><string>$SECRET</string>
     <key>TT_ADAPTER_TMUX</key><string>$TMUXBIN</string>
+$([[ -n "$HOLD" ]] && echo "    <key>TT_ADAPTER_HUMAN_HOLD_S</key><string>$HOLD</string>")
   </dict>
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$HOME/.local/state/tt-claude-adapter/stdout</string>

@@ -148,3 +148,40 @@ def test_어댑터의_tmux_기본값은_PATH에서_찾는다(tmp_path, monkeypat
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.TMUX == str(fake)
+
+
+def test_human_hold는_설치_옵션으로_정하고_서비스_환경에_싣는다(host):
+    """사용자 요청(2026-12-12): 대화 중인 pane은 30분 보류가 너무 길다 — 짧게 설정 가능."""
+    r, _ = host.run("Linux", "--human-hold", "60")
+    assert r.returncode == 0, r.stderr
+    assert "Environment=TT_ADAPTER_HUMAN_HOLD_S=60" in _unit(host.home).read_text()
+    r, _ = host.run("Darwin", "--human-hold", "60")
+    plist = host.home / "Library" / "LaunchAgents" / "com.tt.claude-adapter.plist"
+    assert "<key>TT_ADAPTER_HUMAN_HOLD_S</key><string>60</string>" in plist.read_text()
+
+
+def test_human_hold_미지정이면_서비스_환경에_싣지_않는다(host):
+    r, _ = host.run("Linux")
+    assert r.returncode == 0, r.stderr
+    assert "TT_ADAPTER_HUMAN_HOLD_S" not in _unit(host.home).read_text()
+
+
+def test_훅_프로세스는_수신기의_human_hold_설정을_쓴다(tmp_path, monkeypatch):
+    """훅은 claude 프로세스 환경에서 돈다 — 서비스 환경의 보류 시간은 상태 config로 넘겨받는다."""
+    import time
+    fake = _shim(tmp_path, "tmux", 'if [[ "$1" == display-message ]]; then echo "%1"; fi\n')
+    monkeypatch.setenv("TT_ADAPTER_TMUX", str(fake))
+    monkeypatch.setenv("TT_ADAPTER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("TT_ADAPTER_TARGET", "%1")
+    monkeypatch.setenv("TMUX_PANE", "%1")
+    monkeypatch.delenv("TT_ADAPTER_HUMAN_HOLD_S", raising=False)
+    spec = importlib.util.spec_from_file_location("tt_claude_adapter_hold", SRC)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with mod.state() as st:
+        st["config"] = {"human_hold_s": 60}
+    mod.adopt_config()
+    t0 = time.time()
+    mod.on_hook({"hook_event_name": "UserPromptSubmit", "prompt": "사람 입력"})
+    until = mod.read_state()["human_until"]
+    assert t0 + 55 <= until <= time.time() + 65

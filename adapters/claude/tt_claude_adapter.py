@@ -62,11 +62,17 @@ JOB_RE = re.compile(r"\[job:(\d+)\]")
 BUSY_HINTS = ("esc to interrupt", "Enter to select")
 
 
+HUMAN_HOLD_DEFAULT_S = 1800
+
+
 def _f(name, default):
     try:
         return float(os.environ.get(name, default))
     except ValueError:
         return float(default)
+
+
+HUMAN_HOLD_S = _f("TT_ADAPTER_HUMAN_HOLD_S", HUMAN_HOLD_DEFAULT_S)
 
 
 def now():
@@ -447,7 +453,8 @@ def serve():
         st["pane_id"] = pid
         # 훅은 claude 프로세스 환경에서 돈다 — 수신기 설정을 상태로 넘겨준다
         st["config"] = {"tt": TT, "target": TARGET, "agent": AGENT, "machine": MACHINE,
-                        "tmux": TMUX, "secret_file": SECRET_FILE}
+                        "tmux": TMUX, "secret_file": SECRET_FILE,
+                        "human_hold_s": _f("TT_ADAPTER_HUMAN_HOLD_S", HUMAN_HOLD_DEFAULT_S)}
     log("listening %s:%d target=%s pane=%s" % (BIND, PORT, TARGET, pid))
     srv.serve_forever()
 
@@ -513,7 +520,7 @@ def on_hook(ev, pane=None):
                 post = (j["issue_id"], did, "running", None)
                 action = "ack:%s" % did
             else:
-                hold = _f("TT_ADAPTER_HUMAN_HOLD_S", 1800)
+                hold = HUMAN_HOLD_S
                 st["human_until"] = now() + hold
                 st["current"] = None
                 st["reserved"] = None            # 소유권이 사람에게 — 대기 중 watcher는 취소
@@ -550,8 +557,10 @@ def on_hook(ev, pane=None):
 
 def adopt_config():
     """훅 프로세스: 환경변수로 주지 않은 설정은 수신기가 상태에 남긴 값을 쓴다."""
-    global TT, TARGET, AGENT, MACHINE, TMUX, SECRET_FILE
+    global TT, TARGET, AGENT, MACHINE, TMUX, SECRET_FILE, HUMAN_HOLD_S
     cfg = read_state().get("config") or {}
+    # 5JF5: 보류 시간도 수신기(서비스 환경) 값을 따른다 — 훅은 claude 프로세스 환경에서 돈다
+    HUMAN_HOLD_S = _f("TT_ADAPTER_HUMAN_HOLD_S", cfg.get("human_hold_s") or HUMAN_HOLD_DEFAULT_S)
     SECRET_FILE = os.environ.get("TT_ADAPTER_SECRET_FILE") or cfg.get("secret_file") or SECRET_FILE
     TT = os.environ.get("TT_URL") or cfg.get("tt") or TT
     TARGET = os.environ.get("TT_ADAPTER_TARGET") or cfg.get("target") or TARGET

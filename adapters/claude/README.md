@@ -50,6 +50,9 @@ adapters/claude/install.sh --target %4 --bind <워커 tailnet IP> --port 7797 \
   `--replace`에는 각각 launchd 라벨 / systemd 유닛 이름을 준다 — 내린 기존 수신기의 되돌리는 명령을 출력한다.
   유닛 값의 `%`(pane id)는 `%%`로 기록된다. tmux 절대경로는 설치 시점 PATH에서 찾아
   `TT_ADAPTER_TMUX`로 싣고, PATH에 tmux가 없으면 설치를 멈춘다(어댑터 기본값도 PATH → Homebrew 순).
+- `--human-hold SEC`: 사람 입력 뒤 자동 입력을 멈추는 시간(기본 1800초). 사람이 계속 대화하는 pane은
+  짧게(예: 60) — claude가 작업 중이면 어차피 `busy`로 기다리므로 보류는 사람이 다음 입력을 칠 시간만 막으면 된다.
+  값은 서비스 환경에 실리고 상태 config로 훅 프로세스에 전달된다.
 - **poll 러너에서 바꿀 때**: 에이전트가 `receive_mode=poll`이면 서버는 webhook을 보내지 않는다.
   설치 뒤 `PATCH /agents/<agent>`로 `{"receive_mode":"hook","base_url":"http://<bind>:<port>/hook"}`
   — 기존 poll 러너 유닛은 `--replace`로 내린다(같은 secret 열을 어댑터가 덮어쓰므로 병행 불가).
