@@ -320,6 +320,28 @@ class TestWatchUpgrade(unittest.TestCase):
         os.environ["ODD_NAME"] = "prefix-test-secret-value-suffix"
         self.assertNotIn("ODD_NAME", R.agent_env({}))
 
+    # Q7SX: 에이전트 세션은 기존 tmux 서버의 전역 env를 물려받아 TT_URL이 없을 수 있다
+    def test_run_agent_env_carries_runner_tt_url(self):
+        saved = os.environ.pop("TT_URL", None)
+        try:
+            env = R.run_agent_env({}, {"agent": "claude-host", "session": "tt-s-1"})
+            self.assertEqual(env["TT_URL"], R.TT)            # tmux env에 없어도 runner 값
+            self.assertEqual(env["TT_AGENT"], "claude-host")
+            self.assertIn("TT_AGENT_HB_FILE", env)
+            os.environ["TT_URL"] = "http://127.0.0.1:7800"     # 셸·tmux에 남은 엉뚱한 값
+            self.assertEqual(R.run_agent_env({}, {})["TT_URL"], R.TT)
+            # 레지스트리 env_extra opt-in은 그대로 우선
+            env = R.run_agent_env({"env_extra": {"TT_URL": "http://x:1"}}, {})
+            self.assertEqual(env["TT_URL"], "http://x:1")
+            os.environ["MY_APP_TOKEN"] = "tok"
+            self.assertNotIn("MY_APP_TOKEN", R.run_agent_env({}, {}))  # 비밀 필터 유지
+        finally:
+            os.environ.pop("MY_APP_TOKEN", None)
+            if saved is None:
+                os.environ.pop("TT_URL", None)
+            else:
+                os.environ["TT_URL"] = saved
+
 
 class TestLedgerGate(unittest.TestCase):
     P = {"dispatch_id": 101, "issue_id": "T-1", "agent": "p-read",
