@@ -1882,6 +1882,7 @@ def watcher_loop(stop):
 # ---------- polling (보상 경로; M3B5JHGP 인박스 = 실측 404) ----------
 
 _inbox_warned = [0.0]
+_unauth_warned = [0.0]
 
 
 def poll_once():
@@ -1890,6 +1891,14 @@ def poll_once():
         if time.time() - _inbox_warned[0] > 3600:
             _inbox_warned[0] = time.time()
             log("INBOX-NOT-READY /agents/%s/pending 404 — M3B5JHGP 미구현, webhook 경로만 유효" % RUNNER_NAME)
+        return
+    if isinstance(r, dict) and r.get("HTTP") == 401:
+        # 63YX: 소속 poll 에이전트가 없거나 시크릿이 다르면 매 주기 401 — 원인을 시간당 한 번
+        if time.time() - _unauth_warned[0] > 3600:
+            _unauth_warned[0] = time.time()
+            log("POLL-UNAUTHORIZED /agents/%s/pending 401 — runner_name=%s인 receive_mode=poll "
+                "에이전트가 없거나 시크릿 불일치(%s). hook 전용 러너면 TT_RUNNER_POLL=0으로 폴링을 끈다"
+                % (RUNNER_NAME, RUNNER_NAME, (r.get("detail") or "")[:80]))
         return
     if not isinstance(r, list):
         return
@@ -1915,6 +1924,19 @@ def deliver_item(p):
         execute_once(p, session)
     # ACK 제거(M58QRREG-A00H): 서버에 ack 라우트가 없어 매 발령마다 405 노이즈.
     # 수신 확인은 poll pickup의 status=ok 마킹(이중 전달 차단)이 이미 담당한다.
+
+
+def start_background(stop):
+    """serve의 백그라운드 스레드. 63YX: TT_RUNNER_POLL<=0이면 pending 폴링을 띄우지 않는다
+    (hook 전용 러너 — 소속 poll 에이전트가 없으면 pending은 401뿐)."""
+    started = ["watcher"]
+    threading.Thread(target=watcher_loop, args=(stop,), daemon=True).start()
+    if POLL_INTERVAL_S > 0:
+        threading.Thread(target=poll_loop, args=(stop,), daemon=True).start()
+        started.append("poll")
+    log("BACKGROUND %s poll=%s" % ("+".join(started),
+                                  "%ds" % POLL_INTERVAL_S if POLL_INTERVAL_S > 0 else "off"))
+    return started
 
 
 def poll_loop(stop):
@@ -2238,8 +2260,7 @@ def main(argv):
             log("FATAL TT_URL required")
             sys.exit(3)
         stop = threading.Event()
-        threading.Thread(target=watcher_loop, args=(stop,), daemon=True).start()
-        threading.Thread(target=poll_loop, args=(stop,), daemon=True).start()
+        start_background(stop)
         log("START bind=%s:%d machine=%s name=%s" % (BIND, PORT, machine_name(), RUNNER_NAME))
         ThreadingHTTPServer((BIND, PORT), H).serve_forever()
     elif cmd == "poll":
