@@ -54,6 +54,8 @@ PORT = int(os.environ.get("TT_RUNNER_PORT", "7796"))
 TT = os.environ.get("TT_URL", "").rstrip("/")
 # 6C4D: 에이전트 세션 PATH에 보장할 tt CLI 설치 위치(install.sh 기본 ~/.local/bin)
 TT_CLI_DIR = os.environ.get("TT_CLI_DIR") or os.path.expanduser("~/.local/bin")
+# 코멘트 본문 상한 — 서버(service.record_progress)도 같은 길이로 자른다
+COMMENT_MAX = 4000
 RUNNER_NAME = os.environ.get("TT_RUNNER_NAME", "runner")
 RUNNER_SELF = os.environ.get("TT_RUNNER_SELF", os.path.abspath(__file__))
 PY = sys.executable or "/usr/bin/python3"
@@ -242,7 +244,7 @@ def _status_comment(issue_id, body):
 def tt_comment(issue_id, body):
     author = os.environ.get("TT_AGENT", "runner@" + machine_name())
     r = tt_http_raw("POST", "/issues/%s/comments" % issue_id,
-                    {"author": author, "body": mask(body)[:4000]})
+                    {"author": author, "body": mask(body)[:COMMENT_MAX]})
     if isinstance(r, dict) and r.get("HTTP") not in (None, 0):
         log("TT-COMMENT-FAIL #%s HTTP %s" % (issue_id, r["HTTP"]))
     return r
@@ -291,7 +293,7 @@ def progress_projection(ent, state, tail=None, session=None, comment=None):
         payload["tail"] = tail
     if comment is not None:
         # tt_comment와 동일한 마스킹·절단·작성자 규약 (시크릿 미기재 불변식)
-        payload["comment"] = mask(comment)[:4000]
+        payload["comment"] = mask(comment)[:COMMENT_MAX]
         payload["author"] = os.environ.get("TT_AGENT", "runner@" + machine_name())
     return tt_progress(ent["issue_id"], ent["dispatch_id"], payload)
 
@@ -1395,8 +1397,33 @@ def run_agent(key):
 
 # ---------- 감시자 ----------
 
+VERDICT_CUT = "\n…(중략)…\n"
+# 서버 verdicts.VERDICT_LINE과 같은 판정 줄 — 줄 머리에 있을 때만(본문 속 인용은 제외)
+VERDICT_LINE_RE = re.compile(r"^[ \t]*review:\s*(approve|request-changes)\b", re.I | re.M)
+
+
+def _verdict_start(text):
+    """판정 줄이 시작하는 위치(없으면 -1). plain CLI가 앞에 찍은 경고 줄은 건너뛴다."""
+    m = VERDICT_LINE_RE.search(text or "")
+    return m.start() if m else -1
+
+
+def _fit_verdict(text, meta, limit=None):
+    """55BB 리뷰 17437: 판정 코멘트를 COMMENT_MAX 안에 맞춘다 — runner·서버가 모두 앞에서
+    COMMENT_MAX로 자르므로 넘치면 꼬리(근거 끝·러너 메타)가 사라진다. 판정 헤더(앞)와
+    근거 끝(뒤)을 남기고 가운데를 줄인다. 메타는 항상 맨 끝."""
+    limit = limit or COMMENT_MAX
+    if len(text) + len(meta) <= limit:
+        return text + meta
+    room = max(0, limit - len(meta) - len(VERDICT_CUT))
+    head = room * 3 // 5
+    tail = room - head
+    return text[:head] + VERDICT_CUT + (text[-tail:] if tail else "") + meta
+
+
 def _run_summary(key):
-    """run 산출 파일(.out→.log) 마지막 2000자 — finalize와 흡수 경로 공용."""
+    """run 산출 파일(.out→.log) 마지막 2000자 — finalize와 흡수 경로 공용.
+    리뷰 판정 응답은 수집 경로(codex .out / plain .log)와 무관하게 판정 줄부터 보존한다."""
     base = key.replace("#", "_")
     summary = ""
     for suffix in (".out", ".log"):  # codex는 .out, plain 드라이버는 .log가 stdout 수신
@@ -1404,7 +1431,17 @@ def _run_summary(key):
         if os.path.exists(cand):
             try:
                 with open(cand, errors="replace") as f:
-                    summary = f.read()[-2000:]
+                    text = f.read()
+                # 리뷰 판정 응답(첫 줄 'review: ')은 전문 보존 — 꼬리 2000자 절단으로
+                # 판정 헤더(review: approve + review_subject)가 유실되면 probe가
+                # verdict 코멘트를 못 봐 영구 대기한다(2026-11-29 8G4V dispatch#1323 실증).
+                at = _verdict_start(text)
+                if at >= 0:
+                    text = text[at:]
+                    summary = (text if len(text) <= 20000
+                               else text[:18000] + VERDICT_CUT + text[-1800:])
+                else:
+                    summary = text[-2000:]
             except OSError:
                 pass
             if suffix == ".out":
@@ -1461,8 +1498,14 @@ def finalize(runs_dir_name, key, ent, exit_code, tail="", summary=None, write=Tr
         # 기타 실패(타임아웃·오프라인)는 기존 best-effort대로 보고 진행 — 서버 장애가
         # 완료 보고를 지우면 안 된다. 단, 응답 유실(기록 후 타임아웃)은 재확인으로
         # 중복 발행을 막는다.
-        body = ("runner:%s dispatch#%s done exit=0 session=%s\n%s"
-                % (machine_name(), did, session, mask(summary)))
+        if _verdict_start(summary) == 0:
+            # 리뷰 판정 응답 — 정식 verdict 형식(첫 줄 판정·둘째 줄 subject)을 코멘트
+            # 선두에 유지해 probe가 판정 코멘트로 인식한다. 러너 메타는 꼬리로.
+            body = _fit_verdict(mask(summary), "\n\n— runner:%s dispatch#%s done exit=0 session=%s"
+                                % (machine_name(), did, session))
+        else:
+            body = ("runner:%s dispatch#%s done exit=0 session=%s\n%s"
+                    % (machine_name(), did, session, mask(summary)))
         proj = _project_with_retry(ent, "finished", body)
         if proj == "stale":
             return _stale_suppressed(key, ent, exit_code, "done", write)
