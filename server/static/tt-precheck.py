@@ -31,8 +31,16 @@ import urllib.request
 FAIL_WORDS = re.compile(r"(?<![\d.])[1-9]\d*\s+(failed|errors?)\b|\bFAILED\b|Traceback \(most recent")
 CHANGELOG_HEAD = re.compile(r"^## Changelog\b", re.M)
 # C22N: 리뷰어가 직접 볼 수 없는 호스트를 바꿨다는 신호(설치·서비스·배포)
+# 명령·대상 이름은 그 자체로 호스트 변경 신호
 HOST_CHANGE = re.compile(r"systemctl|launchctl|kickstart|launchd|systemd|LaunchAgents|install\.sh|"
-                         r"설치본|배포|deploy|\.service\b", re.I)
+                         r"설치본|\.service\b", re.I)
+# 92E2: '배포/deploy'는 한 일일 때만 — 계획·조건·부정('병합 후 배포 필요', 'not deployed')은 아니다
+# 영어는 낱말일 때만 — 태그·파일·경로 이름 속 deploy(deploy-backup-…, deploy.md)는 아니다
+DEPLOY_WORD = re.compile(r"배포|(?<![\w/.-])deploy(?:ed|s|ing|ment)?(?![\w/.-])", re.I)
+DEPLOY_DONE = re.compile(r"^\s*(?:했|함|됨|완료|ed\b)", re.I)
+DEPLOY_NEG = re.compile(r"(?:^\s*(?:하지\s*않|안\s*했|않|ed\s+yet\b))|(?:(?:\bnot|n't|never|않은|안)\s*$)", re.I)
+DEPLOY_PLAN = re.compile(r"필요|예정|후\b|후\s|뒤|전에|전\s|전$|할\s|하면|\bafter\b|\bneeds?\b|\bwill\b|"
+                         r"\bonce\b|\bpending\b|\bbefore\b|\bto\s*$|\bshould\b", re.I)
 TT_COMMENT = re.compile(r"^(?:#|comment:)(\d+)$")                 # 이 카드의 코멘트 #N
 TT_URL = re.compile(r"^(https?://[^/]+)/issues/([^/#?]+)#c?(\d+)$")  # <TT>/issues/<카드>#c<N>
 HOST_ARTIFACT_HINT = ("verification.host_artifacts[{host, at, location, covers}]에 리뷰어가 접근 가능한 "
@@ -67,10 +75,33 @@ def resolve_base(repo, base_ref, base_name):
     return None
 
 
-def _texts(rep):
+def _fields(rep):
     impl, ver = rep.get("implementation") or {}, rep.get("verification") or {}
-    return " ".join(str(x or "") for x in (impl.get("summary"), impl.get("commands"),
-                                           ver.get("commands"), rep.get("limitations")))
+    return [("implementation.summary", impl.get("summary")), ("implementation.commands", impl.get("commands")),
+            ("verification.commands", ver.get("commands")), ("limitations", rep.get("limitations"))]
+
+
+def _deploy_done(text, m):
+    """배포/deploy 한 건이 실제로 한 일을 말하는가(92E2). 애매하면 한 일로 본다(보수적)."""
+    before, after = text[max(0, m.start() - 12):m.start()], text[m.end():m.end() + 12]
+    if DEPLOY_NEG.search(before) or DEPLOY_NEG.search(after):
+        return False
+    if DEPLOY_DONE.match(after) or m.group(0).lower().endswith("ed"):
+        return True
+    return not (DEPLOY_PLAN.search(before) or DEPLOY_PLAN.search(after))
+
+
+def host_change_signal(rep):
+    """(필드, 근거 문맥) — 호스트 변경을 말한 첫 근거, 없으면 None."""
+    for name, val in _fields(rep):
+        text = str(val or "")
+        m = HOST_CHANGE.search(text)
+        if not m:
+            m = next((d for d in DEPLOY_WORD.finditer(text) if _deploy_done(text, d)), None)
+        if m:
+            ctx = text[max(0, m.start() - 20):m.end() + 20].replace("\n", " ").strip()
+            return name, ctx
+    return None
 
 
 def _fetch_comments(tt, issue):
@@ -96,10 +127,10 @@ def check_host_artifacts(rep, issue=None, tt=None):
     ver = rep.get("verification") or {}
     arts = ver.get("host_artifacts")
     if ver.get("verification_level") == "live-verified" and not arts:
-        m = HOST_CHANGE.search(_texts(rep))
-        if m:
-            fails.append("live-verified 보고가 호스트 변경(%r)을 말하는데 host_artifacts가 없다 — %s"
-                         % (m.group(0), HOST_ARTIFACT_HINT))
+        sig = host_change_signal(rep)
+        if sig:
+            fails.append("live-verified 보고가 호스트 변경을 말하는데(%s: …%s…) host_artifacts가 없다 — %s"
+                         % (sig[0], sig[1], HOST_ARTIFACT_HINT))
     cache = {}
     for i, a in enumerate(arts or []):
         if not isinstance(a, dict):
