@@ -522,9 +522,14 @@ def on_hook(ev, pane=None):
             else:
                 hold = HUMAN_HOLD_S
                 st["human_until"] = now() + hold
-                st["current"] = None
                 st["reserved"] = None            # 소유권이 사람에게 — 대기 중 watcher는 취소
-                action = "human"
+                if job and job.get("acked_at") and not job.get("finished_at"):
+                    # P3R9: 수령한 job 진행 중의 태그 없는 입력(작업 알림·사람 끼어들기)은
+                    # 같은 턴 체인에서 이어 처리된다 — job을 놓지 않아야 다음 Stop이 완료를 보고한다
+                    action = "human:in-job:%s" % cur
+                else:
+                    st["current"] = None
+                    action = "human"
         elif name == "Stop":
             st["busy"] = False
             st["waiting"] = None

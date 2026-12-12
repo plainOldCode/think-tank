@@ -19,6 +19,7 @@ tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ─�
 | 입력 후 수령 훅 없음 | 예약·사람 제어 재확인 후 Enter 1회 재전송 → 그래도 없으면 `ENTER-LOST` | `progress failed` + 미제출 코멘트 |
 | 수령 전 사람 입력 | 자동 키 입력 중단(`HUMAN-CANCEL`) | `progress failed` + 취소 코멘트 |
 | 태그 없는 `UserPromptSubmit` | 사람 입력 | 자동 입력 정지 `TT_ADAPTER_HUMAN_HOLD_S`(기본 1800초) |
+| 수령한 job 진행 중 태그 없는 `UserPromptSubmit`(작업 알림·사람 끼어들기) | 같은 턴 체인(`human:in-job:N`) — job 유지 | 자동 입력 정지는 같고, 다음 `Stop`이 그 job의 `finished`(P3R9) |
 | `Stop` | 작업 완료 | `progress finished` + 마지막 응답 요약 |
 | 도구 훅(`PostToolUse` 등) | 생존 신호 | 진행 중 job의 `progress running`(최대 `TT_ADAPTER_HEARTBEAT_S`=60초에 1회) |
 | `Notification`/`PermissionRequest` | 선택·권한 대기 | 상태 `waiting` 기록(선택 프로토콜은 DSZA) |
