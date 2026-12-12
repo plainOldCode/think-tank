@@ -152,6 +152,8 @@ def test_tt_new는_요청_전에_경고한다(tmp_path):
     "1) 공통 규칙(배포 후 처리·재시작·중복 처리·보존 범위) 준수",
     "1) 설정 저장(PUT)이 DB에 반영되고 재조회·재시작 후에도 유지된다",
     "1) 탭 라벨 목표 fs(결정 카드 값) 적용 후 같은 파이프라인 재측정에서 차이 1px 이하",
+    "2) HOST_CHANGE 명령 이름에 tt-reinstall-gate.sh 추가, deploy.sh 실행(./scripts/deploy.sh)은 신호",
+    "1) adapters/claude/install.sh가 Linux에서 systemd user unit을 쓴다 — 시험",
 ])
 def test_예시_나열·동작_서술·코드_값_적용은_운영_단계가_아니다(text):
     rc, out = _lint(text)
@@ -162,6 +164,8 @@ def test_예시_나열·동작_서술·코드_값_적용은_운영_단계가_아
     "4) 설치본 반영(두 호스트 어댑터) 후 실사용 확인",
     "1) 게이트웨이 재시작, 두 토픽에서 /profile 실측",
     "2) 재빌드·배포 후 브라우저 실측",
+    "3) launchd 재기동이 확인된다",
+    "2) 워커에서 systemctl --user restart 후 상태 확인",
 ])
 def test_실제_운영_단계는_잡는다(text):
     rc, out = _lint(text)

@@ -52,9 +52,8 @@ DEPLOY_INTENT = re.compile(r"필요|예정|할\s|할$|할\s*것|하면|하기로
 DEPLOY_PLAN = re.compile(r"필요|예정|후\b|후\s|뒤|전에|전\s|전$|할\s|하면|\bafter\b|\bneeds?\b|\bwill\b|"
                          r"\bonce\b|\bpending\b|\bbefore\b|\bto\s*$|\bshould\b", re.I)
 # P5BB: 완료 기준 항목이 병합 뒤 운영 단계(실 호스트 적용·재시작·운영 로그 확인)를 요구하는가
-OPS_STEP = re.compile(r"재시작|restart|reload|plist|launchctl|systemctl|kickstart|bootstrap|LaunchAgents|"
-                      r"\.service\b|설치본|서버\s*로그|러너\s*로그|"
-                      r"(?:배포|설치)\s*(?:후|뒤|이후)", re.I)
+OPS_STEP = re.compile(HOST_CHANGE.pattern + r"|재시작|restart|reload|plist|bootstrap|서버\s*로그|러너\s*로그|"
+                      r"(?:배포|설치)\s*(?:후|뒤|이후)", re.I)   # 92E2·VHCR 호스트 변경 신호 + 운영 단계
 # '재시작 없이'·'재시작 후에도 유지'(동작 서술)는 운영 단계가 아니다
 OPS_NEG = re.compile(r"없이|않|불필요|금지|안\s*함|에도|without|\bno\b|\bnot\b", re.I)
 OPS_TESTED = re.compile(r"시험|테스트|\btests?\b|pytest", re.I)   # 동작을 시험으로 확인하는 항목
@@ -155,6 +154,16 @@ def _in_parens(text, i):
     return head.count("(") + head.count("（") > head.count(")") + head.count("）")
 
 
+def _ops_negated(item, m):
+    """부정·동작 서술·괄호 안 예시. 부정은 92E2·VHCR의 DEPLOY_NEG를 함께 쓴다.
+    DEPLOY_PLAN(계획 판정)은 쓰지 않는다 — 완료 기준은 본래 앞으로 할 일이라 '후'가 곧 요구다."""
+    if m.group(0).lower().endswith(".sh"):
+        return True              # 완료 기준 속 스크립트 이름(deploy.sh·install.sh)은 고칠 코드 대상이다
+    after = item[m.end():m.end() + 12]
+    return (OPS_NEG.search(after) or DEPLOY_NEG.search(after)
+            or DEPLOY_NEG.search(item[max(0, m.start() - 12):m.start()]) or _in_parens(item, m.start()))
+
+
 def ops_acceptance_items(text):
     """P5BB — [(항목 번호, 근거 문맥)]: 병합 뒤 운영 단계를 요구하는 완료 기준 항목.
     시험으로 확인하는 항목, 부정('재시작 없이'), 후속 카드 ID로 분리한 항목은 아니다."""
@@ -166,9 +175,7 @@ def ops_acceptance_items(text):
     for num, item in items:
         if OPS_TESTED.search(item) or (CARD_ID.search(item) and OPS_SPLIT.search(item)):
             continue
-        m = next((m for m in OPS_STEP.finditer(item)
-                  if not OPS_NEG.search(item[m.end():m.end() + 12]) and not _in_parens(item, m.start())),
-                 None)
+        m = next((m for m in OPS_STEP.finditer(item) if not _ops_negated(item, m)), None)
         if m:
             out.append((num, item[max(0, m.start() - 25):m.end() + 25].replace("\n", " ").strip()))
     return out
