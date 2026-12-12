@@ -122,6 +122,11 @@ The legacy adapter's limitations are documented in
 - The report's `contract_version` and `attempt` are the issue's pinned contract and the current round's values.
   TDD adds `red_command` and `red_evidence`; `alternative` adds the alternative reason `reason`.
   Both record the actual `command`, `result`, `evidence`, and the verification limits `limitations`.
+- Host changes a reviewer cannot reach (installing on a worker, restarting a service, deploying):
+  post the raw outputs as a TT note on the card (installed-file hash, service show/state, the
+  replaced unit's state; secrets as path and mode only) and list it in
+  `verification.host_artifacts[{host, at, location: "#<comment id>", covers}]` — `tt precheck`
+  fails a `live-verified` report that mentions such changes without it (C22N).
 - Contract v2.2 requires `verification.verification_level` — one of `live-verified`,
   `unit-test-verified`, `type-check-only`, `planned-only`, `blocked`. `result: "passed"` is accepted
   only with `live-verified` or `unit-test-verified` ("CI green은 판정이 아니다" — someone else's green
