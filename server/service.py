@@ -772,6 +772,27 @@ def supersede_stale_deferrable(c, did, via):
 
 HUMAN_HOLD_DEFAULT_S = 300   # until 없는 human-in-control 503 — 짧게 보류
 HUMAN_HOLD_MAX_S = 7200      # 수신기가 준 until 상한(시계 어긋남·과도한 보류 방지)
+BUSY_RETRY_S = 300           # JWM2: 보류 재전달 중 busy 503 — 다시 보낼 때까지
+BUSY_HOLD_MAX = 6            # JWM2: busy로 보류를 유지하는 최대 횟수(≈30분), 넘으면 error
+
+
+def _receiver_503_body(err):
+    """수신기 503 JSON 본문(dict) — 한 번만 읽어 err에 보관한다(사람 제어·busy 판정 공용)."""
+    if getattr(err, "code", None) != 503:
+        return None
+    if not hasattr(err, "_tt_body"):
+        try:
+            body = json.loads(err.read(4096) or b"{}")
+        except Exception:
+            body = None
+        err._tt_body = body if isinstance(body, dict) else None
+    return err._tt_body
+
+
+def receiver_busy(err):
+    """JWM2 — 수신기가 작업 중이라 거절한 503({"error":"… busy"})인가."""
+    body = _receiver_503_body(err)
+    return bool(body) and "busy" in str(body.get("error") or "").lower()
 
 
 def human_hold_until(err):
@@ -779,13 +800,8 @@ def human_hold_until(err):
 
     사람 제어 503이 아니면 None(기존 실패 처리). until이 없거나 읽을 수 없거나 이미
     지났으면 HUMAN_HOLD_DEFAULT_S, 너무 멀면 HUMAN_HOLD_MAX_S로 자른다."""
-    if getattr(err, "code", None) != 503:
-        return None
-    try:
-        body = json.loads(err.read(4096) or b"{}")
-    except Exception:
-        return None
-    if not isinstance(body, dict) or body.get("error") != "human-in-control":
+    body = _receiver_503_body(err)
+    if not body or body.get("error") != "human-in-control":
         return None
     now = datetime.now().astimezone()
     until = None
@@ -842,6 +858,7 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
     첫 실패만 타임라인에 남기고 이후는 행의 fail_count·detail로 추적한다."""
     status, detail, dctx = ("queued", "", "") if poll_mode else ("ok", "", "")
     retry_after = None
+    busy = False
     if not poll_mode:
         try:
             code, dctx = deliver(ag["base_url"], ag["secret"], payload)
@@ -853,9 +870,26 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
                 status, detail = "deferred", f"human-in-control until {retry_after}"
             else:
                 status, detail = "error", f"{type(e).__name__}: {e}"[:300]
+                busy = receiver_busy(e)
         except Exception as e:
             status, detail = "error", f"{type(e).__name__}: {e}"[:300]
     with ctx.con() as c:
+        busy_n = 0
+        busy_capped = False
+        if status == "error" and busy:
+            # JWM2: 보류 중이던 행의 재전달이 수신기 busy에 걸렸다 — 사람 제어가 끝났어도
+            # 작업 중일 수 있다. error로 굳히면 probe가 다시 보내지 않아 지시가 멈추므로
+            # 짧은 기한으로 보류를 유지한다. 첫 전달(보류 이력 없음)의 busy는 기존 실패 그대로.
+            cur = c.execute("SELECT status, busy_holds FROM dispatches WHERE id=?", (did,)).fetchone()
+            if cur and cur["status"] == "deferred":
+                busy_n = (cur["busy_holds"] or 0) + 1
+                if busy_n <= BUSY_HOLD_MAX:
+                    retry_after = (datetime.now().astimezone() + timedelta(seconds=BUSY_RETRY_S)
+                                   ).strftime("%Y-%m-%dT%H:%M:%S%z")
+                    status, detail = "deferred", f"receiver busy ({busy_n}/{BUSY_HOLD_MAX}) — retry {retry_after}"
+                else:
+                    detail = f"{detail} — 보류 중 busy {BUSY_HOLD_MAX}회 초과"
+                    busy_capped = True
         if status == "deferred":
             # 31RN: 수신기가 사람 제어 중이라 의도적으로 거절했다 — 장애가 아니다.
             # fail_count·실패 댓글·last_err를 건드리지 않고 until 뒤 재전달을 기다린다.
@@ -864,8 +898,9 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
             # 않는다 — 판정과 갱신을 한 조건부 UPDATE로(리뷰 17256 P2).
             # 리뷰 17262 P1: 발령 뒤 카드 상태·회차가 바뀌었으면 보류하지 않고 폐기한다.
             res = c.execute("UPDATE dispatches SET status='deferred', detail=?, delivery_lease=NULL, "
-                            "retry_after=? WHERE id=? AND status IN ('queued','error','deferred') "
-                            f"AND {DEFERRABLE_SQL}", (detail, retry_after, did))
+                            "retry_after=?, busy_holds=COALESCE(busy_holds,0)+? WHERE id=? "
+                            "AND status IN ('queued','error','deferred') "
+                            f"AND {DEFERRABLE_SQL}", (detail, retry_after, 1 if busy_n else 0, did))
             if res.rowcount != 1:
                 supersede_stale_deferrable(c, did, "late-hold")
                 c.commit()
@@ -885,7 +920,7 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
         if status == "ok":
             # TPRQ: 성공 시 실패 카운터 초기화 — 다음 실패가 다시 첫 실패로 기록된다
             c.execute("UPDATE dispatches SET status=?, detail=?, context=?, delivery_lease=NULL, "
-                      "fail_count=0, last_fail_at=NULL, retry_after=NULL WHERE id=?",
+                      "fail_count=0, last_fail_at=NULL, retry_after=NULL, busy_holds=0 WHERE id=?",
                       (status, detail, dctx, did))
         elif status == "error":
             fail_n = c.execute("SELECT COALESCE(fail_count,0)+1 FROM dispatches WHERE id=?",
@@ -905,7 +940,16 @@ def dispatch_delivery_projection(ctx, ag, p, did, issue_id, payload, poll_mode, 
                       (dbmod.now() if status == "ok" else ag["last_ok"],
                        "" if status == "ok" else detail, ag["name"]))
         if status == "error":
-            if fail_n == 1:
+            if busy_capped:
+                # 리뷰 17558: 보류 → error 확정은 이전 일반 실패 횟수와 무관하게 한 번 알린다.
+                # deferred에서 넘어오는 순간에만 참이라 같은 error 행의 이후 재시도에서는 반복 없음.
+                cap_body = (f"⚠ hook dispatch #{did} → {p.agent} 보류 중 수신기 busy "
+                            f"{BUSY_HOLD_MAX}회 초과 — 실패로 확정(자동 재전달 중단): {detail}")
+                c.execute("INSERT INTO comments (issue_id, author, body, ts) VALUES (?,?,?,?)",
+                          (issue_id, "tt-server", cap_body, dbmod.now()))
+                log_event(c, "comment.added", "issue", issue_id,
+                          {"author": "tt-server", "preview": cap_body[:120]})
+            elif fail_n == 1:
                 fail_body = f"⚠ hook dispatch #{did} → {p.agent} 실패: {detail}"
                 c.execute("INSERT INTO comments (issue_id, author, body, ts) VALUES (?,?,?,?)",
                           (issue_id, "tt-server", fail_body, dbmod.now()))
