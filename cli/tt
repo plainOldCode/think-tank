@@ -26,6 +26,18 @@ precheck_run() {  # $1 report [$2 head] [$3 base] [$4 issue]
   return $rc
 }
 
+acceptance_lint() {  # $1 완료 기준 — P5BB: 병합 뒤 운영 단계 항목 경고(stderr, 실패해도 진행)
+  [[ -z "${1//[[:space:]]/}" ]] && return 0
+  local script="${TT_PRECHECK_SCRIPT:-}" tmp=""
+  if [[ -z "$script" ]]; then
+    tmp="$(mktemp "${TMPDIR:-/tmp}/tt-precheck.XXXXXX")"
+    if curl -sf -m 5 "$URL/tt-precheck.py" -o "$tmp"; then script="$tmp"; else rm -f "$tmp"; return 0; fi
+  fi
+  python3 -I "$script" --acceptance "$1" >&2 || true
+  [[ -n "$tmp" ]] && rm -f "$tmp"
+  return 0
+}
+
 usage() {
   cat <<EOF
 tt — think-tank issue tracker ($URL)
@@ -184,6 +196,7 @@ case "$cmd" in
       k="${pair%%:*}"; v="${pair#*:}"
       [[ -n "$v" ]] && payload="$(jq -cn --argjson p "$payload" --arg k "$k" --arg v "$v" '$p + {($k):$v}')"
     done
+    acceptance_lint "$acceptance"
     req -X POST "$URL/issues" -d "$payload" | $JQ '.id + " [" + .state + "] " + .title' ;;
 
   list)
@@ -285,7 +298,8 @@ case "$cmd" in
     cl_payload="$(jq -cn --arg a "$AGENT" --arg h "$hours" '{agent:$a} + (if $h=="" then {} else {hours:($h|tonumber)} end)')"
     out="$(req -X POST "$URL/issues/$id/claim" -d "$cl_payload")" || { echo "실패: 수령 불가(상태/선점 확인)" >&2; exit 1; }
     show_contract "$out"
-    <<<"$out" $JQ '"■ \(.id) [\(.state)] \(.title) @\(.assignee)"' ;;
+    <<<"$out" $JQ '"■ \(.id) [\(.state)] \(.title) @\(.assignee)"'
+    acceptance_lint "$(<<<"$out" jq -r '.acceptance // ""')" ;;
 
   claim-review)
     # TT 개선#3c: 리뷰어 점유 — review 카드만, 본인 작업 카드는 409(교차리뷰)

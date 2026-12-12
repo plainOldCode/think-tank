@@ -1,0 +1,168 @@
+"""P5BB(M9NB0BRW-P5BB): 병합 뒤 운영 단계가 든 완료 기준을 기계 검출 (RPXH acceptance 전환).
+
+63YX 반려 #17986: 완료 기준 4 '러너 plist 적용·재시작 후 서버 로그에서 401 소멸 확인'은 병합 뒤에만
+가능한데 승인=병합=종결이라 승인 전 충족할 수 없었다. precheck이 카드 acceptance를 읽어, 운영 단계
+항목이 있는데 보고가 live-verified가 아니고 후속 카드로 분리한 표기도 없으면 실패한다.
+tt new·tt claim은 같은 규칙으로 경고만 한다.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from test_4en8_rework import PRECHECK, ROOT, precheck, repo, report  # noqa: F401 (fixture)
+
+ORIG_63YX = ("1) TT_RUNNER_POLL=0이면 poll 스레드를 시작하지 않는다 — 시험 2) 기본(60)은 그대로 폴링 — 시험 "
+             "3) 401이면 시간당 한 번 원인 로그 — 시험 4) 대상 러너 plist에 TT_RUNNER_POLL=0 적용·재시작 후 "
+             "서버 로그에서 401 소멸 확인 5) changelog")
+CARDS = {
+    "OPS-1": ORIG_63YX,
+    "SPLIT-1": ("1) poll 스레드 미기동 — 시험 2) changelog. (운영 적용 — 러너 plist 적용·재시작·서버 로그 401 "
+                "소멸 확인 — 은 병합 뒤에만 가능하므로 후속 카드 M9NAZRE7-N9ZM로 분리)"),
+    "TESTED-1": "1) 서버 재시작 후에도 큐가 유지된다 — 시험 2) changelog",
+    "NEG-1": "1) 러너 재시작 없이 설정을 다시 읽는다 2) 배포 후 확인 불필요한 문서 변경만",
+    "PLAIN-1": "1) 파서가 빈 줄을 건너뛴다 2) changelog",
+    "DEPLOY-1": "1) 파서 수정 2) mini에 배포 후 /health 200 확인",
+}
+
+
+class _TT(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _card(self, iid):
+        if iid not in CARDS:
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = json.dumps({"id": iid, "state": "in_progress", "title": "t", "assignee": "w-1",
+                           "acceptance": CARDS[iid], "comments": []}).encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._card(self.path.rsplit("/", 1)[-1])
+
+    def do_POST(self):                       # /issues/<id>/claim
+        n = int(self.headers.get("content-length") or 0)
+        self.rfile.read(n)
+        self._card(self.path.split("/")[2])
+
+
+@pytest.fixture
+def tt_url():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _TT)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield "http://127.0.0.1:%d" % srv.server_address[1]
+    srv.shutdown()
+
+
+def _unit(repo, **over):
+    return report(repo, implementation={"summary": "파서 수정", "commands": "git show --stat HEAD"}, **over)
+
+
+def test_운영_단계_기준이_있는데_unit_보고면_실패하고_항목을_보인다(repo, tt_url):
+    rc, out = precheck(repo, _unit(repo), "--issue", "OPS-1", "--tt", tt_url)
+    assert rc == 1, out
+    assert "완료 기준 4)" in out and "plist" in out and "후속" in out
+
+
+def test_후속_카드로_분리한_표기가_있으면_통과(repo, tt_url):
+    rc, out = precheck(repo, _unit(repo), "--issue", "SPLIT-1", "--tt", tt_url)
+    assert rc == 0, out
+
+
+@pytest.mark.parametrize("card", ["TESTED-1", "NEG-1", "PLAIN-1"])
+def test_시험_대상·부정·무관_기준은_통과(repo, tt_url, card):
+    rc, out = precheck(repo, _unit(repo), "--issue", card, "--tt", tt_url)
+    assert rc == 0, out
+
+
+def test_배포_후_확인_기준도_운영_단계(repo, tt_url):
+    rc, out = precheck(repo, _unit(repo), "--issue", "DEPLOY-1", "--tt", tt_url)
+    assert rc == 1 and "완료 기준 2)" in out, out
+
+
+def test_live_verified_보고면_이_검사는_통과(repo, tt_url):
+    ver = {"commands": "pytest -q", "verification_level": "live-verified",
+           "evidence": [{"command": "pytest -q", "exit_code": 0, "output_snippet": "3 passed"}]}
+    rc, out = precheck(repo, _unit(repo, verification=ver), "--issue", "OPS-1", "--tt", tt_url)
+    assert "완료 기준" not in out, out
+
+
+def test_result가_passed가_아니면_검사하지_않는다(repo, tt_url):
+    rc, out = precheck(repo, _unit(repo, result="partial"), "--issue", "OPS-1", "--tt", tt_url)
+    assert "완료 기준 4)" not in out, out
+
+
+def test_카드를_읽지_못하면_경고만(repo, tt_url):
+    rc, out = precheck(repo, _unit(repo), "--issue", "NOPE-1", "--tt", tt_url)
+    assert rc == 0 and "완료 기준" in out and "경고" in out, out
+
+
+def test_issue_없이는_검사하지_않는다(repo):
+    rc, out = precheck(repo, _unit(repo))
+    assert rc == 0 and "완료 기준" not in out, out
+
+
+# ── --acceptance 모드(tt new·claim 경고) ───────────────────────────────────
+
+def _lint(text):
+    r = subprocess.run([sys.executable, "-I", str(PRECHECK), "--acceptance", text],
+                       text=True, capture_output=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+def test_acceptance_모드는_경고만_하고_0으로_끝난다():
+    rc, out = _lint(ORIG_63YX)
+    assert rc == 0 and "4)" in out and "경고" in out and "후속" in out
+    for card in ("SPLIT-1", "TESTED-1", "NEG-1", "PLAIN-1"):
+        rc, out = _lint(CARDS[card])
+        assert rc == 0 and out.strip() == "", (card, out)
+
+
+def _cli(tt_url, tmp_path, *args):
+    env = {**os.environ, "TT_URL": tt_url, "TT_PRECHECK_SCRIPT": str(PRECHECK), "TT_AGENT": "w-1"}
+    return subprocess.run(["bash", str(ROOT / "cli" / "tt"), *args], cwd=tmp_path, env=env,
+                          text=True, capture_output=True, timeout=30)
+
+
+def test_tt_claim은_운영_단계_기준을_경고한다(tt_url, tmp_path):
+    r = _cli(tt_url, tmp_path, "claim", "OPS-1")
+    assert r.returncode == 0, r.stderr
+    assert "■ OPS-1" in r.stdout and "4)" in r.stderr and "후속" in r.stderr
+    r = _cli(tt_url, tmp_path, "claim", "PLAIN-1")
+    assert r.returncode == 0 and "완료 기준" not in r.stderr, r.stderr
+
+
+def test_tt_new는_요청_전에_경고한다(tmp_path):
+    r = _cli("http://127.0.0.1:9", tmp_path, "new", "제목", "-a", ORIG_63YX)
+    assert "4)" in r.stderr and "후속" in r.stderr, r.stderr
+
+
+# ── 실제 카드 578장 적용에서 나온 오탐 ─────────────────────────────────────
+
+@pytest.mark.parametrize("text", [
+    "1) 카드 생성·claim 시 acceptance에 운영 적용 신호(재시작·plist·launchctl·systemctl 등)가 있으면 경고",
+    "1) 공통 규칙(배포 후 처리·재시작·중복 처리·보존 범위) 준수",
+    "1) 설정 저장(PUT)이 DB에 반영되고 재조회·재시작 후에도 유지된다",
+    "1) 탭 라벨 목표 fs(결정 카드 값) 적용 후 같은 파이프라인 재측정에서 차이 1px 이하",
+])
+def test_예시_나열·동작_서술·코드_값_적용은_운영_단계가_아니다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and out.strip() == "", out
+
+
+@pytest.mark.parametrize("text", [
+    "4) 설치본 반영(두 호스트 어댑터) 후 실사용 확인",
+    "1) 게이트웨이 재시작, 두 토픽에서 /profile 실측",
+    "2) 재빌드·배포 후 브라우저 실측",
+])
+def test_실제_운영_단계는_잡는다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and "완료 기준 경고" in out, out
