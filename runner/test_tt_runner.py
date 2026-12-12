@@ -354,13 +354,53 @@ class TestWatchUpgrade(unittest.TestCase):
             self.assertEqual(R.run_agent_env({}, {})["PATH"], "/usr/bin:" + cli + ":/bin")  # 중복 없음
             env = R.run_agent_env({"env_extra": {"PATH": "/only/this"}}, {})
             self.assertEqual(env["PATH"], "/only/this")                       # env_extra 우선
-            os.environ.pop("PATH")
-            self.assertEqual(R.run_agent_env({}, {})["PATH"], cli)             # PATH 자체가 없을 때
         finally:
             if saved is None:
                 os.environ.pop("PATH", None)
             else:
                 os.environ["PATH"] = saved
+
+    def test_tt_cli_dir_reaches_run_agent_through_argv(self):
+        # 6C4D 리뷰 17388: run-agent는 tmux 서버 env를 상속 — runner의 TT_CLI_DIR는 argv로 넘어가야 한다
+        from unittest.mock import patch
+        saved = R.TT_CLI_DIR
+        try:
+            R.TT_CLI_DIR = "/custom/tt/bin"
+            p = {"dispatch_id": 106, "issue_id": "CLI-1", "agent": "p-read", "message": "x"}
+            session, _ = R.prepare(p)
+            with patch.object(R.subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], 0)) as run:
+                R.start_session(R.run_key(p), {}, session, TMP)
+            argv = run.call_args[0][0]
+            tail = argv[argv.index("run-agent"):]
+            R.TT_CLI_DIR = "/default/elsewhere"                  # run-agent 프로세스의 기본값
+            with patch.object(R, "run_agent", return_value=0):
+                R.main(["tt-runner.py"] + tail)
+            self.assertEqual(R.TT_CLI_DIR, "/custom/tt/bin")
+            with patch.object(R, "run_agent", return_value=0):   # 구 argv(값 없음)는 기본값 유지
+                R.main(["tt-runner.py"] + tail[:-1])
+            self.assertEqual(R.TT_CLI_DIR, "/custom/tt/bin")
+        finally:
+            R.TT_CLI_DIR = saved
+
+    def test_tt_cli_dir_path_edge_cases(self):
+        # 리뷰 17388 비차단: ~·끝 / 정규화, PATH 자체가 없을 때 os.defpath 유지
+        saved_dir, saved_path = R.TT_CLI_DIR, os.environ.get("PATH")
+        try:
+            R.TT_CLI_DIR = "~/.local/bin/"
+            home_bin = os.path.expanduser("~/.local/bin")
+            os.environ["PATH"] = "/usr/bin:" + home_bin
+            self.assertEqual(R.run_agent_env({}, {})["PATH"], "/usr/bin:" + home_bin)
+            os.environ["PATH"] = "/usr/bin"
+            self.assertEqual(R.run_agent_env({}, {})["PATH"], home_bin + ":/usr/bin")
+            os.environ.pop("PATH")
+            self.assertEqual(R.run_agent_env({}, {})["PATH"], home_bin + os.pathsep + os.defpath)
+        finally:
+            R.TT_CLI_DIR = saved_dir
+            if saved_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = saved_path
 
     def test_tt_cli_dir_defaults_to_user_local_bin(self):
         self.assertEqual(R.TT_CLI_DIR,

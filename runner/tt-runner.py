@@ -1027,10 +1027,10 @@ def session_tail(name, limit=200):
         return ""
 
 
-def set_runtime(state_dir=None, secret=None, registry=None, tt_url=None):
+def set_runtime(state_dir=None, secret=None, registry=None, tt_url=None, cli_dir=None):
     """tmux pane는 tmux 서버 환경만 상속 — env 전파에 의존하지 않고 경로를 argv로 받는다."""
     global STATE_DIR, RUNS_PATH, RUNTIME_DIR, INBOX_DIR, LOG_PATH
-    global SECRET_PATH, REGISTRY_PATH, TT, _secret_cache
+    global SECRET_PATH, REGISTRY_PATH, TT, TT_CLI_DIR, _secret_cache
     if state_dir:
         STATE_DIR = state_dir
         RUNS_PATH = os.path.join(STATE_DIR, "runs.json")
@@ -1044,6 +1044,8 @@ def set_runtime(state_dir=None, secret=None, registry=None, tt_url=None):
         REGISTRY_PATH = registry
     if tt_url:
         TT = tt_url
+    if cli_dir:
+        TT_CLI_DIR = cli_dir
     ensure_dirs()
 
 
@@ -1077,7 +1079,8 @@ def start_session(key, prof, session, workspace):
         f.write(task_prompt(get_run(key) or {}))
     os.chmod(msgfile, 0o600)
     argv = tmux_cmd("new-session", "-d", "-s", session, "-c", workspace,
-                    PY, RUNNER_SELF, "run-agent", key, STATE_DIR, SECRET_PATH, REGISTRY_PATH, TT)
+                    PY, RUNNER_SELF, "run-agent", key, STATE_DIR, SECRET_PATH, REGISTRY_PATH, TT,
+                    TT_CLI_DIR)  # 6C4D 리뷰 17388: launchd env의 재정의도 argv로
     r = subprocess.run(argv, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("tmux new-session rc=%d %s" % (r.returncode, mask(r.stderr)[:200]))
@@ -1577,9 +1580,11 @@ def run_agent_env(prof, ent):
         env["TT_URL"] = TT
     # 6C4D: 같은 상속으로 PATH에 tt 설치 위치가 빠질 수 있다 — 없을 때만 앞에 붙인다
     if TT_CLI_DIR and "PATH" not in extra:
-        parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-        if TT_CLI_DIR not in parts:
-            env["PATH"] = os.pathsep.join([TT_CLI_DIR] + parts)
+        cli = os.path.normpath(os.path.expanduser(TT_CLI_DIR))
+        path = env["PATH"] if "PATH" in env else os.defpath  # 없으면 exec 폴백 경로 유지
+        parts = [p for p in path.split(os.pathsep) if p]
+        if cli not in [os.path.normpath(os.path.expanduser(p)) for p in parts]:
+            env["PATH"] = os.pathsep.join([cli] + parts)
     env.update(agent_hb_env(ent))  # KQJR: 에이전트 훅 → 세션 heartbeat 위치
     env.update(agent_identity_env(ent))  # PE5K: 코멘트 작성자 = 발령된 에이전트
     return env
@@ -2204,9 +2209,9 @@ def main(argv):
     elif cmd == "stop":
         return cmd_stop(argv[2])
     elif cmd == "run-agent":
-        # argv: run-agent <key> <state_dir> <secret_path> <registry> <tt_url>
-        a = argv[2:7] + ["", "", "", "", ""]
-        set_runtime(a[1] or None, a[2] or None, a[3] or None, a[4] or None)
+        # argv: run-agent <key> <state_dir> <secret_path> <registry> <tt_url> [<tt_cli_dir>]
+        a = argv[2:8] + ["", "", "", "", "", ""]
+        set_runtime(a[1] or None, a[2] or None, a[3] or None, a[4] or None, a[5] or None)
         return run_agent(a[0])
     else:
         print("usage: tt-runner.py [serve|poll|status [key]|attach <key>|stop <key>]")
