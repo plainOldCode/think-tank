@@ -112,6 +112,40 @@ def test_cleanup_refuses_unmanaged_session_name(runner, monkeypatch):
     assert not runner.cleanup_terminal_session("TEST#1", e)
 
 
+# 4MQ2: the pane is "idle" until its shell has spawned the command, then "busy". Measured
+# locally at <0.5s even with CPU 2x oversubscribed plus disk load, but a hosted CI runner once
+# stayed idle past the old 5s limit (run 48922700961). Waiting longer only matters when slow:
+# the loop returns as soon as the expected state appears. The judgment itself is unchanged.
+STATE_WAIT_S = 30
+
+
+def _await_work_state(runner, session, expected, timeout=STATE_WAIT_S):
+    """Poll session_work_state until expected; return the observed (state, seconds) changes."""
+    t0 = time.time()
+    seen = []
+    while True:
+        state = runner.session_work_state(session)
+        if not seen or seen[-1][0] != state:
+            seen.append((state, round(time.time() - t0, 3)))
+        if state == expected or time.time() - t0 >= timeout:
+            return seen
+        time.sleep(0.05)
+
+
+def test_await_work_state_waits_past_a_slow_spawn_and_reports_the_sequence(monkeypatch):
+    """A spawn slower than the old 5s limit still passes; a stuck state reports what was seen."""
+    now = [0.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda d: now.__setitem__(0, now[0] + 3.0))   # 폴링마다 3초
+    states = iter(["idle"] * 3 + ["busy"])                     # 9초 뒤 busy — 예전 5초 제한 초과
+    fake = type("R", (), {"session_work_state": staticmethod(lambda s: next(states))})
+    assert _await_work_state(fake, "s", "busy") == [("idle", 0.0), ("busy", 9.0)]
+    now[0] = 0.0
+    stuck = type("R", (), {"session_work_state": staticmethod(lambda s: "idle")})
+    seen = _await_work_state(stuck, "s", "busy")
+    assert seen == [("idle", 0.0)] and now[0] >= STATE_WAIT_S   # 제한까지 기다린 뒤 관측 순서 반환
+
+
 @pytest.mark.parametrize("busy", [False, True])
 def test_isolated_dispatch_terminal_tmux_measurement(client, hook_server, runner, monkeypatch, busy):
     """Real private tmux + local hook + isolated server API; no installed services."""
@@ -131,10 +165,9 @@ def test_isolated_dispatch_terminal_tmux_measurement(client, hook_server, runner
                             capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         expected = "busy" if busy else "idle"
-        deadline = time.time() + 5
-        while runner.session_work_state(session) != expected and time.time() < deadline:
-            time.sleep(0.05)
-        assert runner.session_work_state(session) == expected
+        seen = _await_work_state(runner, session, expected)
+        assert seen[-1][0] == expected, "tmux work state %s within %ss: %s" % (
+            expected, STATE_WAIT_S, seen)
         e = {"status": "running", "issue_id": i["id"], "dispatch_id": did,
              "session": session, "round": 1, "started": time.time()}
         runner.save_runs({key: e})
