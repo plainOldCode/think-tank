@@ -281,3 +281,43 @@ def test_영어_순서·결과_보장_변형도_잡는다(text):
 def test_순서_없는_영어_deploy·검증_생략·요구_안_함은_제외(text):
     rc, out = _lint(text)
     assert rc == 0 and out.strip() == "", out
+
+
+# ── 리뷰 18077 반영: 호스트·운영 한정어가 붙은 '적용·반영 후' ─────────────────
+
+EDGES4 = ["1) mini에 적용 후 /health 200 확인",
+          "1) 운영 서버에 적용 후 로그 확인",
+          "1) 운영 반영 후 2주 관찰",
+          "1) 운영 반영 후 1주간 동작 회귀 0건"]
+
+
+@pytest.mark.parametrize("text", EDGES4)
+def test_호스트·운영_적용_반영_후는_잡는다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and "완료 기준 경고: 1)" in out, out
+
+
+@pytest.mark.parametrize("text", EDGES4)
+def test_같은_기준에_unit_보고는_precheck_실패_18077(repo, tt_url, text):
+    CARDS["EDGE-4"] = text
+    try:
+        rc, out = precheck(repo, _unit(repo), "--issue", "EDGE-4", "--tt", tt_url)
+    finally:
+        CARDS.pop("EDGE-4")
+    assert rc == 1 and "완료 기준 1)" in out, out
+
+
+def test_한정어_없는_값_적용_후는_여전히_제외():
+    rc, out = _lint("1) 탭 라벨 목표 fs(결정 카드 값) 적용 후 같은 파이프라인 재측정에서 차이 1px 이하")
+    assert rc == 0 and out.strip() == "", out
+
+
+@pytest.mark.parametrize("text", ["1) changelog에 재시작 절차 기술", "1) README에 launchctl 사용법 설명"])
+def test_순서_없는_신호가_문서_작업_항목이면_제외(text):
+    rc, out = _lint(text)
+    assert rc == 0 and out.strip() == "", out
+
+
+def test_문서_단어가_있어도_순서로_요구한_단계는_잡는다():
+    rc, out = _lint("1) mini 재시작 후 로그 확인, 결과를 문서에 기록")
+    assert "완료 기준 경고: 1)" in out, out
