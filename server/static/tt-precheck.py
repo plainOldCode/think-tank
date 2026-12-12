@@ -33,12 +33,22 @@ CHANGELOG_HEAD = re.compile(r"^## Changelog\b", re.M)
 # C22N: 리뷰어가 직접 볼 수 없는 호스트를 바꿨다는 신호(설치·서비스·배포)
 # 명령·대상 이름은 그 자체로 호스트 변경 신호
 HOST_CHANGE = re.compile(r"systemctl|launchctl|kickstart|launchd|systemd|LaunchAgents|install\.sh|"
-                         r"설치본|\.service\b", re.I)
+                         r"설치본|\.service\b|"
+                         # VHCR: 배포 스크립트 실행 기록(경로 속 deploy는 DEPLOY_WORD에서 빠지므로 여기서)
+                         r"(?<![\w-])deploy\.sh\b|tt-reinstall-gate\.sh\b", re.I)
 # 92E2: '배포/deploy'는 한 일일 때만 — 계획·조건·부정('병합 후 배포 필요', 'not deployed')은 아니다
 # 영어는 낱말일 때만 — 태그·파일·경로 이름 속 deploy(deploy-backup-…, deploy.md)는 아니다
 DEPLOY_WORD = re.compile(r"배포|(?<![\w/.-])deploy(?:ed|s|ing|ment)?(?![\w/.-])", re.I)
 DEPLOY_DONE = re.compile(r"^\s*(?:했|함|됨|완료|ed\b)", re.I)
-DEPLOY_NEG = re.compile(r"(?:^\s*(?:하지\s*않|안\s*했|않|ed\s+yet\b))|(?:(?:\bnot|n't|never|않은|안)\s*$)", re.I)
+# VHCR: 앞쪽 '안'은 띄어 쓴 부정 부사만 — '방안'·'안전' 같은 낱말 속 '안'은 아니다
+DEPLOY_NEG = re.compile(r"(?:^\s*(?:하지\s*않|안\s*(?:했|함|해|됨|됐)|않|ed\s+yet\b))|(?:(?:\bnot|n't|never|않은|(?<![가-힣])안)\s*$)",
+                        re.I)
+# VHCR: 배포 '뒤'라도 이어서 확인·통과를 '한' 서술이면 배포한 것 — '배포 후 실사용 확인'
+DEPLOY_VERIFIED = re.compile(r"확인|통과|성공|검증|verified|confirmed|passed|smoke|(?<!\d)200\b", re.I)
+# 단축 판정은 배포 낱말 바로 뒤가 '후/뒤/이후/after'일 때만 — '배포 전 확인'·'배포는 승인 후 — 시험 통과'는 아니다
+DEPLOY_AFTER = re.compile(r"^\s*(?:이후|후|뒤|after\b)", re.I)
+DEPLOY_INTENT = re.compile(r"필요|예정|할\s|할$|할\s*것|하면|하기로|\bwill\b|\bneeds?\b|\bshould\b|\bpending\b|"
+                           r"\bto\s+(?:verify|check|confirm)\b", re.I)
 DEPLOY_PLAN = re.compile(r"필요|예정|후\b|후\s|뒤|전에|전\s|전$|할\s|하면|\bafter\b|\bneeds?\b|\bwill\b|"
                          r"\bonce\b|\bpending\b|\bbefore\b|\bto\s*$|\bshould\b", re.I)
 TT_COMMENT = re.compile(r"^(?:#|comment:)(\d+)$")                 # 이 카드의 코멘트 #N
@@ -87,6 +97,9 @@ def _deploy_done(text, m):
     if DEPLOY_NEG.search(before) or DEPLOY_NEG.search(after):
         return False
     if DEPLOY_DONE.match(after) or m.group(0).lower().endswith("ed"):
+        return True
+    tail = text[m.end():m.end() + 24]
+    if DEPLOY_AFTER.match(tail) and DEPLOY_VERIFIED.search(tail) and not DEPLOY_INTENT.search(tail):
         return True
     return not (DEPLOY_PLAN.search(before) or DEPLOY_PLAN.search(after))
 
