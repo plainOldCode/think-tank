@@ -1404,7 +1404,15 @@ def _run_summary(key):
         if os.path.exists(cand):
             try:
                 with open(cand, errors="replace") as f:
-                    summary = f.read()[-2000:]
+                    text = f.read()
+                # 리뷰 판정 응답(첫 줄 'review: ')은 전문 보존 — 꼬리 2000자 절단으로
+                # 판정 헤더(review: approve + review_subject)가 유실되면 probe가
+                # verdict 코멘트를 못 봐 영구 대기한다(2026-11-29 8G4V dispatch#1323 실증).
+                if suffix == ".out" and text.lstrip().startswith("review: "):
+                    summary = (text if len(text) <= 20000
+                               else text[:18000] + "\n…(중략)…\n" + text[-1800:])
+                else:
+                    summary = text[-2000:]
             except OSError:
                 pass
             if suffix == ".out":
@@ -1461,8 +1469,14 @@ def finalize(runs_dir_name, key, ent, exit_code, tail="", summary=None, write=Tr
         # 기타 실패(타임아웃·오프라인)는 기존 best-effort대로 보고 진행 — 서버 장애가
         # 완료 보고를 지우면 안 된다. 단, 응답 유실(기록 후 타임아웃)은 재확인으로
         # 중복 발행을 막는다.
-        body = ("runner:%s dispatch#%s done exit=0 session=%s\n%s"
-                % (machine_name(), did, session, mask(summary)))
+        if summary.lstrip().startswith("review: "):
+            # 리뷰 판정 응답 — 정식 verdict 형식(첫 줄 판정·둘째 줄 subject)을 코멘트
+            # 선두에 유지해 probe가 판정 코멘트로 인식한다. 러너 메타는 꼬리로.
+            body = "%s\n\n— runner:%s dispatch#%s done exit=0 session=%s" % (
+                mask(summary), machine_name(), did, session)
+        else:
+            body = ("runner:%s dispatch#%s done exit=0 session=%s\n%s"
+                    % (machine_name(), did, session, mask(summary)))
         proj = _project_with_retry(ent, "finished", body)
         if proj == "stale":
             return _stale_suppressed(key, ent, exit_code, "done", write)

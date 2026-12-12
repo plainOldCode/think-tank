@@ -565,6 +565,35 @@ class TestProgressProjection(unittest.TestCase):
         p5 = [c for c in self.calls if c[0] == "P-5"][-1]
         self.assertIn("BLOCKED", p5[2].get("comment", ""))
 
+    # 55BB(8G4V #1323 실증): 리뷰 판정 응답은 꼬리 2000자 절단으로 헤더가 유실되면
+    # probe가 판정 코멘트를 못 봐 영구 대기 — 전문 보존 + 판정 헤더를 코멘트 선두에
+    def test_review_verdict_reply_keeps_header_at_comment_start(self):
+        os.makedirs(R.RUNTIME_DIR, exist_ok=True)
+        verdict = ("review: approve TT#P-7@a1/" + "f" * 64 + "\n\n근거\n" + "x" * 2500)  # 꼬리 2000자 초과·투영 상한 4000자 이내
+        R.save_runs({"P-7#507": {"status": "running", "issue_id": "P-7",
+                                 "dispatch_id": 507, "session": "tt-p-507"}})
+        with open(os.path.join(R.RUNTIME_DIR, "P-7_507.out"), "w") as f:
+            f.write(verdict)
+        self.assertEqual(R._run_summary("P-7#507"), verdict)          # 2000자 넘어도 전문
+        R.finalize(None, "P-7#507", R.get_run("P-7#507"), 0)
+        body = [c for c in self.calls if c[0] == "P-7"][-1][2].get("comment", "")
+        self.assertTrue(body.startswith("review: approve TT#P-7@a1/"), body[:80])
+        self.assertIn("runner:", body.splitlines()[-1])                # 러너 메타는 꼬리
+
+    def test_run_summary_bounds_long_verdict_and_keeps_plain_tail(self):
+        os.makedirs(R.RUNTIME_DIR, exist_ok=True)
+        base = os.path.join(R.RUNTIME_DIR, "P-8_508")
+        with open(base + ".out", "w") as f:
+            f.write("review: request-changes TT#P-8@a1/x\n" + "y" * 30000 + "END")
+        s = R._run_summary("P-8#508")
+        self.assertTrue(s.startswith("review: request-changes"))
+        self.assertIn("…(중략)…", s)
+        self.assertTrue(s.endswith("END"))
+        self.assertLess(len(s), 20000)
+        with open(base + ".out", "w") as f:
+            f.write("ordinary output " + "z" * 5000)
+        self.assertEqual(len(R._run_summary("P-8#508")), 2000)        # 일반 출력은 기존 꼬리 2000자
+
     def test_stall_check_projects_stalled_once_and_kill_failed(self):
         ent = R.get_run("P-1#301") if R.get_run("P-1#301") else None
         R.save_runs({"P-2#502": {"status": "running", "issue_id": "P-2",
