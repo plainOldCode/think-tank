@@ -154,28 +154,62 @@ def _in_parens(text, i):
     return head.count("(") + head.count("（") > head.count(")") + head.count("）")
 
 
+OPS_SEQ = re.compile(r"^[^,;)\n]{0,12}?(?:후|뒤|이후|\bafter\b|\bthen\b)", re.I)
+
+
+def _quoted(text, i):
+    """따옴표·백틱 안 — 인용한 예시('배포 후 실사용 확인')이지 이 카드의 요구가 아니다."""
+    head = text[:i]
+    return (head.count("'") % 2 == 1 or head.count('"') % 2 == 1 or head.count("`") % 2 == 1
+            or head.count("‘") > head.count("’") or head.count("“") > head.count("”"))
+
+
+def _paren_example(text, i):
+    """'(…·배포 후·서버 로그 확인 등)'처럼 '등'·'예:'·e.g.로 끝나는 괄호는 예시 나열이다."""
+    if not _in_parens(text, i):
+        return False
+    start = max(text.rfind("(", 0, i), text.rfind("（", 0, i))
+    ends = [e for e in (text.find(")", i), text.find("）", i)) if e >= 0]
+    inner = text[start + 1:min(ends) if ends else len(text)]
+    return bool(re.search(r"등\s*$|예\s*:|\be\.g\.|\betc\b", inner, re.I))
+
+
 def _ops_negated(item, m):
-    """부정·동작 서술·괄호 안 예시. 부정은 92E2·VHCR의 DEPLOY_NEG를 함께 쓴다.
+    """부정·동작 서술. 부정은 92E2·VHCR의 DEPLOY_NEG를 함께 쓴다.
     DEPLOY_PLAN(계획 판정)은 쓰지 않는다 — 완료 기준은 본래 앞으로 할 일이라 '후'가 곧 요구다."""
-    if m.group(0).lower().endswith(".sh"):
-        return True              # 완료 기준 속 스크립트 이름(deploy.sh·install.sh)은 고칠 코드 대상이다
     after = item[m.end():m.end() + 12]
-    return (OPS_NEG.search(after) or DEPLOY_NEG.search(after)
-            or DEPLOY_NEG.search(item[max(0, m.start() - 12):m.start()]) or _in_parens(item, m.start()))
+    return bool(OPS_NEG.search(after) or DEPLOY_NEG.search(after)
+                or DEPLOY_NEG.search(item[max(0, m.start() - 12):m.start()]))
+
+
+def _ops_sequenced(item, m):
+    """리뷰 18054: 'X 후/뒤/then …'처럼 운영 단계를 순서로 요구하면 절차다 — 시험 단어·괄호·
+    스크립트 이름 제외보다 우선한다('배포 후 smoke test', '(kickstart 후 서버 로그 확인)',
+    './scripts/deploy.sh 실행 후 /health')."""
+    return bool(re.search(r"후|뒤|이후", m.group(0)) or OPS_SEQ.match(item[m.end():]))
 
 
 def ops_acceptance_items(text):
     """P5BB — [(항목 번호, 근거 문맥)]: 병합 뒤 운영 단계를 요구하는 완료 기준 항목.
-    시험으로 확인하는 항목, 부정('재시작 없이'), 후속 카드 ID로 분리한 항목은 아니다."""
+    부정('재시작 없이'·'재시작 후에도 유지')과 후속 카드 ID로 분리한 항목은 아니다. 순서로 요구한
+    단계('… 후')는 늘 잡고, 순서 없이 이름만 든 신호는 시험 항목·괄호 안 예시·.sh 파일 이름이면 뺀다."""
     text = str(text or "")
     marks = list(re.finditer(r"(?:^|\s)(\d{1,2})\)\s", text))
     items = ([(m.group(1), text[m.end():(marks[i + 1].start() if i + 1 < len(marks) else len(text))])
               for i, m in enumerate(marks)] if marks else [("", text)])
     out = []
     for num, item in items:
-        if OPS_TESTED.search(item) or (CARD_ID.search(item) and OPS_SPLIT.search(item)):
+        if CARD_ID.search(item) and OPS_SPLIT.search(item):
             continue
-        m = next((m for m in OPS_STEP.finditer(item) if not _ops_negated(item, m)), None)
+        tested = OPS_TESTED.search(item)
+
+        def counts(m):
+            if _ops_negated(item, m) or _quoted(item, m.start()) or _paren_example(item, m.start()):
+                return False
+            if _ops_sequenced(item, m):
+                return True
+            return not (tested or _in_parens(item, m.start()) or m.group(0).lower().endswith(".sh"))
+        m = next((m for m in OPS_STEP.finditer(item) if counts(m)), None)
         if m:
             out.append((num, item[max(0, m.start() - 25):m.end() + 25].replace("\n", " ").strip()))
     return out

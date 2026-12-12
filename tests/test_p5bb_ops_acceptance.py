@@ -149,7 +149,7 @@ def test_tt_new는_요청_전에_경고한다(tmp_path):
 
 @pytest.mark.parametrize("text", [
     "1) 카드 생성·claim 시 acceptance에 운영 적용 신호(재시작·plist·launchctl·systemctl 등)가 있으면 경고",
-    "1) 공통 규칙(배포 후 처리·재시작·중복 처리·보존 범위) 준수",
+    "1) 공통 규칙(페이지네이션·재시작·중복 처리·보존 범위) 준수",
     "1) 설정 저장(PUT)이 DB에 반영되고 재조회·재시작 후에도 유지된다",
     "1) 탭 라벨 목표 fs(결정 카드 값) 적용 후 같은 파이프라인 재측정에서 차이 1px 이하",
     "2) HOST_CHANGE 명령 이름에 tt-reinstall-gate.sh 추가, deploy.sh 실행(./scripts/deploy.sh)은 신호",
@@ -170,3 +170,37 @@ def test_예시_나열·동작_서술·코드_값_적용은_운영_단계가_아
 def test_실제_운영_단계는_잡는다(text):
     rc, out = _lint(text)
     assert rc == 0 and "완료 기준 경고" in out, out
+
+
+# ── 리뷰 18054 반영: 순서로 요구한 운영 단계는 제외 규칙보다 우선 ──────────
+
+EDGES = ["1) mini 배포 후 smoke test 통과",
+         "1) pytest 통과 및 mini plist 반영·재시작 후 서버 로그 확인",
+         "1) mini에서 ./scripts/deploy.sh 실행 후 /health 200 확인",
+         "1) 운영 적용(launchctl kickstart 후 서버 로그 확인)"]
+
+
+@pytest.mark.parametrize("text", EDGES)
+def test_시험_단어·스크립트·괄호가_있어도_순서로_요구한_운영_단계는_잡는다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and "완료 기준 경고: 1)" in out, out
+
+
+@pytest.mark.parametrize("text", EDGES)
+def test_같은_기준에_unit_보고는_precheck_실패(repo, tt_url, text):
+    CARDS["EDGE-1"] = text
+    try:
+        rc, out = precheck(repo, _unit(repo), "--issue", "EDGE-1", "--tt", tt_url)
+    finally:
+        CARDS.pop("EDGE-1")
+    assert rc == 1 and "완료 기준 1)" in out, out
+
+
+@pytest.mark.parametrize("text", [
+    "1) 카드 생성 시 운영 적용 신호(재시작·plist·배포 후·적용 후·서버 로그 확인 등)가 있으면 경고",
+    "1) 뒤 문맥에 완료 동사가 오면 신호 — '배포 후 실사용 확인'·'배포 뒤 /health 200 확인' 실패",
+    "1) \"병합 후 배포 필요\" 같은 미래 서술만 있는 보고는 통과",
+])
+def test_인용·등으로_끝나는_예시_나열은_절차가_아니다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and out.strip() == "", out
