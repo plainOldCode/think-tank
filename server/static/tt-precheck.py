@@ -53,12 +53,18 @@ DEPLOY_PLAN = re.compile(r"필요|예정|후\b|후\s|뒤|전에|전\s|전$|할\s
                          r"\bonce\b|\bpending\b|\bbefore\b|\bto\s*$|\bshould\b", re.I)
 # P5BB: 완료 기준 항목이 병합 뒤 운영 단계(실 호스트 적용·재시작·운영 로그 확인)를 요구하는가
 OPS_STEP = re.compile(HOST_CHANGE.pattern + r"|재시작|restart|reload|plist|bootstrap|서버\s*로그|러너\s*로그|"
-                      r"(?:배포|설치)\s*(?:후|뒤|이후)", re.I)   # 92E2·VHCR 호스트 변경 신호 + 운영 단계
+                      r"(?:배포|설치)\s*(?:후|뒤|이후)|"
+                      r"\bafter\s+(?:the\s+)?(?:deploy\w*|restart\w*|install\w*|reboot\w*|rollout)\b|"
+                      r"(?<![\w/.-])deploy(?:ed|s|ing|ment)?(?![\w/.-])(?=[^;.\n]{0,24}?\bthen\b)",
+                      re.I)   # 92E2·VHCR 호스트 변경 신호 + 운영 단계(영어는 순서 표현일 때만)
 # '재시작 없이'·'재시작 후에도 유지'(동작 서술)는 운영 단계가 아니다
 OPS_NEG = re.compile(r"없이|않|불필요|금지|안\s*함|에도|without|\bno\b|\bnot\b", re.I)
-# 요구 자체를 부정(불필요·금지·하지 않는다) — '없이'는 명사를 부정하므로 여기 없다('오류 없이')
-OPS_REQ_NEG = re.compile(r"불필요|필요\s*(?:없|하지\s*않)|금지|하지\s*않|않는다|않음|"
-                         r"\bnot\s+(?:needed|required)\b|\bno\s+need\b", re.I)
+# 요구 자체를 부정('확인 불필요'·'확인은 하지 않는다') — '없이'는 명사를 부정하므로 여기 없다('오류 없이')
+OPS_REQ_NEG = re.compile(r"(?:확인|검증|실측|점검)\s*(?:은|는|이|가|도|을|를)?\s*"
+                         r"(?:불필요|필요\s*(?:없|하지\s*않)|하지\s*않|안\s*함|생략|금지)|"
+                         r"\bno\s+need\b|\bnot\s+(?:needed|required)\b", re.I)
+# 리뷰 18069: 요구 부정은 확인·검증 자체를 부정할 때만 — '오류가 발생하지 않음을 확인'·'유실되지
+# 않음을 실측'·'손실 금지'는 운영 결과의 보장이라 단계는 여전히 필요하다
 OPS_TESTED = re.compile(r"시험|테스트|\btests?\b|pytest", re.I)   # 동작을 시험으로 확인하는 항목
 OPS_SPLIT = re.compile(r"분리|후속|follow", re.I)
 CARD_ID = re.compile(r"(?<![0-9A-Za-z])M[0-9A-Z]{7}-[0-9A-Z]{4}(?![0-9A-Za-z])")   # 뒤에 조사(…로) 허용
@@ -187,9 +193,9 @@ def _ops_negated(item, m):
         return True              # '재시작 후에도 유지' — 동작 서술
     if DEPLOY_NEG.search(item[max(0, m.start() - 12):m.start()]):
         return True              # '아직 안 배포'
-    if OPS_REQ_NEG.search(item[m.end():m.end() + 16]):
+    if OPS_REQ_NEG.search(item[m.end():m.end() + 20]):
         return True              # '배포 후 확인 불필요' — 요구 자체의 부정
-    if re.search(r"후|뒤|이후", m.group(0)):
+    if re.search(r"후|뒤|이후|\bafter\b", m.group(0), re.I):
         return False             # '배포 후 오류 없이' — 순서 뒤의 부정은 다른 것(오류)을 부정한다
     # 리뷰 18065: 단계 부정은 순서어(후·뒤·then) 앞에서만 — '재시작 후 오류 없이'는 단계가 필요하다
     seq = re.search(r"후|뒤|이후|\bafter\b|\bthen\b", after, re.I)
@@ -201,7 +207,8 @@ def _ops_sequenced(item, m):
     """리뷰 18054: 'X 후/뒤/then …'처럼 운영 단계를 순서로 요구하면 절차다 — 시험 단어·괄호·
     스크립트 이름 제외보다 우선한다('배포 후 smoke test', '(kickstart 후 서버 로그 확인)',
     './scripts/deploy.sh 실행 후 /health')."""
-    return bool(re.search(r"후|뒤|이후", m.group(0)) or OPS_SEQ.match(item[m.end():]))
+    return bool(re.search(r"후|뒤|이후|\bafter\b", m.group(0), re.I) or OPS_SEQ.match(item[m.end():])
+                or re.fullmatch(r"deploy(?:ed|s|ing|ment)?", m.group(0), re.I))   # 영어 deploy는 'then' 앞일 때만 신호
 
 
 def ops_acceptance_items(text):

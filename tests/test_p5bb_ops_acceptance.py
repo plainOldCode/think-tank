@@ -239,3 +239,45 @@ def test_같은_기준에_unit_보고는_precheck_실패_18065(repo, tt_url, tex
 def test_단계_자체의_부정과_동작_서술은_여전히_제외(text):
     rc, out = _lint(text)
     assert rc == 0 and out.strip() == "", out
+
+
+# ── 리뷰 18069 반영: 결과 보장의 부정은 요구 부정이 아니다 ──────────────────
+
+EDGES3 = ["1) mini 배포 후 오류가 발생하지 않음을 확인",
+          "1) mini 재시작 후 작업이 유실되지 않음을 실측",
+          "1) mini 재시작 후 데이터 손실 금지 — 실측 확인"]
+
+
+@pytest.mark.parametrize("text", EDGES3)
+def test_결과_보장의_부정이_있어도_운영_단계는_잡는다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and "완료 기준 경고: 1)" in out, out
+
+
+@pytest.mark.parametrize("text", EDGES3)
+def test_같은_기준에_unit_보고는_precheck_실패_18069(repo, tt_url, text):
+    CARDS["EDGE-3"] = text
+    try:
+        rc, out = precheck(repo, _unit(repo), "--issue", "EDGE-3", "--tt", tt_url)
+    finally:
+        CARDS.pop("EDGE-3")
+    assert rc == 1 and "완료 기준 1)" in out, out
+
+
+@pytest.mark.parametrize("text", ["1) after deploy, verify nothing is lost",
+                                  "1) deploy to mini, then confirm /health 200",
+                                  "1) restart the service, then confirm no errors",
+                                  "1) 재시작 후 로그에 경고가 없음을 확인",
+                                  "1) 배포 후 롤백이 필요 없음을 확인"])
+def test_영어_순서·결과_보장_변형도_잡는다(text):
+    rc, out = _lint(text)
+    assert rc == 0 and "완료 기준 경고: 1)" in out, out
+
+
+@pytest.mark.parametrize("text", ["1) the deploy script handles empty input — test",
+                                  "1) document how to deploy",
+                                  "1) 배포 후 검증 생략 가능한 문서 변경",
+                                  "1) 재시작을 요구하지 않는다"])
+def test_순서_없는_영어_deploy·검증_생략·요구_안_함은_제외(text):
+    rc, out = _lint(text)
+    assert rc == 0 and out.strip() == "", out
