@@ -35,6 +35,17 @@ def _truncate_blocks(blocks):
                           output_snippet=b.output_snippet[:2000], note=b.note) for b in blocks]
 
 
+class HostArtifact(_V2Stage):
+    """C22N — 리뷰어가 닿지 않는 호스트를 바꾼 보고의 원본 산출물 위치.
+
+    host: 바꾼 호스트, at: 원본을 뜬 시각, location: 리뷰어가 접근 가능한 위치(TT 코멘트 #N·URL),
+    covers: 그 원본이 담은 것(설치본 해시·서비스 상태·교체 대상 상태 등)."""
+    host: str = Field(min_length=1)
+    at: str = Field(min_length=1)
+    location: str = Field(min_length=1)
+    covers: str | list[str] = Field(min_length=1)
+
+
 class VerificationStage(_V2Stage):
     commands: str = Field(min_length=1)
     evidence: str | list[dict] = Field(min_length=1)
@@ -43,6 +54,8 @@ class VerificationStage(_V2Stage):
     # v2.1 계약은 선택(하위 호환), v2.2 계약 보고는 필수.
     verification_level: Literal["live-verified", "unit-test-verified",
                                 "type-check-only", "planned-only", "blocked"] | None = None
+    # C22N(M9MD96N0-C22N): 호스트 실설치·서비스 변경의 원본 산출물 — tt precheck가 요구한다.
+    host_artifacts: list[HostArtifact] | None = None
 
 
 def _is_structured_contract(cv: str) -> bool:
