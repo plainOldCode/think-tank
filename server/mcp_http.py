@@ -153,7 +153,10 @@ def _origin_ok(request: Request) -> bool:
     origin = request.headers.get("origin")
     if origin is None:
         return True  # 브라우저 밖 클라이언트(CLI·SDK)는 Origin을 보내지 않는다
-    o = urlsplit(origin.strip())
+    try:
+        o = urlsplit(origin.strip())
+    except ValueError:  # 형식 오류 authority(예: "http://[", "http://[broken]") — 500이 아니라 거부
+        return False
     if o.path not in ("", "/") or o.query or o.fragment:
         return False
     got = _origin_key(o.scheme, o.netloc)

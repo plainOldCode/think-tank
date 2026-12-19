@@ -128,6 +128,19 @@ def test_same_origin_with_explicit_default_port_is_allowed(client, agent):
     assert r.status_code == 200, r.text
 
 
+# 2X7C 리뷰 #18532: urlsplit이 예외를 던지는 형식 오류 Origin도 500이 아니라 403 — 인증 유무 무관
+MALFORMED_ORIGINS = ["http://[", "http://[broken]", "http://[::1", "https://[::1]x"]
+
+
+@pytest.mark.parametrize("authed", [True, False], ids=["auth", "noauth"])
+@pytest.mark.parametrize("origin", MALFORMED_ORIGINS)
+def test_malformed_origin_is_403_not_500(client, agent, origin, authed):
+    h = hdr(origin=origin) if authed else hdr(name=None, secret=None, origin=origin)
+    r = post(client, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers=h)
+    assert r.status_code == 403, (origin, authed, r.status_code)
+    assert r.json() == {"detail": "origin not allowed"}
+
+
 # ── MCP-Protocol-Version 헤더 (2025-06-18 transports: 미지원·무효 → 400) ──
 
 @pytest.mark.parametrize("ver", tt_mcp.SUPPORTED_VERSIONS)
