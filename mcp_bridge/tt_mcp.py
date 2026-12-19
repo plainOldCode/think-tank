@@ -37,6 +37,8 @@ def _obj(props: dict, required=()):
 
 
 _S = {"type": "string"}
+# review/done은 tt_submit 전용 — 보고 없는 상태 전이 금지 (api.md: bare PATCH state=review is NOT a submit)
+_STATE_TARGETS = ("backlog", "todo", "in_progress", "cancelled")
 _ID = {"type": "string", "description": "카드 ID (예: MA5TTVK4-C4YH)"}
 
 TOOLS = [
@@ -61,9 +63,10 @@ TOOLS = [
                          ["id"])},
     {"name": "tt_note", "description": "카드에 진행 로그 코멘트(작성자=TT_AGENT).",
      "inputSchema": _obj({"id": _ID, "body": _S}, ["id", "body"])},
-    {"name": "tt_state", "description": "상태 전이(서버 상태 가드 적용). blocked는 tt CLI의 tt block 사용.",
-     "inputSchema": _obj({"id": _ID, "state": {"type": "string", "enum": [
-         "backlog", "todo", "in_progress", "review", "done", "cancelled"]}}, ["id", "state"])},
+    {"name": "tt_state", "description": "상태 전이(서버 상태 가드 적용). review/done 진입은 보고가 저장되는 "
+     "tt_submit으로만(맨 PATCH state=review는 제출이 아니다). blocked는 tt CLI의 tt block 사용.",
+     "inputSchema": _obj({"id": _ID, "state": {"type": "string", "enum": list(_STATE_TARGETS)}},
+                         ["id", "state"])},
     {"name": "tt_submit", "description": "완료 보고 제출(tt submit --report와 동일: PATCH state=done + "
      "completion_report). delivery 미지정 시 {mode:report}. 결과 카드의 review_subject를 확인할 것.",
      "inputSchema": _obj({"id": _ID, "report": {"type": "object",
@@ -132,6 +135,8 @@ class Bridge:
         return self._req("post", "/issues/%s/comments" % id, json={"author": self.agent, "body": body})
 
     def tool_tt_state(self, id, state):
+        if state not in _STATE_TARGETS:
+            raise ToolError("state=%s 불가 — review/done은 tt_submit(보고 포함)으로, blocked는 tt block으로" % state)
         return self._req("patch", "/issues/%s" % id, json={"state": state})
 
     def tool_tt_submit(self, id, report):

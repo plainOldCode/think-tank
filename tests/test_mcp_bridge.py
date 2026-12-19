@@ -104,6 +104,18 @@ def test_claim_note_state_use_agent(bridge, client):
     assert moved["state"] == "todo"
 
 
+def test_state_refuses_review_and_done_without_report(bridge, client):
+    """bare PATCH state=review는 제출이 아니다 — 보고 없는 review/done 진입을 브리지가 막는다."""
+    iid = text_json(call(bridge, "tt_new", title="r", acceptance="a"))["id"]
+    call(bridge, "tt_claim", id=iid)
+    tools = {t["name"]: t for t in rpc(bridge, "tools/list")["result"]["tools"]}
+    assert {"review", "done"}.isdisjoint(tools["tt_state"]["inputSchema"]["properties"]["state"]["enum"])
+    for st in ("review", "done"):
+        r = rpc(bridge, "tools/call", {"name": "tt_state", "arguments": {"id": iid, "state": st}})
+        assert r["result"]["isError"] is True and "tt_submit" in r["result"]["content"][0]["text"]
+    assert client.get(f"/issues/{iid}").json()["state"] == "in_progress"
+
+
 def test_rest_error_surfaces_as_tool_error(bridge):
     r = rpc(bridge, "tools/call", {"name": "tt_show", "arguments": {"id": "NOPE-0000"}})
     assert r["result"]["isError"] is True
