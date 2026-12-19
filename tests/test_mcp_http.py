@@ -108,6 +108,61 @@ def test_same_origin_is_allowed(client, agent):
     assert r.status_code == 200, r.text
 
 
+def test_cross_scheme_origin_is_403(client, agent):
+    # 같은 host·port라도 scheme이 다르면 다른 출처 (2X7C 리뷰 #18520 지적 2)
+    r = post(client, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+             headers=hdr(origin="https://testserver"))
+    assert r.status_code == 403, r.text
+
+
+@pytest.mark.parametrize("origin", ["http://testserver:8080", "https://testserver:80", "null",
+                                    "http://testserver.evil.example"])
+def test_other_port_scheme_or_opaque_origin_is_403(client, agent, origin):
+    r = post(client, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers=hdr(origin=origin))
+    assert r.status_code == 403, (origin, r.status_code)
+
+
+def test_same_origin_with_explicit_default_port_is_allowed(client, agent):
+    r = post(client, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+             headers=hdr(origin="HTTP://TestServer:80"))
+    assert r.status_code == 200, r.text
+
+
+# ── MCP-Protocol-Version 헤더 (2025-06-18 transports: 미지원·무효 → 400) ──
+
+@pytest.mark.parametrize("ver", tt_mcp.SUPPORTED_VERSIONS)
+def test_supported_protocol_version_header_allowed(client, agent, ver):
+    out = rpc(client, "ping", headers=hdr(**{"mcp-protocol-version": ver}))
+    assert out == {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+
+def test_missing_protocol_version_header_allowed(client, agent):
+    # 헤더 없음 = 2025-03-26 가정(스펙 하위 호환) — 기존 클라이언트·initialize 전 요청
+    out = rpc(client, "ping")
+    assert out["result"] == {}
+
+
+@pytest.mark.parametrize("ver", ["1900-01-01", "2099-12-31", "", "latest"])
+def test_unsupported_protocol_version_is_400_before_tool_runs(client, agent, ver):
+    iid = client.post("/issues", json={"title": "pv guard", "acceptance": "완료 기준: 테스트 통과"}).json()["id"]
+    before = len(client.get("/issues/" + iid).json()["comments"])
+    msg = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+           "params": {"name": "tt_note", "arguments": {"id": iid, "body": "must not land"}}}
+    r = post(client, msg, headers=hdr(**{"mcp-protocol-version": ver}))
+    assert r.status_code == 400, (ver, r.status_code, r.text)
+    body = r.json()
+    assert body["error"]["code"] == -32600 and body["id"] is None
+    assert "mcp-session-id" not in r.headers
+    after = client.get("/issues/" + iid).json()["comments"]
+    assert len(after) == before and not any("must not land" in c["body"] for c in after)
+
+
+def test_protocol_version_check_does_not_bypass_auth(client, agent):
+    r = post(client, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+             headers=hdr(secret=None, **{"mcp-protocol-version": "2025-06-18"}))
+    assert r.status_code == 401
+
+
 # ── 전송 ──
 
 def test_initialize_handshake(client, agent):

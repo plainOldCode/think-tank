@@ -9,7 +9,10 @@ REST 호출은 네트워크 대신 같은 앱에 인프로세스 ASGI 요청으�
 - POST: JSON-RPC 메시지 1건 또는 배열. 요청이 있으면 200 application/json(배열이면 배열),
   알림·클라이언트 응답만이면 202 빈 본문. 파싱 실패 400(-32700).
 - GET·DELETE: 405 — 서버발 SSE 스트림·세션 없음(Mcp-Session-Id 미발급).
-- Origin 헤더가 있으면 Host와 같은 출처만 허용(DNS rebinding 방지, 스펙 MUST).
+- Origin 헤더가 있으면 요청 자신의 출처(scheme + Host의 host + 유효 포트, 기본 포트 80/443 보정)와
+  같을 때만 허용(DNS rebinding 방지, 스펙 MUST). `null`·비 http(s)·형식 오류 Origin은 403.
+- MCP-Protocol-Version 헤더가 있으면 tt_mcp.SUPPORTED_VERSIONS 중 하나여야 한다 — 미지원·무효(빈 값
+  포함)는 도구 실행 전에 400(-32600). 헤더 없음은 스펙대로 2025-03-26 가정(허용).
 
 인증(decisions._agent_auth와 같은 에이전트 secret 규약): `X-TT-Agent: <등록 이름>` +
 `Authorization: Bearer <그 에이전트 secret>`. 헤더 누락 401, 미등록·secret 없음·불일치 403.
@@ -128,11 +131,39 @@ def _authenticate(ctx, name: str, token: str):
     return None
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin_key(scheme: str, netloc: str):
+    """(scheme, host, 유효 포트) — 형식 오류·비 http(s)·host 없음은 None."""
+    scheme = (scheme or "").lower()
+    if scheme not in _DEFAULT_PORTS or not netloc:
+        return None
+    try:
+        u = urlsplit("%s://%s" % (scheme, netloc))
+        port = u.port
+    except ValueError:  # 포트 숫자 아님·범위 밖
+        return None
+    if not u.hostname or u.username is not None or u.path or u.query or u.fragment:
+        return None
+    return scheme, u.hostname.lower(), port if port is not None else _DEFAULT_PORTS[scheme]
+
+
 def _origin_ok(request: Request) -> bool:
     origin = request.headers.get("origin")
-    if not origin:
+    if origin is None:
         return True  # 브라우저 밖 클라이언트(CLI·SDK)는 Origin을 보내지 않는다
-    return urlsplit(origin).netloc.lower() == (request.headers.get("host") or "").lower()
+    o = urlsplit(origin.strip())
+    if o.path not in ("", "/") or o.query or o.fragment:
+        return False
+    got = _origin_key(o.scheme, o.netloc)
+    want = _origin_key(request.url.scheme, request.headers.get("host") or "")
+    return got is not None and got == want
+
+
+def _protocol_version_ok(request: Request) -> bool:
+    ver = request.headers.get("mcp-protocol-version")
+    return ver is None or ver.strip() in tt_mcp.SUPPORTED_VERSIONS
 
 
 def _is_client_response(m) -> bool:
@@ -156,6 +187,10 @@ def register(app: FastAPI) -> None:
         fail = await run_in_threadpool(_authenticate, request.app.state.ctx, name, token)
         if fail:
             return JSONResponse({"detail": fail[1]}, status_code=fail[0])
+        if not _protocol_version_ok(request):  # 본문 읽기·도구 실행 전 — 쓰기 부작용 없음
+            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {
+                "code": -32600, "message": "unsupported MCP-Protocol-Version; supported: "
+                + ", ".join(tt_mcp.SUPPORTED_VERSIONS)}}, status_code=400)
 
         try:
             raw = await request.body()
