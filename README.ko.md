@@ -138,6 +138,8 @@ TT 서버도 같은 도구를 `POST /mcp`(MCP Streamable HTTP, stateless JSON �
   "headers": {"X-TT-Agent": "<agent-name>", "Authorization": "Bearer ${TT_AGENT_SECRET}"}}}}
 ```
 
+인증·secret 회전·Hermes 루프백 터널·오류 대응까지 정리한 접근 가이드: [`docs/mcp-access.md`](docs/mcp-access.md).
+
 ## 개발
 
 ```
