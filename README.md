@@ -115,6 +115,18 @@ Even a CI-green PR is not merged by probe without a review approval verdict (202
 - Review contract: review dispatches carry `review-v3` (inspect TT evidence/artifacts, judge rather than fix code) instead of the implementation contract
 - Verdict-posting harvester: because agent sandbox posting policies can block post commands (measured), the runner harvests the verdict marker from the final message after the run completes and posts it on behalf to TT (reviewer author) + the PR — agents judge, code posts
 
+## MCP bridge (MCP clients → TT REST)
+
+`mcp_bridge/tt_mcp.py` is a stdio MCP server that wraps the REST API above, so MCP clients (Claude Code, Hermes, …) can drive the board as tools. The server is unchanged; guards and validation stay server-side, and REST errors come back as `isError` tool results. Tools: `tt_list` `tt_show` `tt_search` `tt_new` (acceptance required) `tt_claim` `tt_note` `tt_state` `tt_submit` (report → review, defaults `delivery={mode:report}`) `tt_contract`. Env: `TT_URL` (default `http://127.0.0.1:7800`), `TT_AGENT` (author/assignee). Only dependency: `httpx`.
+
+The repo ships a project `.mcp.json` (Claude Code asks for approval once). Other clients:
+
+```json
+{"mcpServers": {"think-tank": {"command": "uv",
+  "args": ["run", "--quiet", "--no-project", "--with", "httpx", "python", "/path/to/think-tank/mcp_bridge/tt_mcp.py"],
+  "env": {"TT_URL": "http://<TT_HOST>:7800", "TT_AGENT": "<agent-name>"}}}}
+```
+
 ## Development
 
 ```

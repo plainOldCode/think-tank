@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "think-tank": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--quiet", "--no-project", "--with", "httpx", "python", "mcp_bridge/tt_mcp.py"],
+      "env": {
+        "TT_URL": "${TT_URL:-http://127.0.0.1:7800}",
+        "TT_AGENT": "${TT_AGENT:-}"
+      }
+    }
+  }
+}

@@ -116,6 +116,18 @@ CI green PR이라도 리뷰 승인 판정이 없으면 probe가 병합하지 않
 - 리뷰 계약: 리뷰 dispatch의 work_contract는 구현 계약 대신 `review-v3`(TT 제출 보고·산출물 독립 검증, 판정이 목적)을 전달. 현행 흐름은 [TT 제출 리뷰](docs/tt-submission-review.md) 참조. PR-head 기반 설명은 레거시 GitHub 어댑터 범위다.
 - 판정 게시 하베스터: 에이전트 샌드박스 승인 정책이 게시 명령을 막을 수 있으므로(실측), 러너가 run 완료 후 최종 메시지에서 판정 마커를 수확해 TT(리뷰어 author)+PR에 대행 게시한다 — 에이전트는 판정만, 게시는 코드
 
+## MCP 브리지 (MCP 클라이언트 → TT REST)
+
+`mcp_bridge/tt_mcp.py`는 위 REST API를 래핑하는 stdio MCP 서버다 — MCP 클라이언트(Claude Code, Hermes 등)가 보드를 도구로 조작한다. 서버는 변경 없음, 가드·검증은 서버 몫이고 REST 오류는 `isError` 도구 결과로 돌아온다. Tools: `tt_list` `tt_show` `tt_search` `tt_new` (acceptance required) `tt_claim` `tt_note` `tt_state` `tt_submit` (report → review, defaults `delivery={mode:report}`) `tt_contract`. Env: `TT_URL` (default `http://127.0.0.1:7800`), `TT_AGENT` (author/assignee). Only dependency: `httpx`.
+
+리포의 프로젝트 `.mcp.json`으로 Claude Code에 등록된다(최초 1회 승인). 다른 클라이언트:
+
+```json
+{"mcpServers": {"think-tank": {"command": "uv",
+  "args": ["run", "--quiet", "--no-project", "--with", "httpx", "python", "/path/to/think-tank/mcp_bridge/tt_mcp.py"],
+  "env": {"TT_URL": "http://<TT_HOST>:7800", "TT_AGENT": "<agent-name>"}}}}
+```
+
 ## 개발
 
 ```
