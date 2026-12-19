@@ -196,6 +196,26 @@ def test_rest_and_board_unaffected(client, agent):
     assert client.get("/health").status_code == 200
 
 
+def test_mcp_threads_bounded_below_default_pool(client, agent):
+    """/mcp 처리는 별도 상한 리미터로 — 기본 스레드풀(REST 동기 라우트)을 다 잡지 못한다."""
+    import anyio.to_thread
+    import mcp_http
+    seen = []
+    real = anyio.to_thread.run_sync
+
+    async def spy(fn, *a, limiter=None, **kw):
+        seen.append(limiter)
+        return await real(fn, *a, limiter=limiter, **kw)
+
+    mcp_http.anyio.to_thread.run_sync = spy
+    try:
+        assert rpc(client, "ping")["result"] == {}
+    finally:
+        mcp_http.anyio.to_thread.run_sync = real
+    assert mcp_http._MCP_LIMITER in seen
+    assert mcp_http._MCP_LIMITER.total_tokens < 40  # starlette 기본 스레드풀 40
+
+
 def test_mcp_not_in_openapi(client):
     assert "/mcp" not in client.get("/openapi.json").json()["paths"]
 

@@ -21,7 +21,9 @@ import os
 import sys
 from urllib.parse import urlencode, urlsplit
 
+import anyio
 import anyio.from_thread
+import anyio.to_thread
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
@@ -33,6 +35,11 @@ if _BRIDGE_DIR not in sys.path:
 import tt_mcp  # noqa: E402
 
 PATHS = ("/mcp", "/mcp/")
+# /mcp 처리 스레드 상한. 처리 중인 /mcp 요청은 워커 스레드 하나를 쥔 채 REST(동기 라우트)를
+# 재진입해 같은 기본 스레드풀(40)에서 또 하나를 쓴다 — 상한이 없으면 /mcp 동시 폭주가
+# 풀을 다 잡아 REST·보드까지 멈출 수 있다. 8로 묶어 REST에 최소 32개를 남긴다.
+MCP_CONCURRENCY = 8
+_MCP_LIMITER = anyio.CapacityLimiter(MCP_CONCURRENCY)
 _INTERNAL_HOST = b"tt-mcp.internal"
 
 
@@ -171,7 +178,7 @@ def register(app: FastAPI) -> None:
             return [r for r in (None if _is_client_response(m) else bridge.handle(m) for m in msgs)
                     if r is not None]
 
-        replies = await run_in_threadpool(process)
+        replies = await anyio.to_thread.run_sync(process, limiter=_MCP_LIMITER)
         if not replies:
             return Response(status_code=202)
         return JSONResponse(replies if batch else replies[0])
