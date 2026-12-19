@@ -156,6 +156,10 @@ def create_app(db_path: str) -> FastAPI:
         html = _versioned_html(open(path, encoding="utf-8").read(), static_dir)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
+    # 2X7C: MCP Streamable HTTP(/mcp) — StaticFiles("/") 마운트 전 등록(6Y7Z 학습)
+    import mcp_http
+    mcp_http.register(app)
+
     app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
     return app
 
