@@ -137,6 +137,8 @@ The TT server also serves the same tools at `POST /mcp` (MCP Streamable HTTP, st
   "headers": {"X-TT-Agent": "<agent-name>", "Authorization": "Bearer ${TT_AGENT_SECRET}"}}}}
 ```
 
+Full access guide (auth, secret rotation, Hermes loopback tunnel, error cases): [`docs/mcp-access.md`](docs/mcp-access.md).
+
 ## Development
 
 ```
