@@ -87,6 +87,44 @@ def test_new_show_search_list_roundtrip(bridge, client):
     assert set(listed[0]) <= set(tt_mcp.SUMMARY_FIELDS)
 
 
+def _age(client, iid, created_at, state=None):
+    import sqlite3
+    con = sqlite3.connect(client.app.state.ctx.db_path)
+    con.execute("UPDATE issues SET created_at=?" + (", state=?" if state else "") + " WHERE id=?",
+                (created_at, state, iid) if state else (created_at, iid))
+    con.commit()
+    con.close()
+
+
+def test_list_default_filters_closed_before_limit(bridge, client, monkeypatch):
+    """리뷰 지적(C4YH a2): 최근 종료 카드가 REST 페이지를 채워도 이전 열린 카드가 나와야 한다.
+
+    state 생략 시 done/cancelled 제외를 limit보다 먼저 적용 — REST가 created_at DESC
+    LIMIT을 먼저 걸기 때문에 브리지가 페이지를 넘겨 가며 열린 카드를 모은다.
+    """
+    monkeypatch.setattr(tt_mcp.Bridge, "LIST_PAGE", 2, raising=False)  # 다중 페이지 경로를 작은 데이터로 강제
+    a = text_json(call(bridge, "tt_new", title="old open A", acceptance="a"))["id"]
+    b = text_json(call(bridge, "tt_new", title="older open B", acceptance="a"))["id"]
+    _age(client, a, "2026-01-02T00:00:00+0900")
+    _age(client, b, "2026-01-01T00:00:00+0900")
+    closed = []
+    for i, st in enumerate(("cancelled", "done", "cancelled", "done", "cancelled")):
+        cid = text_json(call(bridge, "tt_new", title="closed %d" % i, acceptance="a"))["id"]
+        _age(client, cid, "2026-02-%02dT00:00:00+0900" % (i + 1), state=st)
+        closed.append(cid)
+    # 경계: limit=1 — 최근 5건이 모두 종료여도 가장 최신 열린 카드 A
+    assert [r["id"] for r in text_json(call(bridge, "tt_list", limit=1))] == [a]
+    assert [r["id"] for r in text_json(call(bridge, "tt_list"))] == [a, b]
+    # offset은 열린 카드 기준 — 누락된 열린 카드를 이어서 조회할 수 있다
+    assert [r["id"] for r in text_json(call(bridge, "tt_list", limit=1, offset=1))] == [b]
+    assert text_json(call(bridge, "tt_list", offset=2)) == []
+    # state 명시 시는 서버 필터 그대로(종료 상태도 조회 가능), offset 전달
+    assert [r["id"] for r in text_json(call(bridge, "tt_list", state="cancelled", limit=1,
+                                            offset=1))] == [closed[2]]
+    tools = {t["name"]: t for t in rpc(bridge, "tools/list")["result"]["tools"]}
+    assert "offset" in tools["tt_list"]["inputSchema"]["properties"]
+
+
 def test_new_without_acceptance_is_tool_error(bridge):
     r = rpc(bridge, "tools/call", {"name": "tt_new", "arguments": {"title": "x"}})
     assert r["result"]["isError"] is True

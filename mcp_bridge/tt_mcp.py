@@ -19,6 +19,7 @@ SERVER_NAME = "think-tank"
 SERVER_VERSION = "0.1.0"
 # 최신 우선. 클라이언트가 이 중 하나를 요청하면 그대로 회신, 아니면 최신으로 협상.
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+CLOSED_STATES = ("done", "cancelled")
 SUMMARY_FIELDS = ("id", "title", "state", "priority", "labels", "assignee", "parent_id",
                   "updated_at", "verification_status")
 
@@ -42,11 +43,13 @@ _STATE_TARGETS = ("backlog", "todo", "in_progress", "cancelled")
 _ID = {"type": "string", "description": "카드 ID (예: MA5TTVK4-C4YH)"}
 
 TOOLS = [
-    {"name": "tt_list", "description": "TT 카드 목록(요약 필드). state 생략 시 done/cancelled 제외 전체.",
+    {"name": "tt_list", "description": "TT 카드 목록(요약 필드, 최신 생성순). state 생략 시 done/cancelled "
+     "제외 — limit/offset은 열린 카드 기준. state 지정 시 해당 상태만.",
      "inputSchema": _obj({"state": {"type": "string", "enum": [
          "backlog", "todo", "in_progress", "blocked", "review", "done", "cancelled"]},
          "label": _S, "assignee": _S,
-         "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}})},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+         "offset": {"type": "integer", "minimum": 0, "default": 0}})},
     {"name": "tt_show", "description": "카드 상세 — 본문·acceptance·brief·코멘트·review_subject 포함.",
      "inputSchema": _obj({"id": _ID}, ["id"])},
     {"name": "tt_search", "description": "제목+본문 검색(요약 필드).",
@@ -89,6 +92,8 @@ class Bridge:
         self.http = http or httpx.Client(base_url=default_url(), timeout=30)
         self.agent = agent or default_agent()
 
+    LIST_PAGE = 500  # 열린 카드 수집 시 REST 페이지 크기(서버 상한 1000 이하)
+
     # ── REST ──
     def _req(self, method, path, **kw):
         try:
@@ -104,15 +109,31 @@ class Bridge:
         return [{k: row.get(k) for k in SUMMARY_FIELDS if k in row} for row in rows]
 
     # ── 도구 ──
-    def tool_tt_list(self, state=None, label=None, assignee=None, limit=100):
-        params = {"limit": limit}
-        for k, v in (("state", state), ("label", label), ("assignee", assignee)):
-            if v:
-                params[k] = v
-        rows = self._req("get", "/issues", params=params)
-        if not state:
-            rows = [r for r in rows if r.get("state") not in ("done", "cancelled")]
-        return self._summary(rows)
+    def tool_tt_list(self, state=None, label=None, assignee=None, limit=100, offset=0):
+        base = {k: v for k, v in (("label", label), ("assignee", assignee)) if v}
+        if state:
+            return self._summary(self._req("get", "/issues", params={
+                **base, "state": state, "limit": limit, "offset": offset}))
+        # state 생략 = 열린 카드만. REST는 created_at DESC LIMIT을 먼저 걸므로 받은 페이지를
+        # 거르면 최근 종료 카드가 페이지를 채울 때 이전 열린 카드가 사라진다(C4YH 리뷰 a2).
+        # → 페이지를 넘겨 가며 종료 제외 후 offset/limit을 열린 카드 기준으로 적용한다.
+        out, skip, page_off = [], max(0, offset), 0
+        while len(out) < limit:
+            page = self._req("get", "/issues", params={
+                **base, "limit": self.LIST_PAGE, "offset": page_off})
+            for r in page:
+                if r.get("state") in CLOSED_STATES:
+                    continue
+                if skip:
+                    skip -= 1
+                    continue
+                out.append(r)
+                if len(out) >= limit:
+                    break
+            if len(page) < self.LIST_PAGE:
+                break
+            page_off += len(page)
+        return self._summary(out)
 
     def tool_tt_show(self, id):
         return self._req("get", "/issues/%s" % id)
