@@ -13,7 +13,11 @@ import json
 import os
 import sys
 
-import httpx
+try:
+    import httpx
+except ImportError:  # 서버 /mcp(2X7C)는 인프로세스 클라이언트를 주입 — 서버 venv에 httpx 불필요
+    httpx = None
+_HTTP_ERRORS = (httpx.HTTPError,) if httpx else ()
 
 SERVER_NAME = "think-tank"
 SERVER_VERSION = "0.1.0"
@@ -89,6 +93,8 @@ class Bridge:
     """MCP 메서드 처리기. http는 base_url이 TT_URL인 httpx.Client(테스트는 TestClient 주입)."""
 
     def __init__(self, http=None, agent=None):
+        if http is None and httpx is None:
+            raise RuntimeError("stdio 브리지는 httpx가 필요하다 (uv run --with httpx …)")
         self.http = http or httpx.Client(base_url=default_url(), timeout=30)
         self.agent = agent or default_agent()
 
@@ -98,7 +104,7 @@ class Bridge:
     def _req(self, method, path, **kw):
         try:
             r = getattr(self.http, method)(path, **kw)
-        except httpx.HTTPError as e:
+        except _HTTP_ERRORS as e:
             raise ToolError("TT 연결 실패: %s" % e)
         if r.status_code >= 400:
             raise ToolError("TT %d %s %s: %s" % (r.status_code, method.upper(), path, r.text[:2000]))

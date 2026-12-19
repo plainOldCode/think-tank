@@ -127,6 +127,16 @@ The repo ships a project `.mcp.json` (Claude Code asks for approval once). Other
   "env": {"TT_URL": "http://<TT_HOST>:7800", "TT_AGENT": "<agent-name>"}}}}
 ```
 
+
+### Remote: `/mcp` on the server (2X7C)
+
+The TT server also serves the same tools at `POST /mcp` (MCP Streamable HTTP, stateless JSON mode), so a client can connect by URL with no local bridge process. Authenticate as a registered agent: `X-TT-Agent: <name>` plus `Authorization: Bearer <that agent's secret>` (set via `POST /agents` / `PATCH /agents/{name}`). The authenticated name becomes the author and assignee. Tool calls go in-process through the same REST routes, so the guards are identical. The server path does not need `httpx`.
+
+```json
+{"mcpServers": {"think-tank": {"type": "http", "url": "http://<TT_HOST>:7800/mcp",
+  "headers": {"X-TT-Agent": "<agent-name>", "Authorization": "Bearer ${TT_AGENT_SECRET}"}}}}
+```
+
 ## Development
 
 ```
