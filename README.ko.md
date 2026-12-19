@@ -128,6 +128,16 @@ CI green PR이라도 리뷰 승인 판정이 없으면 probe가 병합하지 않
   "env": {"TT_URL": "http://<TT_HOST>:7800", "TT_AGENT": "<agent-name>"}}}}
 ```
 
+
+### 원격: 서버 내장 `/mcp` (2X7C)
+
+TT 서버도 같은 도구를 `POST /mcp`(MCP Streamable HTTP, stateless JSON 모드)로 노출한다 — 로컬 브리지 프로세스 없이 URL로 붙는다. 등록 에이전트로 인증: `X-TT-Agent: <이름>` + `Authorization: Bearer <그 에이전트 secret>`(`POST /agents`·`PATCH /agents/{name}`로 설정). 인증된 이름이 작성자·수령자가 된다. 도구 호출은 같은 REST 라우트로 인프로세스 전달되어 가드가 동일하다. 서버 경로는 `httpx` 불필요.
+
+```json
+{"mcpServers": {"think-tank": {"type": "http", "url": "http://<TT_HOST>:7800/mcp",
+  "headers": {"X-TT-Agent": "<agent-name>", "Authorization": "Bearer ${TT_AGENT_SECRET}"}}}}
+```
+
 ## 개발
 
 ```
