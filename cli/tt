@@ -5,7 +5,7 @@ URL="${TT_URL:-http://127.0.0.1:7800}"  # serve-time 주입 계약 — 설치본
 AGENT="${TT_AGENT:-$USER@$(hostname -s)}"
 JQ="jq -r"
 # TT 개선#3f: CLI 버전 — 서버 openapi 해시와 함께 `tt version`으로 표기(드리프트 감지)
-TT_CLI_VERSION="2.7.3"
+TT_CLI_VERSION="2.8.0"
 jfilter() { if [[ "${JSON:-0}" == 1 ]]; then jq .; else jq -r "$@"; fi; }
 
 # 4EN8: 제출 전 사전 체크 — 서버가 제공하는 tt-precheck.py(표준 라이브러리)를 받아 실행.
@@ -57,6 +57,7 @@ tt — think-tank issue tracker ($URL)
   tt edit ID [-T 제목] [-b 본문] [-P pN] [-p PARENT] [--assignee A] [--labels a,b] [--state S] [--if-match N]
   tt ... --json                 # (어디든) 서버 원 JSON 그대로 — 스크립트/파이프라인용
   tt note ID "로그"          # 진행 로그 코멘트
+  tt hostrun ID [--ssh HOST] [--cd DIR] [--title T] [--dry-run] -- '명령' …  # 6DCJ: 원출력 코멘트(#id 출력)
   tt contract                # 현재 공통 방법론 조회
   tt submit ID ["로그"] [--report FILE] [--delivery report] [--pr owner/repo#N --head SHA --base NAME] [--no-precheck]
   tt precheck --report FILE [--head SHA] [--base NAME] [--issue ID]  # 제출 전 사전 체크(head·커밋·base 충돌·증거·api.md 사본·변경 기록·호스트 원본)
@@ -309,6 +310,39 @@ case "$cmd" in
     cr_payload="$(jq -cn --arg a "$AGENT" --arg h "$hours" '{agent:$a} + (if $h=="" then {} else {hours:($h|tonumber)} end)')"
     out="$(req -X POST "$URL/issues/$id/claim-review" -d "$cr_payload")" || { echo "실패: review 카드가 아니거나 본인 작업 카드(교차리뷰 금지)/이중 점유" >&2; exit 1; }
     <<<"$out" $JQ '"◆ \(.id) [\(.state)] 리뷰어 \(.reviewer) — 판정 후 TT 코멘트 + PR 코멘트 양쪽 게시"' ;;
+
+  hostrun)
+    # 6DCJ: 리뷰어가 접근할 수 없는 호스트의 실측 — 명령·출력·종료코드를 원출력 형식 그대로 카드에 남긴다.
+    # 형식·비밀값 검사는 서버의 tt-precheck.py(--hostrun)가 한다: 검사기와 생성기가 같은 규칙을 쓴다.
+    hu="usage: tt hostrun ID [--ssh HOST] [--cd DIR] [--title T] [--timeout S] [--dry-run] -- '명령' …"
+    [[ $# -lt 1 || "$1" == -* ]] && { echo "$hu" >&2; exit 1; }
+    id="$1"; shift; hargs=(); dry=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in --ssh|--cd|--title|--timeout) [[ $# -ge 2 && -n "$2" ]] || { echo "$hu" >&2; exit 1; } ;; esac
+      case "$1" in
+        --ssh|--cd|--title|--timeout) hargs+=("$1" "$2"); shift 2 ;;
+        --dry-run) dry=1; shift ;;
+        --) shift; break ;;
+        *) echo "$hu" >&2; exit 1 ;;
+      esac
+    done
+    [[ $# -ge 1 ]] || { echo "$hu" >&2; exit 1; }
+    script="${TT_PRECHECK_SCRIPT:-}"; tmp=""
+    if [[ -z "$script" ]]; then
+      tmp="$(mktemp "${TMPDIR:-/tmp}/tt-precheck.XXXXXX")"
+      curl -sf -m 10 "$URL/tt-precheck.py" -o "$tmp" || { rm -f "$tmp"; echo "hostrun: 서버($URL)에서 tt-precheck.py를 받지 못함" >&2; exit 1; }
+      script="$tmp"
+    fi
+    body="$(python3 -I "$script" --hostrun ${hargs[@]+"${hargs[@]}"} -- "$@")"; rc=$?
+    [[ -n "$tmp" ]] && rm -f "$tmp"
+    [[ $rc -ne 0 ]] && { echo "hostrun: 게시하지 않았다(rc=$rc)" >&2; exit $rc; }
+    if [[ -n "$dry" ]]; then printf '%s\n' "$body"; exit 0; fi
+    req -X POST "$URL/issues/$id/comments" -d "$(jq -cn --arg a "$AGENT" --arg b "$body" '{author:$a,body:$b}')" >/dev/null || { echo "실패: 코멘트" >&2; exit 1; }
+    # 코멘트 POST는 id를 돌려주지 않는다 — 같은 작성자·본문의 마지막 코멘트로 찾는다
+    cid="$(req "$URL/issues/$id" | jq -r --arg a "$AGENT" --arg b "$body" '[.comments[] | select(.author==$a and .body==$b)] | last | .id // empty')"
+    [[ -n "$cid" ]] || { echo "hostrun: 게시했으나 코멘트 id를 찾지 못함 — tt show $id로 확인" >&2; exit 1; }
+    echo "#$cid"
+    echo "보고: verification.host_artifacts[].location=\"#$cid\" (at에는 수집 시각)" >&2 ;;
 
   note)
     req -X POST "$URL/issues/$1/comments" -d "$(jq -cn --arg a "$AGENT" --arg b "$2" '{author:$a,body:$b}')" >/dev/null || { echo "실패: 코멘트" >&2; exit 1; }

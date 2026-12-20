@@ -127,6 +127,11 @@ The legacy adapter's limitations are documented in
   replaced unit's state; secrets as path and mode only) and list it in
   `verification.host_artifacts[{host, at, location: "#<comment id>", covers}]` — `tt precheck`
   fails a `live-verified` report that mentions such changes without it (C22N).
+  The note must be raw output, not a summary: a code fence, the capture time, host/user/path, `$ command`
+  lines and `[exit N]` — for a repo sync also the full HEAD SHA, `git status`, a file-vs-commit
+  comparison and proof the local edits survived. `tt hostrun ID [--ssh HOST] [--cd DIR] -- 'cmd' …`
+  runs the commands, posts that format and prints `#id` for `location` (`at` is the capture time);
+  it refuses to post output that looks like a token or key (6DCJ).
 - Approval merges and closes the card, so an acceptance item that can only happen after the merge
   (restart a service, edit a plist, check a production log, deploy then verify) can never be met by
   a unit-level report. Either do it in this round and report `live-verified` with host artifacts,
