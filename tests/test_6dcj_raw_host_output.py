@@ -265,7 +265,7 @@ def test_hostrun_ssh는_원격에서_실행한다(tmp_path):
     (fake / "ssh").chmod(0o755)
     env = {**os.environ, "PATH": "%s:%s" % (fake, os.environ["PATH"])}
     r = subprocess.run([sys.executable, str(PRECHECK), "--hostrun", "--ssh", "host-z", "--cd", str(tmp_path),
-                        "--", "pwd"], text=True, capture_output=True, env=env, timeout=60)
+                        "--", "pwd"], text=True, capture_output=True, env=env, timeout=60, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert "ssh host-z" in r.stdout and "$ pwd\n%s\n[exit 0]" % tmp_path in r.stdout
     assert set((tmp_path / "hosts").read_text().split()) == {"host-z"}
@@ -351,3 +351,86 @@ def test_컴파일할_수_없는_사용자_규칙이면_게시하지_않는다(t
     pf.write_text("(unclosed\n")
     rc, out, err = _hostrun("echo hi", env={**os.environ, "TT_SECRET_PATTERNS_FILE": str(pf)})
     assert rc == 3 and "컴파일 불가" in err and out == ""
+
+
+# ── 리뷰 #18573 ────────────────────────────────────────────────────────────────
+
+def test_18573_가림은_머리말_줄에만_명령_출력의_같은_문자열은_가리지_않는다(tmp_path):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "hostname").write_text("#!/bin/sh\necho REVIEWNODE\n")
+    (fake / "hostname").chmod(0o755)
+    (tmp_path / "artifact.txt").write_text("REVIEW_DUMMY_REVIEWNODE_" + "Q" * 12 + "\n")
+    pf = tmp_path / "pats"
+    pf.write_text("REVIEW_DUMMY_REVIEWNODE_[A-Z]{12}\n\\bREVIEWNODE\\b\n")
+    env = {**os.environ, "PATH": "%s:%s" % (fake, os.environ["PATH"]), "TT_SECRET_PATTERNS_FILE": str(pf)}
+    rc, out, err = _hostrun("echo hi", env=env, cwd=str(tmp_path))
+    assert rc == 0 and "호스트 REVIEWNODE" in out, err            # 머리말의 호스트 값은 형식상 필수
+    rc, out, err = _hostrun("cat artifact.txt", env=env, cwd=str(tmp_path))
+    assert rc == 3 and "pats:1" in err and out == "", (out, err)
+    rc, out, err = _hostrun("echo REVIEWNODE", env=env, cwd=str(tmp_path))   # 출력 속 식별자도 막는다
+    assert rc == 3 and "pats:2" in err, err
+
+
+def test_18573_tt_hostrun도_식별자_포함_차단값이면_POST하지_않는다(tt_url, tmp_path):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "hostname").write_text("#!/bin/sh\necho REVIEWNODE\n")
+    (fake / "hostname").chmod(0o755)
+    (tmp_path / "artifact.txt").write_text("REVIEW_DUMMY_REVIEWNODE_" + "Q" * 12 + "\n")
+    (tmp_path / "pats").write_text("REVIEW_DUMMY_REVIEWNODE_[A-Z]{12}\n")
+    env = {**os.environ, "TT_URL": tt_url, "TT_AGENT": "w-1", "TT_PRECHECK_SCRIPT": str(PRECHECK),
+           "PATH": "%s:%s" % (fake, os.environ["PATH"]), "TT_SECRET_PATTERNS_FILE": str(tmp_path / "pats")}
+    r = subprocess.run(["bash", CLI, "hostrun", "R-1", "--", "cat artifact.txt"], text=True, capture_output=True,
+                       env=env, cwd=str(tmp_path), timeout=60)
+    assert r.returncode == 3 and _TT.posts == [], r.stderr
+
+
+PARITY = [  # (규칙, 출력 줄) — secret-scan.sh(perl)와 판정이 같아야 한다
+    ("REVIEW_DIGITS_[[:digit:]]{6}", "REVIEW_DIGITS_123456"),
+    ("REVIEW_DIGITS_[[:digit:]]{6}", "REVIEW_DIGITS_12345x"),
+    ("(?i)review_case_[a-z]+", "REVIEW_CASE_ABC"),
+    ("^(?!skip/me:).*\\bREVIEWWORD\\b", "line with REVIEWWORD here"),
+    ("REVIEW_\\d{3}\\b", "REVIEW_1234"),
+]
+
+
+@pytest.mark.parametrize("rule,line", PARITY)
+def test_18573_사용자_규칙_판정은_secret_scan과_같다(tmp_path, rule, line):
+    r = tmp_path / "scan"
+    (r / "scripts").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(r)], check=True)
+    (r / "scripts" / "secret-patterns.local").write_text(rule + "\n")
+    (r / "sample.txt").write_text(line + "\n")
+    subprocess.run(["git", "-C", str(r), "add", "sample.txt"], check=True)
+    scan = subprocess.run(["bash", str(ROOT / "scripts" / "secret-scan.sh"), str(r)], text=True, capture_output=True)
+    rc, out, err = _hostrun("cat sample.txt", cwd=str(r))
+    assert (scan.returncode == 1) == (rc == 3), (scan.stdout, rc, err)
+
+
+def test_18573_perl이_없으면_사용자_규칙이_있을_때_게시하지_않는다(tmp_path):
+    pf = tmp_path / "pats"
+    pf.write_text("NEVER_MATCHES_[0-9]{9}\n")
+    env = {**os.environ, "TT_SECRET_PATTERNS_FILE": str(pf), "TT_PERL": str(tmp_path / "no-perl")}
+    rc, out, err = _hostrun("echo hi", env=env)
+    assert rc == 3 and "판정 불가" in err and out == ""
+    rc, out, err = _hostrun("echo hi", env={**os.environ, "TT_PERL": str(tmp_path / "no-perl")})
+    assert rc == 0, err                                           # 사용자 규칙이 없으면 perl 불필요
+
+
+@pytest.mark.parametrize("cmd,ok", [
+    ("git rev-parse HEAD:artifact.txt", False), ("git rev-parse HEAD^{tree}", False),
+    ("git rev-parse HEAD~1", False), ("git rev-parse HEAD", True), ("git rev-parse --verify HEAD", True),
+    ("git -C /srv/app rev-parse HEAD", True), ("git log -1 --format=%H", True),
+])
+def test_18573_HEAD_조회만_HEAD_SHA로_인정한다(repo, tt_url, cmd, ok):
+    body = "\n".join(["host-a 사용자 svc /Users/YOU/app 2026-12-20 16:30:00 KST", F,
+                      "$ " + cmd, "b" * 40, "[exit 0]",
+                      "$ git hash-object artifact.txt", "c" * 40, "[exit 0]",
+                      "$ git status --short", " M artifact.txt", "[exit 0]",
+                      "$ git diff -- artifact.txt", "+x", "[exit 0]", F])
+    _add("18700", body)
+    rc, out = _pc(repo, _rep(repo, "#18700", covers=["저장소 sync"]), tt_url)
+    assert (rc == 0) == ok, out
+    if not ok:
+        assert "전체 HEAD SHA" in out

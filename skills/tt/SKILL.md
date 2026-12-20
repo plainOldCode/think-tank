@@ -129,7 +129,7 @@ The legacy adapter's limitations are documented in
   fails a `live-verified` report that mentions such changes without it (C22N).
   The note must be raw output, not a summary: a code fence, the capture time, host/user/path, `$ command`
   lines each with its `[exit N]` — for a repo sync also `git rev-parse HEAD` with its full SHA (a file
-  blob SHA is not the HEAD), `git status`, a file-vs-commit comparison and proof the local edits
+  blob SHA or `HEAD:file` is not the HEAD), `git status`, a file-vs-commit comparison and proof the local edits
   survived. `tt hostrun ID [--ssh HOST] [--cd DIR] -- 'cmd' …` runs the commands, posts that format and
   prints `#id` for `location` (`at` is the capture time); it refuses to post output that looks like a
   token or key or matches your `scripts/secret-patterns.local` rules (6DCJ).

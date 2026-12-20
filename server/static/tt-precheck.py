@@ -182,7 +182,8 @@ RAW_USER = re.compile(r"/(?:Users|home)/[\w.-]+|\b[\w.-]+@[\w-]+|\bwhoami\b|사�
 SYNC_COVERS = re.compile(r"\bsync|동기화|\bpull\b|fast-forward|체크아웃|\bcheckout\b|\brebase\b|reset --hard", re.I)
 FULL_SHA = re.compile(r"^\s*([0-9a-f]{40})\s*$", re.M)
 # 리뷰 #18562 3: HEAD SHA는 HEAD를 묻는 명령의 출력이어야 한다(파일 blob SHA는 어떤 커밋으로 sync했는지가 아니다)
-HEAD_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:rev-parse (?:--verify )?HEAD\b|log -1\b[^|;]*--format=%H"
+# 리뷰 #18573 3: HEAD:파일·HEAD^{tree}는 커밋 조회가 아니다 — HEAD 바로 뒤가 공백·명령 끝이어야 한다
+HEAD_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:rev-parse (?:--verify )?HEAD(?=$|[\s;|&)])|log -1\b[^|;]*--format=%H"
                       r"|show -s\b[^|;]*--format=%H)")
 STATUS_CMD = re.compile(r"\bgit (?:-C \S+ )?status\b")
 COMPARE_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:hash-object|rev-parse \S*:\S|diff (?:--quiet|--exit-code))"
@@ -277,8 +278,8 @@ SECRET_PATTERNS = (
 def local_secret_patterns(cwd=None):
     """리뷰 #18562 1: 사용자 지정 차단 규칙 — scripts/secret-scan.sh와 같은 파일을 읽는다.
     TT_SECRET_PATTERNS_FILE(os.pathsep 구분), 실행 위치 저장소의 scripts/secret-patterns.local,
-    ~/.config/tt/secret-patterns. 한 줄에 정규식 하나, 빈 줄·# 줄 무시. [(이름, 정규식 또는 None)]
-    — 컴파일할 수 없는 규칙은 None(그 규칙이 무엇을 막는지 모르므로 게시하지 않는다)."""
+    ~/.config/tt/secret-patterns. 한 줄에 정규식 하나, 빈 줄·# 줄 무시(secret-scan.sh와 같다).
+    [(이름, 정규식 원문)] — 해석은 secret-scan.sh처럼 perl이 한다(리뷰 #18573 2)."""
     files = [f for f in os.environ.get("TT_SECRET_PATTERNS_FILE", "").split(os.pathsep) if f]
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd or None, text=True,
                          capture_output=True)
@@ -293,31 +294,65 @@ def local_secret_patterns(cwd=None):
         except OSError:
             continue
         for n, line in enumerate(rows, 1):
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            name = "사용자 규칙 %s:%d" % (os.path.basename(f), n)
-            try:
-                out.append((name, re.compile(line)))
-            except re.error:
-                out.append((name, None))
+            if line and not line.startswith("#"):
+                out.append(("사용자 규칙 %s:%d" % (os.path.basename(f), n), line))
     return out
 
 
-def secret_hits(text, local=(), identity=()):
-    """[(줄 번호, 규칙 이름)] — 값은 돌려주지 않는다. 사용자 규칙(local)은 원출력 형식이 요구하는
-    머리말의 호스트·사용자·경로 값(identity)을 가린 뒤 적용한다 — 그 밖의 일치는 모두 막는다."""
+# secret-scan.sh와 같은 판정: 줄마다 m/$re/ (perl, 규칙은 인자로). 컴파일 실패는 E, 일치는 H 줄 번호 규칙 번호.
+_PERL_SCAN = r"""
+my @src = @ARGV; @ARGV = ();
+my @re;
+for my $i (0..$#src) { my $r = eval { qr/$src[$i]/ }; if (defined $r) { push @re, $r } else { push @re, undef; print "E\t$i\n" } }
+my $n = 0;
+while (my $l = <STDIN>) { $n++; for my $i (0..$#re) { next unless defined $re[$i]; print "H\t$n\t$i\n" if $l =~ $re[$i]; } }
+"""
+
+
+def _perl_hits(text, rules):
+    """[(줄 번호, 규칙 번호)], [컴파일 실패 규칙 번호], 오류 — perl이 없으면 오류(게시 보류)."""
+    if not rules:
+        return [], [], None
+    try:
+        r = subprocess.run([os.environ.get("TT_PERL", "perl"), "-e", _PERL_SCAN, "--", *rules],
+                           input=text.encode("utf-8"), capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [], [], "perl 실행 불가(%s)" % type(e).__name__
+    if r.returncode != 0:
+        return [], [], "perl 오류(rc=%d)" % r.returncode
+    hits, bad = [], []
+    for row in r.stdout.decode().splitlines():
+        f = row.split("\t")
+        if f[0] == "H":
+            hits.append((int(f[1]), int(f[2])))
+        elif f[0] == "E":
+            bad.append(int(f[1]))
+    return hits, bad, None
+
+
+def secret_hits(text, local=(), identity=(), header_line=None):
+    """[(줄 번호, 규칙 이름)] — 값은 돌려주지 않는다. 사용자 규칙(local)은 secret-scan.sh처럼 perl로
+    판정하고, 원출력 형식이 요구하는 머리말 줄(header_line)의 호스트·사용자·경로 값만 가린다 —
+    명령·출력 속 같은 문자열은 가리지 않는다(리뷰 #18573 1)."""
+    text = str(text)
     hits = []
-    masked = str(text)
-    for v in sorted({v for v in identity if v and v != "?" and len(v) >= 2}, key=len, reverse=True):
-        masked = masked.replace(v, "<id>")
-    for n, (line, mline) in enumerate(zip(str(text).splitlines(), masked.splitlines()), 1):
+    lines = text.splitlines()
+    for n, line in enumerate(lines, 1):
         for name, pat in SECRET_PATTERNS:
             if re.search(pat, line):
                 hits.append((n, name))
-        for name, rx in local:
-            if rx is not None and rx.search(mline):
-                hits.append((n, name))
-    hits += [(0, name + "(정규식 컴파일 불가 — 무엇을 막는지 몰라 게시 보류)") for name, rx in local if rx is None]
+    if local:
+        scan = list(lines)
+        if header_line and 0 < header_line <= len(scan):
+            h = scan[header_line - 1]
+            for v in sorted({v for v in identity if v and v != "?" and len(v) >= 2}, key=len, reverse=True):
+                h = h.replace(v, "<id>")
+            scan[header_line - 1] = h
+        ph, bad, err = _perl_hits("\n".join(scan) + "\n", [src for _, src in local])
+        if err:
+            hits.append((0, "사용자 규칙 판정 불가: %s — 게시 보류" % err))
+        hits += [(n, local[i][0]) for n, i in ph]
+        hits += [(0, local[i][0] + "(perl 정규식 컴파일 불가 — 무엇을 막는지 몰라 게시 보류)") for i in bad]
     return hits
 
 
@@ -359,7 +394,7 @@ def hostrun(cmds, ssh=None, cd=None, title="", timeout=120, max_lines=200):
     lines.append(FENCE)
     body = "\n".join(lines)
     local = local_secret_patterns(cd if (cd and not ssh and os.path.isdir(cd)) else None)
-    return body, secret_hits(body, local, (host, user, cwd))
+    return body, secret_hits(body, local, (host, user, cwd), header_line=2)
 
 
 def _in_parens(text, i):
