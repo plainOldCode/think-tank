@@ -92,6 +92,11 @@ def test_host_artifacts_항목이_비면_실패(repo):
     assert rc == 1 and "host_artifacts[0]" in out and "location" in out
 
 
+# 6DCJ: 위치 코멘트는 원출력 형식이어야 한다 — 본문 형식 검사는 test_6dcj_raw_host_output.py
+RAW = ("[원출력] 호스트 worker-1 · 사용자 svc · 경로 /home/YOU/app · 수집 2026-12-12 14:57:43 KST\n```\n"
+       "$ systemctl --user is-active tt-adapter\nactive\n[exit 0]\n```")
+
+
 class _TT(BaseHTTPRequestHandler):
     comments = {"X-1": [17620], "Y-2": [17999]}
 
@@ -101,7 +106,7 @@ class _TT(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        body = json.dumps({"id": iid, "comments": [{"id": c} for c in self.comments[iid]]}).encode()
+        body = json.dumps({"id": iid, "comments": [{"id": c, "body": RAW} for c in self.comments[iid]]}).encode()
         self.send_response(200)
         self.end_headers()
         self.wfile.write(body)

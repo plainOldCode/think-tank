@@ -16,11 +16,15 @@
 - 호스트 원본(C22N): live-verified 보고가 호스트 설치·서비스 변경을 말하면
   verification.host_artifacts[{host, at, location, covers}] 필수. location이 TT 코멘트(#N)이고
   --issue·--tt가 있으면 그 카드의 코멘트인지 확인(TT에 닿지 않으면 경고).
+- 원출력 형식(6DCJ): 그 코멘트가 요약이 아니라 원출력인지 — 코드 펜스·수집 시각·호스트/사용자/경로·
+  `$ 명령` 줄(종료코드 [exit N] 권장). covers가 저장소 sync면 전체 HEAD SHA·git status·파일 대조·
+  로컬 수정 보존 근거까지. 원출력은 `--hostrun`(tt hostrun)으로 뜬다.
 """
 import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import urllib.error
@@ -156,11 +160,240 @@ def _fetch_issue(tt, issue):
 
 
 def _fetch_comments(tt, issue):
-    """(코멘트 id 집합, 실패 사유, 일시 장애 여부). 4xx는 참조가 틀린 것 — 실패, 그 밖은 경고."""
+    """({코멘트 id(문자열): (본문, 작성 시각)}, 실패 사유, 일시 장애 여부). 4xx는 참조가 틀린 것 — 실패,
+    그 밖은 경고. 6DCJ: 실서버의 코멘트 id는 문자열("18501")이다 — #N(정수)과 비교하려면 문자열로 맞춘다."""
     card, err, transient = _fetch_issue(tt, issue)
     if card is None:
         return None, err, transient
-    return {c.get("id") for c in (card.get("comments") or [])}, None, False
+    return ({str(c.get("id")): (c.get("body") or "", c.get("ts") or "") for c in (card.get("comments") or [])},
+            None, False)
+
+
+# ── 6DCJ: 원출력 형식 ─────────────────────────────────────────────────────────
+# 리뷰어가 대상 호스트에 접근할 수 없으면(access 반려 — PEFG #18242·4HYH #18496) 코멘트가 원본을
+# 대신한다. 요약 코멘트는 교차 확인이 안 되므로 원명령·출력·종료코드 형식을 요구한다.
+FENCE = "`" * 3
+RAW_FENCE = re.compile(r"^\s*`{3}", re.M)
+RAW_TS = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?!\d)")
+RAW_CMD = re.compile(r"^\s*\$ \S", re.M)
+RAW_EXIT = re.compile(r"\[(?:[\w-]+ )?exit \d+(?:/\d+)*\]|\bexit(?:_code)?[=:]\s*\d+\b|\brc=\d+\b", re.I)
+RAW_PATH = re.compile(r"(?:^|[\s(=:'\"`])(?:~/|/)[\w.-]+", re.M)    # /tmp 같은 한 단계 경로도
+RAW_USER = re.compile(r"/(?:Users|home)/[\w.-]+|\b[\w.-]+@[\w-]+|\bwhoami\b|사용자|\buser\b", re.I)
+SYNC_COVERS = re.compile(r"\bsync|동기화|\bpull\b|fast-forward|체크아웃|\bcheckout\b|\brebase\b|reset --hard", re.I)
+FULL_SHA = re.compile(r"^\s*([0-9a-f]{40})\s*$", re.M)
+# 리뷰 #18562 3: HEAD SHA는 HEAD를 묻는 명령의 출력이어야 한다(파일 blob SHA는 어떤 커밋으로 sync했는지가 아니다)
+# 리뷰 #18573 3·#18583 2: 현재 HEAD 커밋을 묻는 명령만 — HEAD:파일·HEAD^{tree}·HEAD~1, 그리고
+# log/show에 다른 revision·경로를 준 형태(git log -1 --format=%H HEAD~1)는 아니다. 명령 끝까지 고정형.
+_ONE = r"(?:-1|-n ?1|--max-count=1)"
+_FMT = r"--(?:format|pretty)=(?:format:|tformat:)?%H"
+HEAD_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:rev-parse (?:--verify )?HEAD"
+                      r"|log (?:%s %s|%s %s)(?: HEAD)?"
+                      r"|show (?:-s|--no-patch) %s(?: HEAD)?)(?=\s*(?:$|[;|&)]))" % (_ONE, _FMT, _FMT, _ONE, _FMT))
+STATUS_CMD = re.compile(r"\bgit (?:-C \S+ )?status\b")
+COMPARE_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:hash-object|rev-parse \S*:\S|diff (?:--quiet|--exit-code))"
+                         r"|\bshasum\b|\bsha256sum\b|\bmd5sum\b|\bcmp\b")
+PRESERVE_OUT = re.compile(r"^ ?[MADRCU?]{1,2} \S|working tree clean|nothing to commit", re.M)
+PRESERVE_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:diff (?:--stat )?(?:\S+ )?-- \S|stash list)")
+SYNC_NEEDS = ("전체 HEAD SHA(git rev-parse HEAD 등의 출력)", "git status 실행",
+              "대상 파일 대조(hash-object·rev-parse REV:파일·shasum·git diff --quiet 등)",
+              "로컬 수정 보존 근거(git status 출력의 ' M 파일'·working tree clean·git diff -- 파일·stash list)")
+# 리뷰 #18562 2: 종료코드는 명령마다 필수. 이 검사 이전에 남긴 원출력(PEFG #18245, 12-14)만 경고로 둔다.
+RAW_EXIT_REQUIRED_FROM = "2026-12-20"
+RAW_HINT = ("요약이 아니라 원출력을 남길 것 — `tt hostrun 카드 [--ssh 호스트] -- '명령' …`이 형식"
+            "(코드 펜스·수집 시각·호스트/사용자/경로·$ 명령·[exit N])대로 코멘트를 남기고 #id를 준다(6DCJ)")
+
+
+def _host_tokens(host):
+    return [t.lower() for t in re.findall(r"[A-Za-z0-9][\w.-]*", str(host or "")) if len(t) >= 2]
+
+
+def _cmd_blocks(body):
+    """[(명령, 출력)] — '$ ' 줄부터 다음 '$ ' 줄 또는 코드 펜스 전까지가 그 명령의 출력이다."""
+    blocks, cur = [], None
+    for line in str(body).splitlines():
+        s = line.strip()
+        if s.startswith("$ "):
+            cur = [s[2:], []]
+            blocks.append(cur)
+        elif RAW_FENCE.match(line):
+            cur = None
+        elif cur is not None:
+            cur[1].append(line)
+    return [(c, "\n".join(o)) for c, o in blocks]
+
+
+def _sync_gaps(blocks):
+    have = (any(HEAD_CMD.search(c) and FULL_SHA.search(o) for c, o in blocks),
+            any(STATUS_CMD.search(c) for c, _ in blocks),
+            any(COMPARE_CMD.search(c) for c, _ in blocks),
+            any((STATUS_CMD.search(c) and PRESERVE_OUT.search(o)) or PRESERVE_CMD.search(c) for c, o in blocks))
+    return ["sync: " + name for name, ok in zip(SYNC_NEEDS, have) if not ok]
+
+
+def raw_output_gaps(body, host="", covers="", posted_at=None):
+    """(실패 항목, 경고 항목). 실패 항목이 하나라도 있으면 요약으로 보고 빠진 것을 모두 든다.
+    종료코드는 명령마다 필수 — posted_at이 RAW_EXIT_REQUIRED_FROM 이전인 코멘트만 경고(호환)."""
+    body = str(body or "")
+    miss = []
+    if len(RAW_FENCE.findall(body)) < 2:
+        miss.append("코드 펜스(%s)" % FENCE)
+    if not RAW_TS.search(body):
+        miss.append("수집 시각(YYYY-MM-DD HH:MM:SS)")
+    low = body.lower()
+    toks = _host_tokens(host)
+    if not ((not toks or any(t in low for t in toks) or "hostname" in low)
+            and RAW_PATH.search(body) and RAW_USER.search(body)):
+        miss.append("호스트·사용자·경로 표기")
+    blocks = _cmd_blocks(body)
+    if not blocks:
+        miss.append("'$ 명령' 줄")
+    no_exit = [c for c, o in blocks if not RAW_EXIT.search(o)]
+    exit_item = None
+    if no_exit or not blocks:
+        exit_item = ("명령별 종료코드([exit N]) — 없는 명령 %d개(예: %s)" % (len(no_exit), no_exit[0][:60])
+                     if no_exit else "명령별 종료코드([exit N])")
+    legacy = bool(posted_at) and str(posted_at)[:10] < RAW_EXIT_REQUIRED_FROM
+    cov = " ".join(covers) if isinstance(covers, list) else str(covers or "")
+    if SYNC_COVERS.search(cov):
+        miss += _sync_gaps(blocks)
+    warn = []
+    if exit_item:
+        if miss or not legacy:
+            miss.append(exit_item)
+        else:
+            warn.append(exit_item + " — %s 이전 코멘트라 경고만" % RAW_EXIT_REQUIRED_FROM)
+    return miss, warn
+
+
+# tt hostrun이 게시하지 않을 비밀값 — scripts/secret-scan.sh의 토큰·키 규칙 + 흔한 자격 형식.
+# 호스트명·IP·홈 경로는 원출력의 필수 정보라 막지 않는다(TT 코멘트는 내부 기록).
+SECRET_PATTERNS = (
+    ("GitHub 토큰", r"ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|gh[ousr]_[A-Za-z0-9]{36}"),
+    ("API 키(sk-)", r"sk-[A-Za-z0-9_-]{20,}"),
+    ("프라이빗 키", r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"),
+    ("Slack 토큰", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    ("AWS 키", r"AKIA[0-9A-Z]{16}"),
+    ("Bearer 토큰", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+    ("자격 변수 값", r"(?i)\b[\w-]*(?:token|secret|passw(?:or)?d|api[_-]?key)[\w-]*[ \t]*[=:][ \t]*['\"]?"
+                 r"(?![\s'\"<$])[^\s'\"]{8,}"),
+)
+
+
+def local_secret_patterns(cwd=None):
+    """리뷰 #18562 1: 사용자 지정 차단 규칙 — scripts/secret-scan.sh와 같은 파일을 읽는다.
+    TT_SECRET_PATTERNS_FILE(os.pathsep 구분), 실행 위치 저장소의 scripts/secret-patterns.local,
+    ~/.config/tt/secret-patterns. 한 줄에 정규식 하나, 빈 줄·# 줄 무시(secret-scan.sh와 같다).
+    [(이름, 정규식 원문)] — 해석은 secret-scan.sh처럼 perl이 한다(리뷰 #18573 2)."""
+    files = [f for f in os.environ.get("TT_SECRET_PATTERNS_FILE", "").split(os.pathsep) if f]
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd or None, text=True,
+                         capture_output=True)
+    if top.returncode == 0 and top.stdout.strip():
+        files.append(os.path.join(top.stdout.strip(), "scripts", "secret-patterns.local"))
+    files.append(os.path.expanduser("~/.config/tt/secret-patterns"))
+    out = []
+    for f in files:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                rows = fh.read().splitlines()
+        except OSError:
+            continue
+        for n, line in enumerate(rows, 1):
+            if line and not line.startswith("#"):
+                out.append(("사용자 규칙 %s:%d" % (os.path.basename(f), n), line))
+    return out
+
+
+# secret-scan.sh와 같은 판정: 줄마다 m/$re/ (perl, 규칙은 인자로). 컴파일 실패는 E, 일치는 H 줄 번호 규칙 번호.
+_PERL_SCAN = r"""
+my @src = @ARGV; @ARGV = ();
+my @re;
+for my $i (0..$#src) { my $r = eval { qr/$src[$i]/ }; if (defined $r) { push @re, $r } else { push @re, undef; print "E\t$i\n" } }
+my $n = 0;
+while (my $l = <STDIN>) { $n++; for my $i (0..$#re) { next unless defined $re[$i]; print "H\t$n\t$i\n" if $l =~ $re[$i]; } }
+"""
+
+
+def _perl_hits(text, rules):
+    """[(줄 번호, 규칙 번호)], [컴파일 실패 규칙 번호], 오류 — perl이 없으면 오류(게시 보류)."""
+    if not rules:
+        return [], [], None
+    try:
+        r = subprocess.run([os.environ.get("TT_PERL", "perl"), "-e", _PERL_SCAN, "--", *rules],
+                           input=text.encode("utf-8"), capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [], [], "perl 실행 불가(%s)" % type(e).__name__
+    if r.returncode != 0:
+        return [], [], "perl 오류(rc=%d)" % r.returncode
+    hits, bad = [], []
+    for row in r.stdout.decode().splitlines():
+        f = row.split("\t")
+        if f[0] == "H":
+            hits.append((int(f[1]), int(f[2])))
+        elif f[0] == "E":
+            bad.append(int(f[1]))
+    return hits, bad, None
+
+
+def secret_hits(text, local=()):
+    """[(줄 번호, 규칙 이름)] — 값은 돌려주지 않는다. 사용자 규칙(local)은 secret-scan.sh처럼 perl로
+    본문 전체(머리말 포함)를 줄마다 판정한다. 리뷰 #18573·#18583: 머리말 값 가림 예외가 두 번 구멍이
+    됐다(본문 전체 가림, 여러 줄 제목으로 머리말 위치 이동) — 예외를 없애 secret-scan과 같은 판정으로 둔다."""
+    text = str(text)
+    hits = []
+    lines = text.splitlines()
+    for n, line in enumerate(lines, 1):
+        for name, pat in SECRET_PATTERNS:
+            if re.search(pat, line):
+                hits.append((n, name))
+    if local:
+        ph, bad, err = _perl_hits("\n".join(lines) + "\n", [src for _, src in local])
+        if err:
+            hits.append((0, "사용자 규칙 판정 불가: %s — 게시 보류" % err))
+        hits += [(n, local[i][0]) for n, i in ph]
+        hits += [(0, local[i][0] + "(perl 정규식 컴파일 불가 — 무엇을 막는지 몰라 게시 보류)") for i in bad]
+    return hits
+
+
+def _run_capture(argv, timeout):
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           timeout=timeout)
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as e:
+        return 124, (e.stdout or b"").decode("utf-8", "replace") + "\n(시간 초과 %ds)" % timeout
+    except OSError as e:
+        return 127, "실행 불가: %s" % e
+
+
+def hostrun(cmds, ssh=None, cd=None, title="", timeout=120, max_lines=200):
+    """명령을 차례로 실행해 원출력 형식 본문을 만든다(raw_output_gaps를 통과하는 형식). (본문, 비밀값 적중)."""
+    def wrap(c):
+        c = ("cd %s && " % shlex.quote(cd) if cd else "") + c
+        inner = ["bash", "-c", c]
+        if not ssh:
+            return inner
+        return ["ssh", "-o", "BatchMode=yes", ssh, " ".join(shlex.quote(x) for x in inner)]
+    _, head = _run_capture(wrap('printf "%s|%s|%s|%s\\n" "$(date "+%Y-%m-%d %H:%M:%S %Z")" '
+                                '"$(hostname -s)" "$(whoami)" "$(pwd)"'), 30)
+    parts = ((head.strip().splitlines() or [""])[-1]).split("|")
+    when, host, user, cwd = (parts + ["?"] * 4)[:4]
+    title = " ".join(str(title or "").split())          # 리뷰 #18583: 제목은 한 줄 — 머리말 위치 고정
+    lines = ["[원출력] " + (title or "호스트 실측"),
+             "호스트 %s · 사용자 %s · 경로 %s · 수집 %s%s"
+             % (host, user, cwd, when, (" · ssh %s" % ssh) if ssh else ""),
+             "", FENCE]
+    for c in cmds:
+        rc, out = _run_capture(wrap(c), timeout)
+        ol = out.replace(FENCE, "'''").rstrip("\n").splitlines()
+        if len(ol) > max_lines:
+            ol = ol[:max_lines] + ["…(%d줄 생략)" % (len(ol) - max_lines)]
+        lines.append("$ " + c.replace(FENCE, "'''"))   # 명령 줄의 펜스도 블록을 닫지 않게
+        lines += ol
+        lines.append("[exit %d]" % rc)
+    lines.append(FENCE)
+    body = "\n".join(lines)
+    local = local_secret_patterns(cd if (cd and not ssh and os.path.isdir(cd)) else None)
+    return body, secret_hits(body, local)
 
 
 def _in_parens(text, i):
@@ -288,7 +521,18 @@ def check_host_artifacts(rep, issue=None, tt=None):
         loc = str(a["location"]).strip()
         m, u = TT_COMMENT.match(loc), TT_URL.match(loc)
         if not (m or u):
-            continue                                 # TT 밖 위치 — 형식만
+            at = str(a["at"]).strip()
+            if TT_COMMENT.match(at) or TT_URL.match(at):
+                # 6DCJ: at(원본 시각)에 코멘트를, location에 호스트 경로를 적은 보고 — 위치·형식 검사를 피해 갔다
+                warns.append("host_artifacts[%d]: at=%s는 코멘트 위치로 보인다 — at는 원본을 뜬 시각, location에 "
+                             "코멘트(#N)를 적을 것. 그 코멘트로 검사한다" % (i, at))
+                loc = at
+                m, u = TT_COMMENT.match(loc), TT_URL.match(loc)
+            else:
+                if ver.get("verification_level") == "live-verified":
+                    warns.append("host_artifacts[%d]: 위치 %s는 TT 코멘트가 아니라 원출력 형식을 확인하지 못한다 — "
+                                 "리뷰어가 그 위치에 접근할 수 없다면 %s" % (i, loc, RAW_HINT))
+                continue                             # TT 밖 위치 — 형식만
         cid = int(m.group(1) if m else u.group(3))
         card = u.group(2) if u else issue
         if u:
@@ -313,9 +557,18 @@ def check_host_artifacts(rep, issue=None, tt=None):
                 fails.append("host_artifacts[%d]: 카드 %s 조회 실패(%s) — 위치 %s를 확인할 수 없다"
                              % (i, card, err, loc))
             continue
-        if cid not in ids:
+        if str(cid) not in ids:
             fails.append("host_artifacts[%d]: 위치 %s(코멘트 %d)가 카드 %s에 없다 — 같은 카드에 원본을 남길 것"
                          % (i, loc, cid, card))
+            continue
+        cbody, cts = ids[str(cid)]
+        miss, w = raw_output_gaps(cbody, a.get("host"), a.get("covers"), cts)
+        if miss:
+            fails.append("host_artifacts[%d]: 위치 %s는 원출력이 아니다 — 빠진 것: %s. %s"
+                         % (i, loc, ", ".join(miss), RAW_HINT))
+        elif w:
+            warns.append("host_artifacts[%d]: 위치 %s에 %s 없음 — 실행 결과를 판정하려면 남길 것"
+                         % (i, loc, ", ".join(w)))
     return fails, warns
 
 
@@ -411,7 +664,27 @@ def main(argv=None):
     ap.add_argument("--base", help="보고 밖에서 준 PR base 이름(tt submit --base)")
     ap.add_argument("--issue", help="제출 카드 ID — host_artifacts의 TT 코멘트 위치 확인(C22N)")
     ap.add_argument("--tt", default=os.environ.get("TT_URL"), help="TT 서버 URL(위치 확인용)")
+    ap.add_argument("--hostrun", action="store_true",
+                    help="(6DCJ) 이어지는 명령을 실행해 원출력 형식 본문을 stdout에 — 비밀값이 보이면 exit 3")
+    ap.add_argument("--ssh", help="--hostrun: 이 호스트에서 ssh -o BatchMode=yes로 실행")
+    ap.add_argument("--cd", help="--hostrun: 명령 실행 디렉터리")
+    ap.add_argument("--title", default="", help="--hostrun: 첫 줄 제목")
+    ap.add_argument("--timeout", type=int, default=120, help="--hostrun: 명령당 초")
+    ap.add_argument("cmds", nargs="*", help="--hostrun: 실행할 명령(각각 bash -c)")
     a = ap.parse_args(argv)
+    if a.hostrun:
+        if not a.cmds:
+            ap.error("--hostrun -- '명령' … 필요")
+        body, hits = hostrun(a.cmds, a.ssh, a.cd, a.title, a.timeout)
+        if hits:
+            for n, name in hits:
+                print("hostrun: 비밀값 의심(%s) — 본문 %d번째 줄. 게시하지 않는다: 명령에서 값을 걸러 다시 실행"
+                      % (name, n), file=sys.stderr)
+            return 3
+        print(body)
+        return 0
+    if a.cmds:
+        ap.error("명령 인자는 --hostrun에서만")
     if a.acceptance is not None:
         for n, ctx in ops_acceptance_items(a.acceptance):
             print("완료 기준 경고: %s) …%s… — 병합 뒤 운영 단계. %s" % (n or "?", ctx, OPS_HINT))
