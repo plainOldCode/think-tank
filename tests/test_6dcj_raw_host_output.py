@@ -206,7 +206,7 @@ def test_hostrun_출력의_펜스는_깨지지_않게_바꾼다():
 
 
 @pytest.mark.parametrize("leak", [
-    "GH_TOKEN=ghp_" + "a" * 36, "api_key: sk-" + "b" * 24, "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "GH_TOKEN=ghp_" + "a" * 36, "api_key: sk-" + "b" * 24, "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
     "password=hunter2hunter2"])
 def test_hostrun은_비밀값이_보이면_본문을_내지_않는다(leak):
     rc, out, err = _hostrun("echo '%s'" % leak)
