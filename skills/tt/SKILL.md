@@ -133,7 +133,9 @@ The legacy adapter's limitations are documented in
   survived. `tt hostrun ID [--ssh HOST] [--cd DIR] -- 'cmd' …` runs the commands, posts that format and
   prints `#id` for `location` (`at` is the capture time); it refuses to post output that looks like a
   token or key or matches your `scripts/secret-patterns.local` rules anywhere in the body, header included —
-  run it outside a repo whose rules list your host or user names (6DCJ).
+  run it outside a repo whose rules list your host or user names (6DCJ). Output lines that start with `$ `,
+  carry an exit-code mark or start with `\` are posted with a leading `\`, so they are never read as
+  commands or exit codes (7D0T); strip one leading `\` to get the original line.
 - Approval merges and closes the card, so an acceptance item that can only happen after the merge
   (restart a service, edit a plist, check a production log, deploy then verify) can never be met by
   a unit-level report. Either do it in this round and report `live-verified` with host artifacts,

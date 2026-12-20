@@ -179,6 +179,29 @@ RAW_CMD = re.compile(r"^\s*\$ \S", re.M)
 RAW_EXIT = re.compile(r"\[(?:[\w-]+ )?exit \d+(?:/\d+)*\]|\bexit(?:_code)?[=:]\s*\d+\b|\brc=\d+\b", re.I)
 RAW_PATH = re.compile(r"(?:^|[\s(=:'\"`])(?:~/|/)[\w.-]+", re.M)    # /tmp 같은 한 단계 경로도
 RAW_USER = re.compile(r"/(?:Users|home)/[\w.-]+|\b[\w.-]+@[\w-]+|\bwhoami\b|사용자|\buser\b", re.I)
+# 7D0T: 출력 이스케이프 — 출력 줄이 '$ 명령' 줄이나 종료코드로 읽히지 않게 hostrun이 줄 앞에 OUT_ESC를
+# 붙인다. 검사기는 OUT_ESC로 시작하는 줄을 출력으로만 읽고 종료코드 판정에서 뺀다(같은 규칙을 한 곳에).
+# 되돌리기: OUT_ESC로 시작하는 줄의 첫 글자 하나를 지운다(OUT_ESC로 시작하던 원래 줄도 이스케이프되므로 가역).
+OUT_ESC = "\\"
+
+
+def escape_out_line(line):
+    s = line.lstrip()
+    if s.startswith("$ ") or s == "$" or line.startswith(OUT_ESC) or RAW_EXIT.search(line):
+        return OUT_ESC + line
+    return line
+
+
+def unescape_out_line(line):
+    return line[len(OUT_ESC):] if line.startswith(OUT_ESC) else line
+
+
+def block_exits(out):
+    """블록 출력에서 종료코드로 인정하는 표기 — 이스케이프된(OUT_ESC로 시작하는) 줄은 빼고 찾는다."""
+    return [m.group(0) for line in str(out).splitlines() if not line.startswith(OUT_ESC)
+            for m in RAW_EXIT.finditer(line)]
+
+
 SYNC_COVERS = re.compile(r"\bsync|동기화|\bpull\b|fast-forward|체크아웃|\bcheckout\b|\brebase\b|reset --hard", re.I)
 FULL_SHA = re.compile(r"^\s*([0-9a-f]{40})\s*$", re.M)
 # 리뷰 #18562 3: HEAD SHA는 HEAD를 묻는 명령의 출력이어야 한다(파일 blob SHA는 어떤 커밋으로 sync했는지가 아니다)
@@ -212,7 +235,7 @@ def _cmd_blocks(body):
     blocks, cur = [], None
     for line in str(body).splitlines():
         s = line.strip()
-        if s.startswith("$ "):
+        if s.startswith("$ ") and not line.startswith(OUT_ESC):
             cur = [s[2:], []]
             blocks.append(cur)
         elif RAW_FENCE.match(line):
@@ -247,7 +270,7 @@ def raw_output_gaps(body, host="", covers="", posted_at=None):
     blocks = _cmd_blocks(body)
     if not blocks:
         miss.append("'$ 명령' 줄")
-    no_exit = [c for c, o in blocks if not RAW_EXIT.search(o)]
+    no_exit = [c for c, o in blocks if not block_exits(o)]
     exit_item = None
     if no_exit or not blocks:
         exit_item = ("명령별 종료코드([exit N]) — 없는 명령 %d개(예: %s)" % (len(no_exit), no_exit[0][:60])
@@ -384,7 +407,7 @@ def hostrun(cmds, ssh=None, cd=None, title="", timeout=120, max_lines=200):
              "", FENCE]
     for c in cmds:
         rc, out = _run_capture(wrap(c), timeout)
-        ol = out.replace(FENCE, "'''").rstrip("\n").splitlines()
+        ol = [escape_out_line(x) for x in out.replace(FENCE, "'''").rstrip("\n").splitlines()]
         if len(ol) > max_lines:
             ol = ol[:max_lines] + ["…(%d줄 생략)" % (len(ol) - max_lines)]
         lines.append("$ " + c.replace(FENCE, "'''"))   # 명령 줄의 펜스도 블록을 닫지 않게
@@ -393,7 +416,11 @@ def hostrun(cmds, ssh=None, cd=None, title="", timeout=120, max_lines=200):
     lines.append(FENCE)
     body = "\n".join(lines)
     local = local_secret_patterns(cd if (cd and not ssh and os.path.isdir(cd)) else None)
-    return body, secret_hits(body, local)
+    # 7D0T: 게시 본문 그대로와, 이스케이프를 되돌린 원래 출력 모두에 판정한다 — 줄머리 고정 규칙(^…)이
+    # 이스케이프 접두 때문에 빠지지 않게. 줄 번호는 1:1이라 같다.
+    raw = "\n".join(unescape_out_line(x) for x in body.splitlines())
+    hits = secret_hits(body, local)
+    return body, hits + [h for h in secret_hits(raw, local) if h not in hits]
 
 
 def _in_parens(text, i):
