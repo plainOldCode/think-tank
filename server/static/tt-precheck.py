@@ -182,9 +182,13 @@ RAW_USER = re.compile(r"/(?:Users|home)/[\w.-]+|\b[\w.-]+@[\w-]+|\bwhoami\b|사�
 SYNC_COVERS = re.compile(r"\bsync|동기화|\bpull\b|fast-forward|체크아웃|\bcheckout\b|\brebase\b|reset --hard", re.I)
 FULL_SHA = re.compile(r"^\s*([0-9a-f]{40})\s*$", re.M)
 # 리뷰 #18562 3: HEAD SHA는 HEAD를 묻는 명령의 출력이어야 한다(파일 blob SHA는 어떤 커밋으로 sync했는지가 아니다)
-# 리뷰 #18573 3: HEAD:파일·HEAD^{tree}는 커밋 조회가 아니다 — HEAD 바로 뒤가 공백·명령 끝이어야 한다
-HEAD_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:rev-parse (?:--verify )?HEAD(?=$|[\s;|&)])|log -1\b[^|;]*--format=%H"
-                      r"|show -s\b[^|;]*--format=%H)")
+# 리뷰 #18573 3·#18583 2: 현재 HEAD 커밋을 묻는 명령만 — HEAD:파일·HEAD^{tree}·HEAD~1, 그리고
+# log/show에 다른 revision·경로를 준 형태(git log -1 --format=%H HEAD~1)는 아니다. 명령 끝까지 고정형.
+_ONE = r"(?:-1|-n ?1|--max-count=1)"
+_FMT = r"--(?:format|pretty)=(?:format:|tformat:)?%H"
+HEAD_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:rev-parse (?:--verify )?HEAD"
+                      r"|log (?:%s %s|%s %s)(?: HEAD)?"
+                      r"|show (?:-s|--no-patch) %s(?: HEAD)?)(?=\s*(?:$|[;|&)]))" % (_ONE, _FMT, _FMT, _ONE, _FMT))
 STATUS_CMD = re.compile(r"\bgit (?:-C \S+ )?status\b")
 COMPARE_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:hash-object|rev-parse \S*:\S|diff (?:--quiet|--exit-code))"
                          r"|\bshasum\b|\bsha256sum\b|\bmd5sum\b|\bcmp\b")
@@ -330,10 +334,10 @@ def _perl_hits(text, rules):
     return hits, bad, None
 
 
-def secret_hits(text, local=(), identity=(), header_line=None):
+def secret_hits(text, local=()):
     """[(줄 번호, 규칙 이름)] — 값은 돌려주지 않는다. 사용자 규칙(local)은 secret-scan.sh처럼 perl로
-    판정하고, 원출력 형식이 요구하는 머리말 줄(header_line)의 호스트·사용자·경로 값만 가린다 —
-    명령·출력 속 같은 문자열은 가리지 않는다(리뷰 #18573 1)."""
+    본문 전체(머리말 포함)를 줄마다 판정한다. 리뷰 #18573·#18583: 머리말 값 가림 예외가 두 번 구멍이
+    됐다(본문 전체 가림, 여러 줄 제목으로 머리말 위치 이동) — 예외를 없애 secret-scan과 같은 판정으로 둔다."""
     text = str(text)
     hits = []
     lines = text.splitlines()
@@ -342,13 +346,7 @@ def secret_hits(text, local=(), identity=(), header_line=None):
             if re.search(pat, line):
                 hits.append((n, name))
     if local:
-        scan = list(lines)
-        if header_line and 0 < header_line <= len(scan):
-            h = scan[header_line - 1]
-            for v in sorted({v for v in identity if v and v != "?" and len(v) >= 2}, key=len, reverse=True):
-                h = h.replace(v, "<id>")
-            scan[header_line - 1] = h
-        ph, bad, err = _perl_hits("\n".join(scan) + "\n", [src for _, src in local])
+        ph, bad, err = _perl_hits("\n".join(lines) + "\n", [src for _, src in local])
         if err:
             hits.append((0, "사용자 규칙 판정 불가: %s — 게시 보류" % err))
         hits += [(n, local[i][0]) for n, i in ph]
@@ -379,6 +377,7 @@ def hostrun(cmds, ssh=None, cd=None, title="", timeout=120, max_lines=200):
                                 '"$(hostname -s)" "$(whoami)" "$(pwd)"'), 30)
     parts = ((head.strip().splitlines() or [""])[-1]).split("|")
     when, host, user, cwd = (parts + ["?"] * 4)[:4]
+    title = " ".join(str(title or "").split())          # 리뷰 #18583: 제목은 한 줄 — 머리말 위치 고정
     lines = ["[원출력] " + (title or "호스트 실측"),
              "호스트 %s · 사용자 %s · 경로 %s · 수집 %s%s"
              % (host, user, cwd, when, (" · ssh %s" % ssh) if ssh else ""),
@@ -394,7 +393,7 @@ def hostrun(cmds, ssh=None, cd=None, title="", timeout=120, max_lines=200):
     lines.append(FENCE)
     body = "\n".join(lines)
     local = local_secret_patterns(cd if (cd and not ssh and os.path.isdir(cd)) else None)
-    return body, secret_hits(body, local, (host, user, cwd), header_line=2)
+    return body, secret_hits(body, local)
 
 
 def _in_parens(text, i):

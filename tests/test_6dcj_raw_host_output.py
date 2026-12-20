@@ -335,14 +335,15 @@ def test_hostrun_cd_저장소의_규칙과_환경변수_규칙도_읽는다(tmp_
     assert rc == 3 and "사용자 규칙 pats:1" in err and out == ""
 
 
-def test_사용자_규칙은_머리말의_호스트·사용자·경로_값만_가린다(tmp_path):
+def test_18583_사용자_규칙은_머리말을_포함한_본문_전체에_적용된다(tmp_path):
+    # premise 재검토(369Y): 머리말 값 가림 예외가 두 번 구멍이 됐다 — 예외 없이 secret-scan과 같은 판정
     import getpass
     pf = tmp_path / "pats"
     pf.write_text("\\b%s\\b\nhost-zz-ident\n" % getpass.getuser())
     env = {**os.environ, "TT_SECRET_PATTERNS_FILE": str(pf)}
-    rc, out, err = _hostrun("echo hi", env=env)                 # 머리말의 사용자 이름은 형식상 필수
-    assert rc == 0, err
-    rc, out, err = _hostrun("echo host-zz-ident", env=env)      # 그 밖의 일치는 막는다
+    rc, out, err = _hostrun("echo hi", env=env)                 # 머리말의 사용자 이름도 규칙에 걸린다
+    assert rc == 3 and "pats:1" in err and out == "", err
+    rc, out, err = _hostrun("echo host-zz-ident", env=env)
     assert rc == 3 and "pats:2" in err
 
 
@@ -355,21 +356,78 @@ def test_컴파일할_수_없는_사용자_규칙이면_게시하지_않는다(t
 
 # ── 리뷰 #18573 ────────────────────────────────────────────────────────────────
 
-def test_18573_가림은_머리말_줄에만_명령_출력의_같은_문자열은_가리지_않는다(tmp_path):
+def _fake_host(tmp_path, name="REVIEWNODE"):
     fake = tmp_path / "bin"
-    fake.mkdir()
-    (fake / "hostname").write_text("#!/bin/sh\necho REVIEWNODE\n")
+    fake.mkdir(exist_ok=True)
+    (fake / "hostname").write_text("#!/bin/sh\necho %s\n" % name)
     (fake / "hostname").chmod(0o755)
+    return {**os.environ, "PATH": "%s:%s" % (fake, os.environ["PATH"])}
+
+
+def test_18573_출력과_머리말의_식별자_포함_차단값을_막는다(tmp_path):
+    env = _fake_host(tmp_path)
     (tmp_path / "artifact.txt").write_text("REVIEW_DUMMY_REVIEWNODE_" + "Q" * 12 + "\n")
     pf = tmp_path / "pats"
     pf.write_text("REVIEW_DUMMY_REVIEWNODE_[A-Z]{12}\n\\bREVIEWNODE\\b\n")
-    env = {**os.environ, "PATH": "%s:%s" % (fake, os.environ["PATH"]), "TT_SECRET_PATTERNS_FILE": str(pf)}
-    rc, out, err = _hostrun("echo hi", env=env, cwd=str(tmp_path))
-    assert rc == 0 and "호스트 REVIEWNODE" in out, err            # 머리말의 호스트 값은 형식상 필수
+    env["TT_SECRET_PATTERNS_FILE"] = str(pf)
     rc, out, err = _hostrun("cat artifact.txt", env=env, cwd=str(tmp_path))
     assert rc == 3 and "pats:1" in err and out == "", (out, err)
-    rc, out, err = _hostrun("echo REVIEWNODE", env=env, cwd=str(tmp_path))   # 출력 속 식별자도 막는다
+    rc, out, err = _hostrun("echo hi", env=env, cwd=str(tmp_path))       # 머리말의 호스트명도 예외 없음
     assert rc == 3 and "pats:2" in err, err
+    pf.write_text("REVIEW_DUMMY_REVIEWNODE_[A-Z]{12}\n")
+    rc, out, err = _hostrun("echo hi", env=env, cwd=str(tmp_path))       # 걸리지 않으면 게시
+    assert rc == 0 and "호스트 REVIEWNODE" in out, err
+
+
+def test_18583_여러_줄_제목의_차단값도_POST하지_않는다(tt_url, tmp_path):
+    env = _fake_host(tmp_path)
+    (tmp_path / "pats").write_text("REVIEW_DUMMY_REVIEWNODE_[A-Z]{12}\n")
+    env.update(TT_URL=tt_url, TT_AGENT="w-1", TT_PRECHECK_SCRIPT=str(PRECHECK),
+               TT_SECRET_PATTERNS_FILE=str(tmp_path / "pats"))
+    title = "diagnostic\nREVIEW_DUMMY_REVIEWNODE_" + "Q" * 12
+    r = subprocess.run(["bash", CLI, "hostrun", "R-1", "--title", title, "--", "echo hi"], text=True,
+                       capture_output=True, env=env, cwd=str(tmp_path), timeout=60)
+    assert r.returncode == 3 and _TT.posts == [], (r.stdout, r.stderr)
+
+
+def test_18583_제목의_줄바꿈은_한_줄로_접는다(tmp_path):
+    r = subprocess.run([sys.executable, "-I", str(PRECHECK), "--hostrun", "--title", "a\nb\tc", "--", "true"],
+                       text=True, capture_output=True, cwd=str(tmp_path), timeout=60)
+    assert r.returncode == 0 and r.stdout.splitlines()[0] == "[원출력] a b c"
+    assert r.stdout.splitlines()[1].startswith("호스트 ")
+
+
+def _scan_body(tmp_path, body, rules):
+    """secret-scan.sh가 같은 본문을 막는지 — 임시 저장소에 본문을 커밋하고 사용자 규칙으로 스캔."""
+    r = tmp_path / "scanrepo"
+    (r / "scripts").mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(r)], check=True)
+    (r / "scripts" / "secret-patterns.local").write_text("".join(x + "\n" for x in rules))
+    (r / "body.txt").write_text(body + "\n")
+    subprocess.run(["git", "-C", str(r), "add", "body.txt"], check=True)
+    return subprocess.run(["bash", str(ROOT / "scripts" / "secret-scan.sh"), str(r)], text=True,
+                          capture_output=True).returncode == 1
+
+
+@pytest.mark.parametrize("site", ["output", "command", "title", "hostname"])
+def test_18583_구조_체크_hostrun은_secret_scan이_막을_본문을_내지_않는다(tmp_path, site):
+    # 369Y security 3회 → 계약 체크: 값이 어느 구역(출력·명령·제목·머리말)에 있든
+    # secret-scan.sh가 막을 본문이면 hostrun도 막는다(사용자 규칙 판정의 동치)
+    val = "REVIEW_DUMMY_REVIEWNODE_" + "Q" * 12
+    rules = ["REVIEW_DUMMY_REVIEWNODE_[A-Z]{12}"]
+    env = _fake_host(tmp_path, val if site == "hostname" else "plainnode")
+    (tmp_path / "pats").write_text(rules[0] + "\n")
+    env["TT_SECRET_PATTERNS_FILE"] = str(tmp_path / "pats")
+    cmd = {"output": "echo %s" % val, "command": "true # %s" % val}.get(site, "true")
+    title = "t\n" + val if site == "title" else "t"
+    probe = subprocess.run([sys.executable, "-I", str(PRECHECK), "--hostrun", "--title", title, "--", cmd],
+                           text=True, capture_output=True, cwd=str(tmp_path), timeout=60,
+                           env={k: v for k, v in env.items() if k != "TT_SECRET_PATTERNS_FILE"})
+    assert probe.returncode == 0                                  # 규칙 없이 만든 본문
+    assert _scan_body(tmp_path, probe.stdout, rules)              # secret-scan은 이 본문을 막는다
+    r = subprocess.run([sys.executable, "-I", str(PRECHECK), "--hostrun", "--title", title, "--", cmd],
+                       text=True, capture_output=True, cwd=str(tmp_path), timeout=60, env=env)
+    assert r.returncode == 3 and r.stdout == "", (site, r.stdout, r.stderr)
 
 
 def test_18573_tt_hostrun도_식별자_포함_차단값이면_POST하지_않는다(tt_url, tmp_path):
@@ -422,6 +480,9 @@ def test_18573_perl이_없으면_사용자_규칙이_있을_때_게시하지_않
     ("git rev-parse HEAD:artifact.txt", False), ("git rev-parse HEAD^{tree}", False),
     ("git rev-parse HEAD~1", False), ("git rev-parse HEAD", True), ("git rev-parse --verify HEAD", True),
     ("git -C /srv/app rev-parse HEAD", True), ("git log -1 --format=%H", True),
+    ("git log -1 --format=%H HEAD", True), ("git show -s --format=%H", True), ("git show -s --format=%H HEAD", True),
+    ("git log -1 --format=%H HEAD~1", False), ("git show -s --format=%H HEAD~1", False),   # 리뷰 #18583
+    ("git log -1 --format=%H main", False), ("git log -1 --format=%H -- artifact.txt", False),
 ])
 def test_18573_HEAD_조회만_HEAD_SHA로_인정한다(repo, tt_url, cmd, ok):
     body = "\n".join(["host-a 사용자 svc /Users/YOU/app 2026-12-20 16:30:00 KST", F,

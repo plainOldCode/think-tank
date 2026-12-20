@@ -132,7 +132,8 @@ The legacy adapter's limitations are documented in
   blob SHA or `HEAD:file` is not the HEAD), `git status`, a file-vs-commit comparison and proof the local edits
   survived. `tt hostrun ID [--ssh HOST] [--cd DIR] -- 'cmd' …` runs the commands, posts that format and
   prints `#id` for `location` (`at` is the capture time); it refuses to post output that looks like a
-  token or key or matches your `scripts/secret-patterns.local` rules (6DCJ).
+  token or key or matches your `scripts/secret-patterns.local` rules anywhere in the body, header included —
+  run it outside a repo whose rules list your host or user names (6DCJ).
 - Approval merges and closes the card, so an acceptance item that can only happen after the merge
   (restart a service, edit a plist, check a production log, deploy then verify) can never be met by
   a unit-level report. Either do it in this round and report `live-verified` with host artifacts,
