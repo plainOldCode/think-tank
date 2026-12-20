@@ -14,6 +14,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -81,9 +82,9 @@ class _TT(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def tt_url():
-    _TT.cards = {"R-1": [{"id": "18245", "author": "w", "body": PEFG_LIKE},
-                         {"id": "18501", "author": "w", "body": SYNC_LIKE},
-                         {"id": "18490", "author": "w", "body": SUMMARY}]}
+    _TT.cards = {"R-1": [{"id": "18245", "author": "w", "body": PEFG_LIKE, "ts": "2026-12-14T09:55:00+0900"},
+                         {"id": "18501", "author": "w", "body": SYNC_LIKE, "ts": "2026-12-19T11:49:30+0900"},
+                         {"id": "18490", "author": "w", "body": SUMMARY, "ts": "2026-12-19T11:42:30+0900"}]}
     _TT.posts = []
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _TT)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -114,9 +115,32 @@ def test_요약_코멘트를_가리키면_실패하고_빠진_항목을_나열�
 
 
 def test_PEFG_구조_원출력은_통과하고_종료코드_없음만_경고(repo, tt_url):
+    # 이 검사 이전(12-14)에 남긴 원출력만 호환 — 종료코드 누락은 경고
     rc, out = _pc(repo, _rep(repo, "#18245"), tt_url)
     assert rc == 0, out
     assert "종료코드" in out and "경고" in out
+
+
+def _add(cid, body, ts="2026-12-20T16:00:00+0900"):
+    _TT.cards["R-1"].append({"id": cid, "author": "w", "body": body, "ts": ts})
+
+
+def test_18562_새_원출력은_종료코드가_없으면_실패(repo, tt_url):
+    _add("18610", PEFG_LIKE)                                    # 같은 본문이라도 새 코멘트면 실패
+    rc, out = _pc(repo, _rep(repo, "#18610"), tt_url)
+    assert rc == 1 and "종료코드" in out, out
+    minimal = "\n".join(["host-a 사용자 svc /Users/YOU/app 2026-12-20 16:00:00 KST", F, "$ true", F])
+    _add("18611", minimal)                                      # 리뷰 재현: 시각·호스트·펜스·'$ true'만
+    rc, out = _pc(repo, _rep(repo, "#18611"), tt_url)
+    assert rc == 1 and "종료코드" in out, out
+
+
+def test_18562_종료코드는_명령마다_있어야_한다(repo, tt_url):
+    body = SYNC_LIKE.replace("$ git status --short\n M server/probe/cards.py\n[exit 0]",
+                             "$ git status --short\n M server/probe/cards.py")
+    _add("18612", body)
+    rc, out = _pc(repo, _rep(repo, "#18612"), tt_url)
+    assert rc == 1 and "없는 명령 1개" in out and "git status --short" in out, out
 
 
 def test_4HYH_구조_원출력은_sync_covers까지_통과(repo, tt_url):
@@ -150,9 +174,24 @@ def test_sync_covers는_최소_항목이_빠지면_실패(repo, tt_url, drop, it
                                                                     "$ git log --oneline -1")
     else:
         body = body.replace(drop, "$ true" if drop.startswith("$") else "(생략)")
-    _TT.cards["R-1"].append({"id": "18600", "author": "w", "body": body})
+    _add("18600", body)
     rc, out = _pc(repo, _rep(repo, "#18600", covers=["sync db401ee→e6541a9"]), tt_url)
     assert rc == 1 and item in out, out
+
+
+def test_18562_파일_blob_SHA만으로는_HEAD_SHA가_아니다(repo, tt_url):
+    blob = "a" * 40
+    body = "\n".join(["host-a 사용자 svc /Users/YOU/app 2026-12-20 16:00:00 KST", F,
+                      "$ git status --short", " M app.py", "[exit 0]",
+                      "$ git hash-object app.py", blob, "[exit 0]",
+                      "$ git diff -- app.py", "+x", "[exit 0]", F])
+    _add("18613", body)
+    rc, out = _pc(repo, _rep(repo, "#18613", covers=["저장소 sync"]), tt_url)
+    assert rc == 1 and "전체 HEAD SHA" in out, out
+    _add("18614", body.replace("$ git status --short", "$ git rev-parse HEAD\n%s\n[exit 0]\n$ git status --short"
+                               % SHA))
+    rc, out = _pc(repo, _rep(repo, "#18614", covers=["저장소 sync"]), tt_url)
+    assert rc == 0, out
 
 
 def test_sync가_아닌_covers엔_sync_항목을_요구하지_않는다(repo, tt_url):
@@ -177,9 +216,9 @@ def test_TT_밖_위치의_live_보고는_원출력_권장_경고(repo, tt_url):
 
 # ── 3) 수집: --hostrun · tt hostrun ─────────────────────────────────────────────
 
-def _hostrun(*cmds, env=None):
+def _hostrun(*cmds, env=None, cwd=None):
     r = subprocess.run([sys.executable, "-I", str(PRECHECK), "--hostrun", "--title", "t", "--", *cmds],
-                       text=True, capture_output=True, env=env, timeout=60)
+                       text=True, capture_output=True, env=env, timeout=60, cwd=cwd or tempfile.gettempdir())
     return r.returncode, r.stdout, r.stderr
 
 
@@ -232,9 +271,10 @@ def test_hostrun_ssh는_원격에서_실행한다(tmp_path):
     assert set((tmp_path / "hosts").read_text().split()) == {"host-z"}
 
 
-def _cli(tt_url, *args):
+def _cli(tt_url, *args, cwd=None):
     env = {**os.environ, "TT_URL": tt_url, "TT_AGENT": "w-1", "TT_PRECHECK_SCRIPT": str(PRECHECK)}
-    return subprocess.run(["bash", CLI, *args], text=True, capture_output=True, env=env, timeout=60)
+    return subprocess.run(["bash", CLI, *args], text=True, capture_output=True, env=env, timeout=60,
+                          cwd=cwd or tempfile.gettempdir())
 
 
 def test_tt_hostrun은_원출력_코멘트를_남기고_id를_출력한다(repo, tt_url):
@@ -264,3 +304,50 @@ def test_tt_hostrun은_비밀값이_보이면_게시하지_않는다(tt_url):
 def test_tt_hostrun_사용법_오류(tt_url, args):
     r = _cli(tt_url, "hostrun", *args)
     assert r.returncode == 1 and "usage: tt hostrun" in r.stderr and _TT.posts == []
+
+
+# ── 리뷰 #18562 1: 사용자 지정 차단 규칙(scripts/secret-patterns.local) ─────────────
+
+@pytest.fixture
+def leaky_repo(tmp_path):
+    r = tmp_path / "proj"
+    (r / "scripts").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(r)], check=True)
+    (r / "scripts" / "secret-patterns.local").write_text("# 환경 고유\nREVIEW_DUMMY_[A-Z]{12}\n")
+    (r / "artifact.txt").write_text("value REVIEW_DUMMY_" + "Q" * 12 + "\n")
+    return r
+
+
+def test_tt_hostrun은_저장소의_secret_patterns_local_적중이면_게시하지_않는다(tt_url, leaky_repo):
+    r = _cli(tt_url, "hostrun", "R-1", "--", "cat artifact.txt", cwd=leaky_repo)
+    assert r.returncode == 3 and "사용자 규칙 secret-patterns.local:2" in r.stderr, r.stderr
+    assert _TT.posts == [] and "Q" * 12 not in r.stderr + r.stdout
+
+
+def test_hostrun_cd_저장소의_규칙과_환경변수_규칙도_읽는다(tmp_path, leaky_repo):
+    r = subprocess.run([sys.executable, "-I", str(PRECHECK), "--hostrun", "--cd", str(leaky_repo), "--",
+                        "cat artifact.txt"], text=True, capture_output=True, cwd=str(tmp_path), timeout=60)
+    assert r.returncode == 3 and r.stdout == "", r.stdout
+    pf = tmp_path / "pats"
+    pf.write_text("OTHER_SECRET_[0-9]{6}\n")
+    env = {**os.environ, "TT_SECRET_PATTERNS_FILE": str(pf)}
+    rc, out, err = _hostrun("echo OTHER_SECRET_123456", env=env)
+    assert rc == 3 and "사용자 규칙 pats:1" in err and out == ""
+
+
+def test_사용자_규칙은_머리말의_호스트·사용자·경로_값만_가린다(tmp_path):
+    import getpass
+    pf = tmp_path / "pats"
+    pf.write_text("\\b%s\\b\nhost-zz-ident\n" % getpass.getuser())
+    env = {**os.environ, "TT_SECRET_PATTERNS_FILE": str(pf)}
+    rc, out, err = _hostrun("echo hi", env=env)                 # 머리말의 사용자 이름은 형식상 필수
+    assert rc == 0, err
+    rc, out, err = _hostrun("echo host-zz-ident", env=env)      # 그 밖의 일치는 막는다
+    assert rc == 3 and "pats:2" in err
+
+
+def test_컴파일할_수_없는_사용자_규칙이면_게시하지_않는다(tmp_path):
+    pf = tmp_path / "pats"
+    pf.write_text("(unclosed\n")
+    rc, out, err = _hostrun("echo hi", env={**os.environ, "TT_SECRET_PATTERNS_FILE": str(pf)})
+    assert rc == 3 and "컴파일 불가" in err and out == ""

@@ -160,12 +160,13 @@ def _fetch_issue(tt, issue):
 
 
 def _fetch_comments(tt, issue):
-    """({코멘트 id(문자열): 본문}, 실패 사유, 일시 장애 여부). 4xx는 참조가 틀린 것 — 실패, 그 밖은 경고.
-    6DCJ: 실서버의 코멘트 id는 문자열("18501")이다 — #N(정수)과 비교하려면 문자열로 맞춘다."""
+    """({코멘트 id(문자열): (본문, 작성 시각)}, 실패 사유, 일시 장애 여부). 4xx는 참조가 틀린 것 — 실패,
+    그 밖은 경고. 6DCJ: 실서버의 코멘트 id는 문자열("18501")이다 — #N(정수)과 비교하려면 문자열로 맞춘다."""
     card, err, transient = _fetch_issue(tt, issue)
     if card is None:
         return None, err, transient
-    return {str(c.get("id")): c.get("body") or "" for c in (card.get("comments") or [])}, None, False
+    return ({str(c.get("id")): (c.get("body") or "", c.get("ts") or "") for c in (card.get("comments") or [])},
+            None, False)
 
 
 # ── 6DCJ: 원출력 형식 ─────────────────────────────────────────────────────────
@@ -176,19 +177,23 @@ RAW_FENCE = re.compile(r"^\s*`{3}", re.M)
 RAW_TS = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?!\d)")
 RAW_CMD = re.compile(r"^\s*\$ \S", re.M)
 RAW_EXIT = re.compile(r"\[(?:[\w-]+ )?exit \d+(?:/\d+)*\]|\bexit(?:_code)?[=:]\s*\d+\b|\brc=\d+\b", re.I)
-RAW_PATH = re.compile(r"(?:^|[\s(=:'\"`])(?:~|/)[\w.-]*/[\w./-]+", re.M)
+RAW_PATH = re.compile(r"(?:^|[\s(=:'\"`])(?:~/|/)[\w.-]+", re.M)    # /tmp 같은 한 단계 경로도
 RAW_USER = re.compile(r"/(?:Users|home)/[\w.-]+|\b[\w.-]+@[\w-]+|\bwhoami\b|사용자|\buser\b", re.I)
 SYNC_COVERS = re.compile(r"\bsync|동기화|\bpull\b|fast-forward|체크아웃|\bcheckout\b|\brebase\b|reset --hard", re.I)
-SYNC_NEEDS = (
-    ("전체 HEAD SHA(40자)", re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")),
-    ("git status 실행", re.compile(r"git status")),
-    ("대상 파일 대조(hash-object·rev-parse REV:파일·shasum·git diff --quiet 등)",
-     re.compile(r"git hash-object|git rev-parse \S*:\S|shasum|sha256sum|md5sum|git diff (?:--quiet|--exit-code)"
-                r"|\bcmp\b")),
-    ("로컬 수정 보존 근거(status 줄 ' M 파일'·working tree clean·git diff -- 파일·stash list)",
-     re.compile(r"^ ?[MADRCU?]{1,2} \S|working tree clean|nothing to commit|git stash list"
-                r"|git diff (?:--stat )?-- \S", re.M)),
-)
+FULL_SHA = re.compile(r"^\s*([0-9a-f]{40})\s*$", re.M)
+# 리뷰 #18562 3: HEAD SHA는 HEAD를 묻는 명령의 출력이어야 한다(파일 blob SHA는 어떤 커밋으로 sync했는지가 아니다)
+HEAD_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:rev-parse (?:--verify )?HEAD\b|log -1\b[^|;]*--format=%H"
+                      r"|show -s\b[^|;]*--format=%H)")
+STATUS_CMD = re.compile(r"\bgit (?:-C \S+ )?status\b")
+COMPARE_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:hash-object|rev-parse \S*:\S|diff (?:--quiet|--exit-code))"
+                         r"|\bshasum\b|\bsha256sum\b|\bmd5sum\b|\bcmp\b")
+PRESERVE_OUT = re.compile(r"^ ?[MADRCU?]{1,2} \S|working tree clean|nothing to commit", re.M)
+PRESERVE_CMD = re.compile(r"\bgit (?:-C \S+ )?(?:diff (?:--stat )?(?:\S+ )?-- \S|stash list)")
+SYNC_NEEDS = ("전체 HEAD SHA(git rev-parse HEAD 등의 출력)", "git status 실행",
+              "대상 파일 대조(hash-object·rev-parse REV:파일·shasum·git diff --quiet 등)",
+              "로컬 수정 보존 근거(git status 출력의 ' M 파일'·working tree clean·git diff -- 파일·stash list)")
+# 리뷰 #18562 2: 종료코드는 명령마다 필수. 이 검사 이전에 남긴 원출력(PEFG #18245, 12-14)만 경고로 둔다.
+RAW_EXIT_REQUIRED_FROM = "2026-12-20"
 RAW_HINT = ("요약이 아니라 원출력을 남길 것 — `tt hostrun 카드 [--ssh 호스트] -- '명령' …`이 형식"
             "(코드 펜스·수집 시각·호스트/사용자/경로·$ 명령·[exit N])대로 코멘트를 남기고 #id를 준다(6DCJ)")
 
@@ -197,8 +202,32 @@ def _host_tokens(host):
     return [t.lower() for t in re.findall(r"[A-Za-z0-9][\w.-]*", str(host or "")) if len(t) >= 2]
 
 
-def raw_output_gaps(body, host="", covers=""):
-    """(실패 항목, 경고 항목). 실패 항목이 하나라도 있으면 요약으로 보고 빠진 것을 모두 든다."""
+def _cmd_blocks(body):
+    """[(명령, 출력)] — '$ ' 줄부터 다음 '$ ' 줄 또는 코드 펜스 전까지가 그 명령의 출력이다."""
+    blocks, cur = [], None
+    for line in str(body).splitlines():
+        s = line.strip()
+        if s.startswith("$ "):
+            cur = [s[2:], []]
+            blocks.append(cur)
+        elif RAW_FENCE.match(line):
+            cur = None
+        elif cur is not None:
+            cur[1].append(line)
+    return [(c, "\n".join(o)) for c, o in blocks]
+
+
+def _sync_gaps(blocks):
+    have = (any(HEAD_CMD.search(c) and FULL_SHA.search(o) for c, o in blocks),
+            any(STATUS_CMD.search(c) for c, _ in blocks),
+            any(COMPARE_CMD.search(c) for c, _ in blocks),
+            any((STATUS_CMD.search(c) and PRESERVE_OUT.search(o)) or PRESERVE_CMD.search(c) for c, o in blocks))
+    return ["sync: " + name for name, ok in zip(SYNC_NEEDS, have) if not ok]
+
+
+def raw_output_gaps(body, host="", covers="", posted_at=None):
+    """(실패 항목, 경고 항목). 실패 항목이 하나라도 있으면 요약으로 보고 빠진 것을 모두 든다.
+    종료코드는 명령마다 필수 — posted_at이 RAW_EXIT_REQUIRED_FROM 이전인 코멘트만 경고(호환)."""
     body = str(body or "")
     miss = []
     if len(RAW_FENCE.findall(body)) < 2:
@@ -210,15 +239,24 @@ def raw_output_gaps(body, host="", covers=""):
     if not ((not toks or any(t in low for t in toks) or "hostname" in low)
             and RAW_PATH.search(body) and RAW_USER.search(body)):
         miss.append("호스트·사용자·경로 표기")
-    if not RAW_CMD.search(body):
+    blocks = _cmd_blocks(body)
+    if not blocks:
         miss.append("'$ 명령' 줄")
-    no_exit = not RAW_EXIT.search(body)
-    if miss and no_exit:
-        miss.append("명령별 종료코드([exit N])")
+    no_exit = [c for c, o in blocks if not RAW_EXIT.search(o)]
+    exit_item = None
+    if no_exit or not blocks:
+        exit_item = ("명령별 종료코드([exit N]) — 없는 명령 %d개(예: %s)" % (len(no_exit), no_exit[0][:60])
+                     if no_exit else "명령별 종료코드([exit N])")
+    legacy = bool(posted_at) and str(posted_at)[:10] < RAW_EXIT_REQUIRED_FROM
     cov = " ".join(covers) if isinstance(covers, list) else str(covers or "")
     if SYNC_COVERS.search(cov):
-        miss += ["sync: " + name for name, rx in SYNC_NEEDS if not rx.search(body)]
-    warn = ["명령별 종료코드([exit N])"] if (no_exit and not miss) else []
+        miss += _sync_gaps(blocks)
+    warn = []
+    if exit_item:
+        if miss or not legacy:
+            miss.append(exit_item)
+        else:
+            warn.append(exit_item + " — %s 이전 코멘트라 경고만" % RAW_EXIT_REQUIRED_FROM)
     return miss, warn
 
 
@@ -236,13 +274,50 @@ SECRET_PATTERNS = (
 )
 
 
-def secret_hits(text):
-    """[(줄 번호, 규칙 이름)] — 값은 돌려주지 않는다."""
+def local_secret_patterns(cwd=None):
+    """리뷰 #18562 1: 사용자 지정 차단 규칙 — scripts/secret-scan.sh와 같은 파일을 읽는다.
+    TT_SECRET_PATTERNS_FILE(os.pathsep 구분), 실행 위치 저장소의 scripts/secret-patterns.local,
+    ~/.config/tt/secret-patterns. 한 줄에 정규식 하나, 빈 줄·# 줄 무시. [(이름, 정규식 또는 None)]
+    — 컴파일할 수 없는 규칙은 None(그 규칙이 무엇을 막는지 모르므로 게시하지 않는다)."""
+    files = [f for f in os.environ.get("TT_SECRET_PATTERNS_FILE", "").split(os.pathsep) if f]
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd or None, text=True,
+                         capture_output=True)
+    if top.returncode == 0 and top.stdout.strip():
+        files.append(os.path.join(top.stdout.strip(), "scripts", "secret-patterns.local"))
+    files.append(os.path.expanduser("~/.config/tt/secret-patterns"))
+    out = []
+    for f in files:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                rows = fh.read().splitlines()
+        except OSError:
+            continue
+        for n, line in enumerate(rows, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            name = "사용자 규칙 %s:%d" % (os.path.basename(f), n)
+            try:
+                out.append((name, re.compile(line)))
+            except re.error:
+                out.append((name, None))
+    return out
+
+
+def secret_hits(text, local=(), identity=()):
+    """[(줄 번호, 규칙 이름)] — 값은 돌려주지 않는다. 사용자 규칙(local)은 원출력 형식이 요구하는
+    머리말의 호스트·사용자·경로 값(identity)을 가린 뒤 적용한다 — 그 밖의 일치는 모두 막는다."""
     hits = []
-    for n, line in enumerate(str(text).splitlines(), 1):
+    masked = str(text)
+    for v in sorted({v for v in identity if v and v != "?" and len(v) >= 2}, key=len, reverse=True):
+        masked = masked.replace(v, "<id>")
+    for n, (line, mline) in enumerate(zip(str(text).splitlines(), masked.splitlines()), 1):
         for name, pat in SECRET_PATTERNS:
             if re.search(pat, line):
                 hits.append((n, name))
+        for name, rx in local:
+            if rx is not None and rx.search(mline):
+                hits.append((n, name))
+    hits += [(0, name + "(정규식 컴파일 불가 — 무엇을 막는지 몰라 게시 보류)") for name, rx in local if rx is None]
     return hits
 
 
@@ -283,7 +358,8 @@ def hostrun(cmds, ssh=None, cd=None, title="", timeout=120, max_lines=200):
         lines.append("[exit %d]" % rc)
     lines.append(FENCE)
     body = "\n".join(lines)
-    return body, secret_hits(body)
+    local = local_secret_patterns(cd if (cd and not ssh and os.path.isdir(cd)) else None)
+    return body, secret_hits(body, local, (host, user, cwd))
 
 
 def _in_parens(text, i):
@@ -451,7 +527,8 @@ def check_host_artifacts(rep, issue=None, tt=None):
             fails.append("host_artifacts[%d]: 위치 %s(코멘트 %d)가 카드 %s에 없다 — 같은 카드에 원본을 남길 것"
                          % (i, loc, cid, card))
             continue
-        miss, w = raw_output_gaps(ids[str(cid)], a.get("host"), a.get("covers"))
+        cbody, cts = ids[str(cid)]
+        miss, w = raw_output_gaps(cbody, a.get("host"), a.get("covers"), cts)
         if miss:
             fails.append("host_artifacts[%d]: 위치 %s는 원출력이 아니다 — 빠진 것: %s. %s"
                          % (i, loc, ", ".join(miss), RAW_HINT))
