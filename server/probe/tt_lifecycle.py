@@ -366,6 +366,9 @@ def _fix_dispatch_message(core, url, cur, act):
         f"[review-fix] TT 카드 {iid}, 제출물 {act['subject']} request-changes. "
         "TT 카드의 리뷰 지적을 수정하고 검증한 뒤 같은 회차에서 "
         f"tt submit {iid} --report report.json 으로 재제출하라. "
+        "리뷰에 재현(명령·시험·입력)이 있으면 고치기 전과 후에 조건을 바꾸지 말고 그대로 실행해 "
+        "두 결과를 verification.evidence에 넣어라. "
+        "실행할 수 없으면 그 이유와 대체 검증을 limitations에 적어라. "
         "새 review_subject가 발급되므로 이전 승인은 재사용되지 않는다. "
         "PR은 선택적 보조 수단이며 저장소별 절차를 따른다. 제출 후 기다리지 말고 종료하라."
     )
