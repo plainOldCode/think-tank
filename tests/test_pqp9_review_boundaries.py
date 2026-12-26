@@ -35,13 +35,20 @@ WRAPPED = [f"""curl -d '{{"password":"{A} {B}","x":1}}' h ; rm -rf y""",
            "curl -H \"Authorization: Bearer $(rm -rf y)\" h", f"""curl -H 'Cookie: a={A} b; c={B}' h ; rm -rf y"""]
 
 
-@pytest.mark.parametrize("cmd", [k % v + " ; rm -rf y" for k, v in itertools.product(KEYS.values(), VALUES.values())]
-                         + WRAPPED)
-def test_비밀값은_조각도_남지_않고_위험한_명령은_숨지_않는다(env, cmd):  # noqa: F811
-    q = env[0]._permission_question(_ev(cmd=cmd))
-    if q is not None:
-        assert A not in q[0] + q[1] and B not in q[0] + q[1], q
-        assert "rm -rf y" in q[0] and "rm -rf y" in q[1], q
+def _violations(mod, cmds):
+    """불변식을 어긴 (명령, 올린 것). 조합이 많아 어댑터 하나로 모두 본다."""
+    bad = []
+    for cmd in cmds:
+        q = mod._permission_question(_ev(cmd=cmd))
+        if q and (A in q[0] + q[1] or B in q[0] + q[1] or "rm -rf y" not in q[0] or "rm -rf y" not in q[1]):
+            bad.append((cmd, q))
+    return bad
+
+
+def test_비밀값은_조각도_남지_않고_위험한_명령은_숨지_않는다(env):  # noqa: F811
+    named = [k % v + " ; rm -rf y" for k, v in itertools.product(KEYS.values(), VALUES.values())]
+    assert _violations(env[0], named + WRAPPED) == []
+    assert all(env[0]._permission_question(_ev(cmd=c)) for c in named)      # 모두 거절해서 통과하는 것이 아니다
 
 
 @pytest.mark.parametrize("cmd,want", [
@@ -177,3 +184,75 @@ def test_applied_재시도는_같은_결과를_돌려준다(board):  # noqa: F81
         con.commit()
     assert [c.post(url + "/applied", headers=auth).status_code for _ in range(2)] == [200, 200]
     assert c.post(url + "/withdraw", json={}, headers=auth).status_code == 409
+
+
+# ── 리뷰 19889: 형태로 알아보는 값(옵션·헤더·쿠키·URL)도 같은 불변식을 따른다 ──
+SHAPES = ["curl -u bob:%s h", "curl -ubob:%s h", "curl -sSu bob:%s h", "curl --user=bob:%s h", "curl --proxy-user bob:%s h",
+          "curl -b a=%s h", "curl --cookie a=%s h", "curl -H Cookie:a=%s h", "curl -H Cookie: a=%s", "curl https://u:%s@h/x",
+          "curl -H Authorization:%s h", "curl -H Authorization: Bearer %s"]
+QUOTED = [f"curl {o} {q}{h}{v}{q} h" for o, h in (("-u", "bob:"), ("-b", "a="), ("-H", "Cookie: a="), ("", "https://u:"),
+                                                 ("-H", "Authorization: Basic "), ("-H", "Authorization: Own "))
+          for q in "'\"" for v in (A + B, f"{A} {B}", f"{A}; b={B}", f"{A}&{B}", f"{A}@{B}")]
+QUOTED = [c.replace(" h", "@h h") if "https" in c else c for c in QUOTED]
+NESTED = [f"bash -c 'curl -u \"bob:{A} {B}\" h; rm -rf y'", f"ssh h \"curl -u 'bob:{A} {B}' h; rm -rf y\"",
+          f"""curl -d '{{"authorization":"Bearer {A}{B}","cmd":"rm -rf y"}}' h""",
+          "TOKEN='rm -rf y'; $TOKEN", "tool --token-command 'rm -rf y'", "PASSWORD='rm -rf y' sh -c 'eval \"$(env)\"'",
+          f"run --password \\\n {A} {B} ; rm -rf y", f"PASSWORD+='{A} {B}' run ; rm -rf y"]
+
+
+def test_형태로_찾은_값도_조각이_남거나_명령을_숨기지_않는다(env):  # noqa: F811
+    cmds = [t % v + end for t in SHAPES for v in VALUES.values() for end in (" ; rm -rf y", "; rm -rf y")]
+    assert _violations(env[0], cmds + [c + "; rm -rf y" for c in QUOTED] + NESTED) == []
+
+
+@pytest.mark.parametrize("cmd,want", [
+    ("curl -u bob:pw1 h; rm -rf y", "curl -u bob:*** h; rm -rf y"),
+    ("curl -H 'Cookie: a=pw1' h", "curl -H 'Cookie: ***' h"),
+    ("curl https://u:pw1@h/x", "curl https://u:***@h/x"),
+    ("curl http://h:80/x && ls", "curl http://h:80/x && ls"),
+    ("git push -u origin main:main", "git push -u origin main:main"), ("echo hi # it's", "echo hi # it's")])
+def test_분명한_형태는_값만_가려_올린다(env, cmd, want):  # noqa: F811
+    assert env[0]._permission_question(_ev(cmd=cmd))[0] == "Bash 권한 요청: " + want
+
+
+@pytest.mark.parametrize("status", ["open", "answered"])
+@pytest.mark.parametrize("late", [False, True])
+def test_응답을_잃은_생성은_답이_먼저_왔거나_늦게_저장돼도_철회한다(env, monkeypatch, status, late):  # noqa: F811
+    mod, sent = env[0], []
+    row = {"id": 7, "agent": mod.AGENT, "status": status, "dispatch_id": 11, "question": "q"}
+    rows = [] if late else [row]
+
+    def tt(method, path, body=None, **kw):
+        if method == "GET":
+            return rows
+        sent.append(path)
+        return {}
+    monkeypatch.setattr(mod, "_tt_json", tt)
+    with mod.state() as st:
+        st["perms"]["?11-1"] = {"issue_id": "T-1", "session_id": SID, "phase": "waiting", "key": "", "pid": 1, "at": mod.now(),
+                                "dispatch_id": 11, "question": "q", "closing": {"how": "orphan", "reason": "x"}}
+    mod.flush_perms(force=True)
+    if late:
+        assert sent == [] and mod.read_state()["perms"]          # 아직 없다 — 기록을 버리지 않는다
+        rows.append(row)
+        mod.flush_perms(force=True)
+    assert sent == ["/issues/T-1/decisions/7/withdraw"] and mod.read_state()["perms"] == {}
+
+
+def test_끝내_나타나지_않은_생성은_한도_뒤에_기록을_지운다(env, monkeypatch):  # noqa: F811
+    mod = env[0]
+    monkeypatch.setattr(mod, "_tt_json", lambda *a, **k: [])
+    _entry(mod, at=mod.now() - mod.PERM_ORPHAN_S - 1, dispatch_id=11, question="q", closing={"how": "orphan", "reason": "x"})
+    mod.flush_perms(force=True)
+    assert mod.read_state()["perms"] == {}
+
+
+@pytest.mark.parametrize("code,kept", [(422, False), (502, True)])
+def test_생성_중_서버_오류는_만들어졌을_수_있는_것으로_본다(perm, monkeypatch, code, kept):  # noqa: F811
+    mod, _, _ = perm
+
+    def tt(*a, **k):
+        raise urllib.error.HTTPError("u", code, "x", {}, None)
+    monkeypatch.setattr(mod, "_tt_json", tt)
+    assert mod.permission_decision(_ev()) is None
+    assert bool(mod.read_state()["perms"]) is kept

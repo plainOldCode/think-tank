@@ -673,21 +673,23 @@ def on_hook(ev, pane=None):
 # 답에 내용이 필요한 도구 — allow/deny로 대신 답할 수 없다
 PERM_SKIP_TOOLS = ("AskUserQuestion", "ExitPlanMode")
 PERM_QUESTION_MAX, PERM_CONTEXT_MAX = 400, 2000     # 서버가 저장하는 맥락 길이(2000)와 같다
+PERM_ORPHAN_S = 600                                 # 응답을 못 받은 생성이 서버에 나타나기를 기다리는 한도
 PERM_RETRY_S = 30                                   # 결말 보고 재시도 간격
 
 _SECRET_KEY = r"[\w.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|credential)[\w.-]*"
-SECRET_KEY_RE = re.compile(_SECRET_KEY, re.I)
-# 형태로 알아보는 값(공백을 품지 않는다)
-SECRET_RES = [(re.compile(p, re.I | re.S), r) for p, r in (
-    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", "***"),
-    (r"\b(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{10,}", "***"),
-    (r"(\bauthorization\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?|\b(?:bearer|basic)\s+)[^\s'\"\\]+", r"\1***"),
-    (r"(\bcookie\s*:\s*)[^'\"\n]+", r"\1***"),
-    (r"(://[^\s/:@'\"]*:)[^\s/'\"]+@", r"\1***@"),
-    (r"((?<!\S)(?:-u|--user)(?:\s+|=)[\"']?[^\s:'\"]+:)[^\s'\"]+", r"\1***"),
-)]
+SECRET_KEY_RE = re.compile(_SECRET_KEY + r"|(?:proxy-)?authorization|(?:set-)?cookies?", re.I)
+# 글자 모양만으로 알아보는 토큰 — 공백·따옴표·연산자를 품지 않으므로 그 자리만 지워도 안전하다
+TOKEN_RE = re.compile(r"\b(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{10,}")
+PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+# 앞말로 알아보는 값: 인증·쿠키 헤더, URL 암호
+SHAPE_RE = re.compile(
+    r"(?P<head>(?:\b(?:proxy-)?authorization|\b(?:set-)?cookie)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?"
+    r"(?:(?:bearer|basic|token|digest)\s+)?|\bbearer\s+)|(?P<url>://[^\s/:@'\"]*:)", re.I)
+# -u user:암호 · --user=… · curl -b a=b — 뒤의 셸 단어 하나를 본다
+USER_FLAG_RE = re.compile(r"(?<![\w-])(?:-[a-z]*?u|--(?:proxy-)?user)(?:\s+|=|(?=\S))", re.I)
+COOKIE_FLAG_RE = re.compile(r"(?<![\w-])(?:-b|--cookie)(?:\s+|=|(?=\S))")
 # 이름으로 알아보는 값: KEY=값 · "key": 값 · --key 값 · sshpass -p 값
-SECRET_VALUE_RE = re.compile(r"%s(?:\\?[\"'])?(?P<sep>\s*[=:]\s*)|(?<![\w-])--?%s\s+|\bsshpass\s+-p\s*"
+SECRET_VALUE_RE = re.compile(r"%s(?:\\?[\"'])?(?P<sep>\s*\+?[=:]\s*)|(?<![\w-])--?%s\s+|\bsshpass\s+-p\s*"
                              % (_SECRET_KEY, _SECRET_KEY), re.I)
 _SUBSTITUTION = re.compile(r"\$\(|`|[<>]\(")          # 가리면 실행될 명령까지 숨는다
 
@@ -748,26 +750,111 @@ def _value_end(text, i, q, loose):
     return j
 
 
-def mask_command(text):
-    """셸 명령에서 비밀값을 가린다. 알려진 형태만 찾는다 — 모든 비밀값을 찾는다는 보장은 없다."""
-    for rx, to in SECRET_RES:
+def _word_end(text, i, q):
+    """i가 속한 셸 단어의 끝. q는 i에서의 따옴표 상태."""
+    j = i
+    if q:
+        m = re.compile(r"(?:\\.|[^\"\\])*\"" if q == '"' else r"[^']*'", re.S).match(text, i)
+        if not m:
+            raise Unsure("닫히지 않은 따옴표")
+        j = m.end()
+    while j < len(text) and not text[j].isspace() and text[j] not in ";&|<>()":
+        j = _close_quote(text, j, text[j]) if text[j] in "'\"" else j + (2 if text[j] == "\\" else 1)
+    return min(j, len(text))
+
+
+def _inert_end(text, i, end, q):
+    """text[i:end]가 한 덩어리 값일 때만 그 끝을 돌려준다(닫는 따옴표는 남긴다).
+
+    공백·연산자·치환이 있으면 값이 더 이어지거나 실행될 명령이 섞인 것일 수 있다."""
+    if q and text[end - 1:end] == q:
+        end -= 1
+    m = re.search(r"['\"]", text[i:end])
+    if m and q and re.match(r"[,}\]]", text[i + m.end():end]):
+        end = i + m.start()                              # 따옴표 안의 JSON — 뒤 항목은 숨기지 않는다
+    elif m:
+        raise Unsure("값에 따옴표가 이어 붙어 있음")
+    if re.search(r"[\s;&|<>()$`\\]", text[i:end]):
+        raise Unsure("값의 경계가 모호함")
+    return end
+
+
+def _shape_spans(text):
+    """앞말·옵션으로 알아본 비밀값의 (시작, 끝)."""
+    for m in SHAPE_RE.finditer(text):
+        i = m.end()
+        q = _shell_quote_at(text, i)
+        if m.group("head") and _shell_quote_at(text, m.start()) != q:
+            raise Unsure("헤더 이름과 값의 따옴표가 다름")
+        if m.group("head") and not q and re.search(r"\s", m.group(0)):
+            raise Unsure("따옴표 없는 헤더")
+        end = _word_end(text, i, q)
+        if m.group("url"):
+            end = text.rfind("@", i, end)
+            if end < 0:
+                continue                                 # host:port
+            q = ""
+        yield i, _inert_end(text, i, end, q)
+    flags = [(USER_FLAG_RE, ":")]
+    if re.search(r"\bcurl\b", text):
+        flags.append((COOKIE_FLAG_RE, "="))
+    for rx, mark in flags:
         for m in rx.finditer(text):
-            if _SUBSTITUTION.search(m.group(0)):
-                raise Unsure("비밀값 자리에 명령 치환")
-        text = rx.sub(to, text)
-    out, pos = [], 0
+            i = m.end()
+            q = _shell_quote_at(text, i)
+            end = _word_end(text, i, q)
+            at = text.find(mark, i, end)
+            if at < 0:
+                continue                                 # sort -u · git push -u origin
+            if q:
+                raise Unsure("따옴표 안의 명령에 있는 암호 옵션")
+            word = text[i:end]
+            q = word[0] if word[0] in "'\"" and word[-1:] == word[0] else ""
+            yield at + 1, _inert_end(text, at + 1, end, q)
+
+
+def _value_spans(text):
+    """이름으로 알아본 비밀값의 (시작, 끝)."""
+    pos = 0
     for m in SECRET_VALUE_RE.finditer(text):
         if m.start() < pos:
             continue
-        if "<<" in text or "$'" in text or _shell_quote_at(text, len(text)):
-            raise Unsure("따옴표를 확실히 읽을 수 없는 명령")
         i, sep = m.end(), m.group("sep")
-        end = _value_end(text, i, _shell_quote_at(text, i), bool(sep) and sep != "=")
-        if _SUBSTITUTION.search(text[i:end]):
+        pos = end = _value_end(text, i, _shell_quote_at(text, i), bool(sep) and sep not in ("=", "+="))
+        value = text[i:end]
+        name = re.match(r"[\w.-]*", m.group(0)).group(0)
+        if _SUBSTITUTION.search(value):
             raise Unsure("비밀값 자리에 명령 치환")
+        if re.search(r"(?:cmd|command|exec|helper|script|program)", m.group(0), re.I):
+            raise Unsure("값이 실행될 명령일 수 있음")
+        rest = text[:m.start()] + text[end:]
+        if name and re.search(r"\$\{?!?%s\b" % re.escape(name), rest):
+            raise Unsure("가린 값을 뒤에서 다시 씀")
+        if re.search(r"[\s;&|<>()]", value) and re.search(r"[$`]|\beval\b|(?<!\S)-\w*c(?!\S)", rest):
+            raise Unsure("가린 값이 명령으로 실행될 수 있음")
         if end > i:
+            yield i, end
+
+
+def mask_command(text):
+    """셸 명령에서 비밀값을 가린다. 알려진 형태만 찾는다 — 모든 비밀값을 찾는다는 보장은 없다.
+
+    모든 형태가 같은 규칙을 따른다: 값의 끝은 셸 따옴표로 정하고, 확신할 수 없으면 Unsure."""
+    if PEM_RE.search(text):
+        raise Unsure("개인 키 본문")
+    text = TOKEN_RE.sub("***", text)
+    user = any(":" in text[m.end():] for m in USER_FLAG_RE.finditer(text))
+    if not (SECRET_VALUE_RE.search(text) or user or COOKIE_FLAG_RE.search(text)
+            or any(m.group("head") or "@" in text[m.end():] for m in SHAPE_RE.finditer(text))):
+        return text
+    if "<<" in text or "$'" in text or "\\\n" in text or re.search(r"(?<!\S)#", text) \
+            or _shell_quote_at(text, len(text)):
+        raise Unsure("따옴표를 확실히 읽을 수 없는 명령")
+    out, pos = [], 0
+    for i, end in sorted([*_shape_spans(text), *_value_spans(text)]):
+        if i >= pos:
             out += [text[pos:i], "***"]
-            pos = min(end, len(text))
+        pos = max(pos, end)                              # 겹친 값은 합쳐서 모두 가린다
     return "".join(out) + text[pos:]
 
 
@@ -783,11 +870,10 @@ def mask_input(tool, value, key=""):
         return value
     if tool == "Bash" and key == "command":
         return mask_command(value)
-    if SECRET_VALUE_RE.search(value):                    # 파일 내용 등 — 값의 끝을 정할 문법이 없다
+    if SECRET_VALUE_RE.search(value) or PEM_RE.search(value) or any(
+            m.group("head") or "@" in value[m.end():] for m in SHAPE_RE.finditer(value)):   # 파일 내용 등 — 값의 끝을 정할 문법이 없다
         raise Unsure("본문에 비밀값으로 보이는 항목")
-    for rx, to in SECRET_RES:
-        value = rx.sub(to, value)
-    return value
+    return TOKEN_RE.sub("***", value)
 
 
 def _tt_json(method, path, body=None, timeout=10):
@@ -830,10 +916,15 @@ def _send_close(xid, how, reason=""):
             # 생성 응답을 못 받았다 — 서버에 만들어졌다면 아무도 기다리지 않는 decision이다
             with state() as st:
                 known = set(st["perms"])
-            for r in _tt_json("GET", base, timeout=5):
-                if r.get("agent") == AGENT and r.get("status") == "open" and str(r.get("id")) not in known \
-                        and r.get("dispatch_id") == e["dispatch_id"] and r.get("question") == e["question"]:
-                    _tt_json("POST", "%s/%s/withdraw" % (base, r["id"]), {"reason": reason}, timeout=5)
+            # L0 규칙이나 빠른 답이면 이미 answered다 — 아직 반영되지 않은 것은 모두 철회한다
+            lost = [r for r in _tt_json("GET", base, timeout=5)
+                    if r.get("agent") == AGENT and r.get("status") in ("open", "answered")
+                    and str(r.get("id")) not in known and r.get("dispatch_id") == e["dispatch_id"]
+                    and r.get("question") == e["question"]]
+            for r in lost:
+                _tt_json("POST", "%s/%s/withdraw" % (base, r["id"]), {"reason": reason}, timeout=5)
+            if not lost and now() - e["at"] < PERM_ORPHAN_S:
+                return True                              # 늦게 저장될 수 있다 — 기록을 남겨 다시 찾는다
         else:
             _tt_json("POST", "%s/%s/%s" % (base, xid, how), {"reason": reason} if reason else {}, timeout=5)
     except urllib.error.HTTPError as err:
@@ -949,11 +1040,11 @@ def permission_decision(ev):
                                 "key": _tool_key(ev), "phase": "waiting", "pid": os.getpid(), "at": now()}
             st["waiting"] = {"hook": "PermissionRequest", "at": now(), "decision_id": d["id"],
                              "level": d.get("level"), "type": ev.get("tool_name") or "", "message": ""}
-    except urllib.error.HTTPError as e:                  # 서버가 거절 — 만들어지지 않았다
+    except Exception as e:  # noqa: BLE001
         log("decision-fail #%s: %s" % (cur, e))
-        return None
-    except Exception as e:  # noqa: BLE001 — 응답을 못 받음: 서버에는 만들어졌을 수 있다
-        log("decision-fail #%s: %s" % (cur, e))
+        if isinstance(e, urllib.error.HTTPError) and e.code < 500:
+            return None                                  # 서버가 거절 — 만들어지지 않았다
+        # 응답을 못 받음 — 서버에는 만들어졌을 수 있다
         with state() as st:
             st["perms"]["?%s-%d" % (cur, os.getpid())] = {
                 "issue_id": issue_id, "session_id": ev.get("session_id"), "key": "", "phase": "waiting",
