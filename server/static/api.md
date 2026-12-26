@@ -163,6 +163,21 @@ on every code PR). Cite it as an evidence block, e.g.
 Run the full suite yourself only when CI is unavailable for that head or you changed shared
 fixtures/test infrastructure.
 
+**Reviewer reproductions (FM5K).** When a request-changes verdict includes a reproduction (command,
+test or input), run it unchanged before and after your fix and put both results in evidence blocks.
+Changing its conditions (timing, batching, input values) does not count as a rerun. If you cannot
+run it, state why and what you verified instead in `limitations`.
+
+**Destructive or revert scripts (FM5K).** A script that deletes or reverts data must be tested to
+confirm that it refuses and changes nothing in each of these cases:
+
+1. a value it loaded was edited after the load;
+2. a new reference or attachment now points at a row it loaded;
+3. scripts that depend on each other are applied or reverted in the wrong order;
+4. it was never applied, and existing data happens to use the same identifiers.
+
+If a case cannot occur for the script, say why in `limitations`.
+
 Flat top-level fields (`red_command`, `red_evidence`, `command`, `evidence`) remain forbidden
 for v2-family writes; reading legacy v1 reports stays supported. Submit with
 `tt submit ID --report report.json` (alias `tt done --report`); the submission lands in review.
