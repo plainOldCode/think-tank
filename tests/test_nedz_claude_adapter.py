@@ -43,7 +43,9 @@ def env(tmp_path, monkeypatch):
     fake = tmp_path / "tmux"
     fake.write_text("#!/bin/bash\n"
                     f"printf '%s\\n' \"$*\" >> {calls}\n"
-                    "if [[ \"$1\" == display-message ]]; then echo '%4'; fi\n"
+                    "if [[ \"$*\" == *pane_current_command* ]]; then\n"
+                    f"  cat {tmp_path}/pane.cmd 2>/dev/null || echo claude\n"
+                    "elif [[ \"$1\" == display-message ]]; then echo '%4'; fi\n"
                     "if [[ \"$1\" == capture-pane ]]; then echo '> '; fi\n")
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     TT.posts = []

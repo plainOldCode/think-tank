@@ -15,6 +15,7 @@ tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ─�
 | dispatch 수신 | Bearer ≠ secret → 401, secret 파일 없음 → 503(fail-closed) — 키 입력 전에 거절 | 서버 재시도 |
 | dispatch 수신 | 사람 입력 중 → 503 `{"error":"human-in-control","until"}` | 서버가 `deferred`로 보류, `until` 뒤 재전달(실패 아님, 31RN) |
 | dispatch 수신 | 훅상 작업 중·다른 job이 pane 예약 중 → 503 `claude busy` | 첫 전달이면 서버 재시도(backoff); 보류 행 재전달이면 5분 뒤로 보류 유지, 6회 초과 시 실패(JWM2) |
+| dispatch 수신 | pane에서 claude가 실행 중이 아님(셸·다른 프로그램·pane 없음) → 503 `claude not running in pane`, 로그 `PANE-NOT-CLAUDE`. 키마다 직전에 다시 확인(P8BK) | 서버 재시도(backoff), 계속되면 실패로 표시 |
 | 입력 후 `UserPromptSubmit`에 `[job:N]` | 진짜 수령 | `progress running` |
 | 입력 후 수령 훅 없음 | 예약·사람 제어 재확인 후 Enter 1회 재전송 → 그래도 없으면 `ENTER-LOST` | `progress failed` + 수령 미확인 코멘트(도착했을 수 있으니 확인 뒤 재발령) |
 | 수령 미확인 뒤 늦은 수령 훅 | 실제 수령 — session에 `+late`를 붙여 구분(서버는 dispatch·session마다 종료 보고를 한 번만 받는다) | `progress running` → `finished` |
@@ -72,6 +73,10 @@ adapters/claude/install.sh --target %4 --bind <워커 tailnet IP> --port 7797 \
 
 - 로그 `~/.local/state/tt-claude-adapter/adapter.log`: `relayed`, `hook … -> ack:N|finished:N|human`,
   `ENTER-RETRY`, `ENTER-LOST`, `HUMAN`, `busy`, `background-bound`, `hook-ignored`(사유마다 `TT_ADAPTER_IGNORED_LOG_S`=600초에 1회).
+- `/health`의 `pane_command`·`pane_ready`: `pane_ready`가 false면 발령이 거절된다. claude의 실행 이름이
+  `claude`나 버전 번호가 아닌 설치(예: `node`)는 서비스 환경에 `TT_ADAPTER_PANE_COMMANDS=node`를 더한다.
+  claude의 세션 목록 화면은 명령 이름이 같아 구분하지 못한다. `/background` 뒤 pane이 셸이면
+  `claude attach <작업 id>`로 다시 연결한다.
 - `/health`의 `ignored`(건수·사유·마지막 시각)와 `background_session`: `last_hook_at`이 멈췄는데 `no-pane`이 늘면
   대상 세션이 백그라운드로 넘어갔을 가능성이 크다. `other-pane`·`no-pane`은 다른 claude 세션에서도 늘어난다.
 - 성공 기준(카드): Enter 유실·미제출 재발 0(`ENTER-LOST` 0), hermes 릴레이 0.
