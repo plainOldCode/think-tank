@@ -28,6 +28,10 @@ class DecisionIn(BaseModel):
     context: str = ""
 
 
+class WithdrawIn(BaseModel):
+    reason: str = ""
+
+
 class AnswerIn(BaseModel):
     answer: str
     author: str = ""
@@ -188,7 +192,27 @@ def applied_decision(issue_id: str, xid: int, request: Request, ctx: Ctx = Depen
         _agent_auth(c, d["agent"], request)
         if d["status"] == "open":
             raise HTTPException(409, "아직 답변 전")
+        if d["status"] == "withdrawn":
+            raise HTTPException(409, f"decision {xid} 는 철회됨")
         c.execute("UPDATE decisions SET status='applied', applied_at=? WHERE id=?", (dbmod.now(), xid))
+        c.commit()
+        return _get(c, issue_id, xid)
+
+
+@router.post("/issues/{issue_id}/decisions/{xid}/withdraw",
+             summary="PQP9: 어댑터가 더 기다리지 않는 decision을 철회(화면에서 먼저 답함·시간 초과)")
+def withdraw_decision(issue_id: str, xid: int, p: WithdrawIn, request: Request, ctx: Ctx = Depends(get_ctx)):
+    with ctx.con() as c:
+        decisions.ensure(c)
+        d = _get(c, issue_id, xid)
+        _agent_auth(c, d["agent"], request)
+        n = c.execute("UPDATE decisions SET status='withdrawn' WHERE id=? AND status IN ('open','answered')",
+                      (xid,)).rowcount
+        if n != 1:
+            raise HTTPException(409, f"decision {xid} 는 이미 {d['status']}")
+        service.record_comment(c, issue_id, "tt-server",
+                               "[decision] #%d 철회 — %s" % (xid, (p.reason or "사유 없음")[:200]),
+                               notify_human=False)
         c.commit()
         return _get(c, issue_id, xid)
 

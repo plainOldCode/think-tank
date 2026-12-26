@@ -24,7 +24,8 @@ tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ─�
 | 수령한 job 진행 중 태그 없는 `UserPromptSubmit`(작업 알림·사람 끼어들기) | 같은 턴 체인(`human:in-job:N`) — job 유지 | 자동 입력 정지는 같고, 다음 `Stop`이 그 job의 `finished`(P3R9) |
 | `Stop` | 작업 완료 | `progress finished` + 마지막 응답 요약 |
 | 도구 훅(`PostToolUse` 등) | 생존 신호 | 진행 중 job의 `progress running`(최대 `TT_ADAPTER_HEARTBEAT_S`=60초에 1회) |
-| `Notification`/`PermissionRequest` | 선택·권한 대기 | 상태 `waiting` 기록(선택 프로토콜은 DSZA) |
+| `Notification` | 선택 대기 | 상태 `waiting` 기록 |
+| `PermissionRequest` | 진행 중 job의 권한 요청 | TT decision(allow/deny)을 올리고 답을 훅 출력으로 반영(아래 "권한 요청") |
 
 훅은 `TMUX_PANE`이 대상 pane일 때만 동작한다. 같은 호스트의 다른 claude 세션에는 영향이 없다.
 
@@ -33,6 +34,16 @@ tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ─�
 `session_id`로 연결하고, 이후 그 세션의 훅을 pane의 훅처럼 처리한다. pane이 다시 프롬프트를 받으면 연결을 푼다.
 - 연결은 다음 dispatch가 도착할 때 이뤄진다. 그 전의 백그라운드 훅(사람 입력 포함)은 무시로 집계된다.
 - 작업 도중에 넘기면 진행 중이던 job의 `Stop`은 받지 못해 `busy`가 남는다 — pane에서 다시 입력하면 풀린다.
+
+**권한 요청(PQP9)**: 진행 중인 job에서 claude가 권한을 물으면 decision을 올리고 답을 기다린다. 등급은 서버가
+정한다(L0 정책, L1 hermes, L2 사람이 `tt decide`로 암구호와 함께). 기본값으로 진행하지 않는다.
+- 권한 창은 기다리는 동안에도 떠 있다. 화면이나 원격 제어에서 먼저 답하면 그 답이 쓰이고 decision은 `withdrawn`이 된다.
+- 허용은 훅 출력을 쓴 뒤 `applied`를 보고한다. 거부는 그 도구가 실행되지 않은 채 턴이 끝나야 `applied`다.
+- 아무것도 하지 않는 경우(평소 권한 창): job이 없음, 사람 입력 중, TT 오류, `AskUserQuestion`·`ExitPlanMode`,
+  전체를 TT에 보일 수 없는 긴 요청(2000자 초과). `TT_ADAPTER_DECISION_WAIT_S`(기본 540초) 안에 답이 없으면 철회한다.
+- 토큰·암호 형태의 문자열은 `***`로 가려 올린다. 알려진 형태만 찾으므로 모든 비밀값을 막지는 못한다.
+- pane과 별개로 연 원격 제어 세션(`claude remote-control`)은 TT가 지시를 넣는 세션이 아니므로 대상이 아니다.
+- 훅 제한 시간은 600초여야 한다. 설치기를 다시 실행하면 기존 항목도 갱신된다.
 
 ## 설치 (워커 호스트)
 

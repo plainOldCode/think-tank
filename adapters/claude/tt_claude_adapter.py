@@ -20,7 +20,9 @@
          - UserPromptSubmit: [job:N] → progress running(진짜 수령 ack). 태그 없음 → 사람 입력,
            TT_ADAPTER_HUMAN_HOLD_S(기본 1800초) 동안 자동 입력 정지.
          - Stop: 진행 중 job → progress finished + 마지막 응답 요약 코멘트.
-         - Notification/PermissionRequest/PreCompact 등: 상태 기록(선택 프로토콜은 DSZA).
+         - Notification/PreCompact 등: 상태 기록.
+         - PermissionRequest(작업 중): TT decision을 올리고 답을 훅 출력(allow/deny)으로 반영한다
+           (DSZA/PQP9). 사람 입력 중·답 없음·TT 오류면 출력이 없어 평소 권한 창이 남는다.
          - 모든 훅 = heartbeat(last_hook_at). 진행 중 job이 있으면 서버 last_progress_at 갱신
            (생존 판정 KQJR — pane 무음이 아니라 에이전트 이벤트).
 
@@ -40,6 +42,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -127,7 +130,8 @@ EMPTY = {"jobs": {}, "current": None, "busy": False, "last_hook_at": None,
          "last_hook": None, "human_until": 0, "hooks_seen": 0, "waiting": None,
          "pane_id": None, "config": {}, "reserved": None,
          "bg_session": None,    # KGX3: pane에서 백그라운드로 넘어간 세션의 session_id
-         "ignored": None}       # KGX3: 무시한 훅 집계(ignore_hook)
+         "ignored": None,       # KGX3: 무시한 훅 집계(ignore_hook)
+         "perms": {}}           # PQP9: 결말을 아직 보고하지 않은 권한 decision(id → 상태)
 
 
 _TL = threading.local()
@@ -407,6 +411,16 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._json(400, {"error": "bad json"})
         did, iid, msg = p.get("dispatch_id"), p.get("issue_id"), p.get("message") or ""
+        if self.headers.get("x-tt-command") == "decision":
+            # PQP9: 답은 기다리는 훅이 직접 조회해 반영한다 — 전달은 확인만 하고 키를 보내지 않는다
+            sec = read_secret()
+            got = self.headers.get("authorization") or ""
+            if not sec or not hmac.compare_digest(got.encode(), ("Bearer " + sec).encode()):
+                log("REJECT decision #%s — %s" % (p.get("decision_id"), "401" if sec else "secret 미설정"))
+                return self._json(401 if sec else 503, {"error": "bad secret" if sec
+                                                        else "adapter secret not configured"})
+            log("decision-delivered #%s %s" % (p.get("decision_id"), p.get("answer")))
+            return self._json(200, {"ok": True, "decision_id": p.get("decision_id")})
         if not did or not iid or not msg:
             return self._json(422, {"error": "dispatch_id/issue_id/message 필수"})
         sec = read_secret()
@@ -652,6 +666,194 @@ def on_hook(ev, pane=None):
     return action
 
 
+# ── 작업 중 권한 요청(DSZA/PQP9) — PermissionRequest 훅 ↔ TT decision ────────
+
+# 답에 내용이 필요한 도구 — allow/deny로 대신 답할 수 없다
+PERM_SKIP_TOOLS = ("AskUserQuestion", "ExitPlanMode")
+PERM_QUESTION_MAX, PERM_CONTEXT_MAX = 400, 2000     # 서버가 저장하는 맥락 길이(2000)와 같다
+SECRET_RES = [(re.compile(p, re.I | re.S), r) for p, r in (
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", "***"),
+    (r"\b(gh[pousr]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{10,}", "***"),
+    (r"\b(bearer|basic)\s+[^\s'\"\\]+", r"\1 ***"),
+    (r"(://[^\s/:@]*:)[^\s/@]+@", r"\1***@"),
+    (r"([\w-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|credential)[\w-]*[\"'\\]*\s*[=:]\s*[\"'\\]*)"
+     r"(?!\*\*\*)[^\s\"'\\;&|,}]+", r"\1***"),
+    (r"(--?(?:password|passwd|passphrase|secret|token|api[_-]?key)\s+[\"']?)[^\s\"']+", r"\1***"),
+)]
+
+
+def mask_secrets(text):
+    """알려진 형태의 비밀값을 가린다 — 모든 비밀값을 찾는다는 보장은 없다."""
+    for rx, to in SECRET_RES:
+        text = rx.sub(to, text)
+    return text
+
+
+def _tt_json(method, path, body=None, timeout=10):
+    headers = {"content-type": "application/json"}
+    auth = bearer()
+    if auth:
+        headers["authorization"] = auth
+    req = urllib.request.Request(TT.rstrip("/") + path, method=method, headers=headers,
+                                 data=json.dumps(body, ensure_ascii=False).encode() if body is not None else None)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"null")
+
+
+def _tool_key(ev):
+    raw = json.dumps([ev.get("tool_name"), ev.get("tool_input")], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _close_perm(xid, how, reason=""):
+    """decision 하나의 결말을 한 번만 보고한다. how: applied | withdraw."""
+    with state() as st:
+        e = st["perms"].pop(str(xid), None)
+    if e is None:
+        return False
+    log("decision #%s %s%s" % (xid, how, " — " + reason if reason else ""))
+    try:
+        _tt_json("POST", "/issues/%s/decisions/%s/%s" % (e["issue_id"], xid, how),
+                 {"reason": reason} if reason else {}, timeout=5)
+    except Exception as err:  # noqa: BLE001 — 보고 실패는 기록만
+        log("decision-%s-fail #%s: %s" % (how, xid, err))
+    return True
+
+
+def settle_permissions(ev):
+    """이후 훅으로 앞선 권한 decision의 결말을 확정한다. 자기 session_id의 것만 본다.
+
+    권한 창은 훅이 기다리는 동안에도 떠 있어 화면·원격에서 먼저 답할 수 있다. 먼저 허용되면
+    claude는 훅을 끝내지 않고 늦은 출력을 버리므로, 그 도구의 PostToolUse로 알아낸다."""
+    name, sid = ev.get("hook_event_name"), ev.get("session_id")
+    if not sid:
+        return
+    key = _tool_key(ev) if name == "PostToolUse" else None
+    todo = []
+    with state() as st:
+        for xid, e in st["perms"].items():
+            if e.get("session_id") != sid:
+                continue
+            if key and e["key"] == key:
+                todo.append((xid, "withdraw", "화면에서 먼저 허용되어 이 답은 쓰이지 않음"))
+            elif e["phase"] == "denied" and name == "Stop":
+                todo.append((xid, "applied", ""))        # 턴이 끝날 때까지 그 도구가 실행되지 않았다
+            elif e["phase"] == "waiting" and (name == "Stop" or not _alive(e.get("pid"))):
+                todo.append((xid, "withdraw", "기다리던 훅이 끝남(화면에서 답했거나 중단됨)"))
+    for item in todo:
+        _close_perm(*item)
+
+
+def _permission_question(ev):
+    """(질문, 맥락). 전체를 TT에 담을 수 없으면 None — 못 본 부분이 있는 요청은 승인받지 않는다."""
+    ti = ev.get("tool_input") or {}
+    main = mask_secrets(str(ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("pattern") or ""))
+    context = mask_secrets(json.dumps(ti, ensure_ascii=False))
+    if len(context) > PERM_CONTEXT_MAX:
+        return None
+    q = "%s 권한 요청: %s" % (ev.get("tool_name") or "?", main)
+    if len(q) > PERM_QUESTION_MAX:
+        q = q[:PERM_QUESTION_MAX] + " …(전체는 맥락)"
+    return q, context
+
+
+def permission_decision(ev):
+    """진행 중 job의 PermissionRequest → decision을 올리고 답을 기다린다. 반환 (xid, 답) 또는 None.
+
+    None이면 훅이 아무것도 출력하지 않아 평소 권한 창이 남는다(기본값으로 진행하지 않는다)."""
+    if ev.get("tool_name") in PERM_SKIP_TOOLS:
+        return None
+    with state() as st:
+        cur = st.get("current")
+        job = st["jobs"].get(str(cur)) if cur else None
+        if not job or job.get("finished_at") or human_in_control(st):
+            return None
+        issue_id = job["issue_id"]
+    asked = _permission_question(ev)
+    if asked is None:
+        log("decision-skip #%s — 요청이 길어 전체를 보일 수 없음, 평소 권한 창" % cur)
+        return None
+    # 올린 뒤 기록하기 전에 종료되면 decision이 열린 채 남는다 — 그 사이의 SIGTERM은 미룬다
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        d = _tt_json("POST", "/issues/%s/decisions" % issue_id,
+                     {"agent": AGENT, "kind": "permission", "question": asked[0],
+                      "options": ["allow", "deny"], "dispatch_id": int(cur), "context": asked[1]})
+        xid = str(d["id"])
+        with state() as st:
+            st["perms"][xid] = {"issue_id": issue_id, "session_id": ev.get("session_id"),
+                                "key": _tool_key(ev), "phase": "waiting", "pid": os.getpid(), "at": now()}
+            st["waiting"] = {"hook": "PermissionRequest", "at": now(), "decision_id": d["id"],
+                             "level": d.get("level"), "type": ev.get("tool_name") or "", "message": ""}
+    except Exception as e:  # noqa: BLE001
+        log("decision-fail #%s: %s" % (cur, e))
+        return None
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    log("decision #%s raised (%s) #%s" % (xid, d.get("level"), cur))
+    deadline, beat = now() + _f("TT_ADAPTER_DECISION_WAIT_S", 540), now()
+    while d.get("status") == "open" and now() < deadline:
+        time.sleep(_f("TT_ADAPTER_DECISION_POLL_S", 2))
+        if xid not in read_state()["perms"]:
+            return None                                  # 다른 훅이 결말을 확정했다
+        if now() - beat >= _f("TT_ADAPTER_HEARTBEAT_S", 60):
+            beat = now()                                 # 답을 기다리는 job은 멈춘 것이 아니다(KQJR)
+            progress(issue_id, cur, "running")
+        try:
+            rows = _tt_json("GET", "/issues/%s/decisions" % issue_id)
+            d = next((r for r in rows if str(r.get("id")) == xid), d)
+        except Exception as e:  # noqa: BLE001 — 일시 오류는 다음 조회에서
+            log("decision-poll-fail #%s: %s" % (xid, e))
+    if d.get("status") != "answered" or d.get("answer") not in ("allow", "deny"):
+        _close_perm(xid, "withdraw", "제한 시간 안에 답이 없어 화면의 권한 창에 맡김")
+        return None
+    return xid, d["answer"], d.get("level"), d.get("answered_via")
+
+
+def run_permission(ev):
+    """답을 받아 훅 출력으로 쓰고, 쓴 뒤에 결말을 보고한다."""
+    def stop(*_):
+        # claude는 화면에서 거부·중단하면 훅에 SIGTERM을 보낸다
+        raise SystemExit(143)
+    old = signal.signal(signal.SIGTERM, stop) if threading.current_thread() is threading.main_thread() else None
+    try:
+        got = permission_decision(ev)
+        if got is None:
+            return
+        xid, answer, level, via = got
+        with state() as st:
+            e = st["perms"].get(xid)
+            if e is None:
+                return
+            e["phase"] = "denied" if answer == "deny" else "allowed"
+        dec = {"behavior": answer}
+        if answer == "deny":
+            dec["message"] = "TT decision #%s에서 거부됨(%s, %s)" % (xid, level, via or "-")
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                                            "decision": dec}}, ensure_ascii=False))
+        sys.stdout.flush()
+        if answer == "allow":
+            _close_perm(xid, "applied")
+        # 거부는 여기서 확정하지 않는다 — 화면에서 먼저 허용했을 수 있다(settle_permissions)
+    except SystemExit:
+        with state() as st:
+            mine = [x for x, e in st["perms"].items() if e.get("pid") == os.getpid()]
+        for x in mine:
+            _close_perm(x, "withdraw", "화면에서 거부하거나 중단함")
+        raise
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGTERM, old)
+
+
 def adopt_config():
     """훅 프로세스: 환경변수로 주지 않은 설정은 수신기가 상태에 남긴 값을 쓴다."""
     global TT, TARGET, AGENT, MACHINE, TMUX, SECRET_FILE, HUMAN_HOLD_S
@@ -675,7 +877,13 @@ def hook_main():
         return 0
     adopt_config()
     try:
-        on_hook(ev)
+        settle_permissions(ev)
+    except Exception as e:  # noqa: BLE001
+        log("settle-error %s: %s" % (ev.get("hook_event_name"), e))
+    try:
+        action = on_hook(ev)
+        if ev.get("hook_event_name") == "PermissionRequest" and not action.startswith("ignored"):
+            run_permission(ev)
     except Exception as e:  # noqa: BLE001 — 훅 실패가 claude를 막으면 안 된다
         log("hook-error %s: %s" % (ev.get("hook_event_name"), e))
     return 0
