@@ -20,7 +20,9 @@
          - UserPromptSubmit: [job:N] → progress running(진짜 수령 ack). 태그 없음 → 사람 입력,
            TT_ADAPTER_HUMAN_HOLD_S(기본 1800초) 동안 자동 입력 정지.
          - Stop: 진행 중 job → progress finished + 마지막 응답 요약 코멘트.
-         - Notification/PermissionRequest/PreCompact 등: 상태 기록(선택 프로토콜은 DSZA).
+         - Notification/PreCompact 등: 상태 기록.
+         - PermissionRequest(작업 중): TT decision을 올리고 답을 훅 출력(allow/deny)으로 반영한다
+           (DSZA/PQP9). 사람 입력 중·답 없음·TT 오류면 출력이 없어 평소 권한 창이 남는다.
          - 모든 훅 = heartbeat(last_hook_at). 진행 중 job이 있으면 서버 last_progress_at 갱신
            (생존 판정 KQJR — pane 무음이 아니라 에이전트 이벤트).
 
@@ -40,10 +42,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -127,7 +131,8 @@ EMPTY = {"jobs": {}, "current": None, "busy": False, "last_hook_at": None,
          "last_hook": None, "human_until": 0, "hooks_seen": 0, "waiting": None,
          "pane_id": None, "config": {}, "reserved": None,
          "bg_session": None,    # KGX3: pane에서 백그라운드로 넘어간 세션의 session_id
-         "ignored": None}       # KGX3: 무시한 훅 집계(ignore_hook)
+         "ignored": None,       # KGX3: 무시한 훅 집계(ignore_hook)
+         "perms": {}}           # PQP9: 결말을 아직 보고하지 않은 권한 decision(id → 상태)
 
 
 _TL = threading.local()
@@ -407,6 +412,16 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._json(400, {"error": "bad json"})
         did, iid, msg = p.get("dispatch_id"), p.get("issue_id"), p.get("message") or ""
+        if self.headers.get("x-tt-command") == "decision":
+            # PQP9: 답은 기다리는 훅이 직접 조회해 반영한다 — 전달은 확인만 하고 키를 보내지 않는다
+            sec = read_secret()
+            got = self.headers.get("authorization") or ""
+            if not sec or not hmac.compare_digest(got.encode(), ("Bearer " + sec).encode()):
+                log("REJECT decision #%s — %s" % (p.get("decision_id"), "401" if sec else "secret 미설정"))
+                return self._json(401 if sec else 503, {"error": "bad secret" if sec
+                                                        else "adapter secret not configured"})
+            log("decision-delivered #%s %s" % (p.get("decision_id"), p.get("answer")))
+            return self._json(200, {"ok": True, "decision_id": p.get("decision_id")})
         if not did or not iid or not msg:
             return self._json(422, {"error": "dispatch_id/issue_id/message 필수"})
         sec = read_secret()
@@ -504,6 +519,7 @@ def serve():
                         "tmux": TMUX, "secret_file": SECRET_FILE,
                         "human_hold_s": _f("TT_ADAPTER_HUMAN_HOLD_S", HUMAN_HOLD_DEFAULT_S)}
     log("listening %s:%d target=%s pane=%s" % (BIND, PORT, TARGET, pid))
+    threading.Thread(target=perm_sweeper, daemon=True).start()
     srv.serve_forever()
 
 
@@ -652,6 +668,471 @@ def on_hook(ev, pane=None):
     return action
 
 
+# ── 작업 중 권한 요청(DSZA/PQP9) — PermissionRequest 훅 ↔ TT decision ────────
+
+# 답에 내용이 필요한 도구 — allow/deny로 대신 답할 수 없다
+PERM_SKIP_TOOLS = ("AskUserQuestion", "ExitPlanMode")
+PERM_QUESTION_MAX, PERM_CONTEXT_MAX = 400, 2000     # 서버가 저장하는 맥락 길이(2000)와 같다
+PERM_ORPHAN_S = 600                                 # 응답을 못 받은 생성이 서버에 나타나기를 기다리는 한도
+PERM_RETRY_S = 30                                   # 결말 보고 재시도 간격
+
+_SECRET_KEY = r"[\w.-]*(?:password|passwd|passphrase|secret|token|(?:api|private|access)[_-]?key|credential)[\w.-]*"
+SECRET_KEY_RE = re.compile(_SECRET_KEY + r"|(?:proxy-)?authorization|(?:set-)?cookies?|pass|pwd|passcode", re.I)
+SECRET_NAME_RE = re.compile(r"-{0,2}(?:%s):?|-u|--(?:proxy-)?user" % SECRET_KEY_RE.pattern, re.I)
+# 글자 모양만으로 알아보는 토큰 — 공백·따옴표·연산자를 품지 않으므로 그 자리만 지워도 안전하다
+TOKEN_RE = re.compile(r"\b(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{10,}")
+PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+# 앞말로 알아보는 값: 인증·쿠키 헤더, URL 암호
+SHAPE_RE = re.compile(
+    r"(?P<head>(?:\b(?:proxy-)?authorization|\b(?:set-)?cookie)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?"
+    r"(?:(?:bearer|basic|token|digest)\s+)?|\bbearer\s+)|(?P<url>://[^\s/:@'\"]*:)", re.I)
+# -u user:암호 · --user=… · curl -b a=b — 뒤의 셸 단어 하나를 본다
+USER_FLAG_RE = re.compile(r"(?<![\w-])(?:-[a-z]*?u|--(?:proxy-)?user)(?:\s+|=|(?=\S))", re.I)
+COOKIE_FLAG_RE = re.compile(r"(?<![\w-])(?:-b|--cookie)(?:\s+|=|(?=\S))")
+# 이름으로 알아보는 값: KEY=값 · "key": 값 · --key 값 · sshpass -p 값
+SECRET_VALUE_RE = re.compile(r"%s(?:\\?[\"'])?(?P<sep>\s*\+?[=:]\s*)|(?<![\w-])--?%s\s+|\bsshpass\s+-p\s*"
+                             % (_SECRET_KEY, _SECRET_KEY), re.I)
+_SUBSTITUTION = re.compile(r"\$\(|`|[<>]\(")          # 가리면 실행될 명령까지 숨는다
+
+
+class Unsure(Exception):
+    """비밀값의 끝을 확신할 수 없다 — 일부만 가리거나 명령을 숨기느니 TT에 올리지 않는다."""
+
+
+def _close_quote(text, i, q):
+    """text[i]의 따옴표 q를 닫는 위치 다음. q가 '\\"'처럼 이스케이프된 따옴표면 같은 모양으로 닫힌다."""
+    m = re.compile(r"(?<!\\)" + re.escape(q)).search(text, i + len(q)) if len(q) == 2 else \
+        re.compile(r"(?:\\.|[^\"\\])*\"" if q == '"' else r"[^']*'", re.S).match(text, i + 1)
+    if not m:
+        raise Unsure("닫히지 않은 따옴표")
+    return m.end()
+
+
+def _shell_quote_at(text, end):
+    """text[:end]를 읽은 뒤의 따옴표 상태('' · "'" · '"')."""
+    q, i = "", 0
+    while i < end:
+        c = text[i]
+        if c == "\\" and q != "'":
+            i += 2
+            continue
+        if c in "'\"" and q in ("", c):
+            q = "" if q else c
+        i += 1
+    return q
+
+
+def _value_end(text, i, q, loose):
+    """i에서 시작하는 비밀값이 끝나는 위치. 확신할 수 없으면 Unsure."""
+    def boundary(j, stop):
+        if j < len(text) and not text[j].isspace() and text[j] not in stop:
+            raise Unsure("값이 이어 붙어 있음")
+        return j
+    if text[i:i + 2] in ('\\"', "\\'"):
+        return boundary(_close_quote(text, i, text[i:i + 2]), ",}])&;|" + q)
+    if q:                                                # 따옴표 안의 JSON·폼·헤더·원격 명령
+        if text[i:i + 1] in ("'", '"') and text[i] != q:
+            return boundary(_close_quote(text, i, text[i]), ",}])&;|" + q)
+        j = i
+        while j < len(text) and text[j] != q and text[j] not in "&\n":
+            if text[j].isspace() or text[j] in ";|":
+                raise Unsure("따옴표 안에서 값의 끝이 모호함")
+            j += 2 if text[j] == "\\" else 1
+        if text[j:j + 1] == q:
+            boundary(j + 1, ";&|)")                      # 'password=''…' 처럼 이어 붙인 값
+        return j
+    j = i
+    while j < len(text) and not text[j].isspace() and text[j] not in ";&|<>()":
+        j = _close_quote(text, j, text[j]) if text[j] in "'\"" else j + (2 if text[j] == "\\" else 1)
+    if text[j:j + 1] == "(":
+        raise Unsure("값 안의 괄호")
+    if loose and not re.match(r"[ \t]*(?:[\n;&|]|$)", text[j:]):
+        raise Unsure("값에 공백이 있을 수 있음")           # `password: a b` — 셸 대입이 아니다
+    return j
+
+
+def _word_end(text, i, q):
+    """i가 속한 셸 단어의 끝. q는 i에서의 따옴표 상태."""
+    j = i
+    if q:
+        m = re.compile(r"(?:\\.|[^\"\\])*\"" if q == '"' else r"[^']*'", re.S).match(text, i)
+        if not m:
+            raise Unsure("닫히지 않은 따옴표")
+        j = m.end()
+    while j < len(text) and not text[j].isspace() and text[j] not in ";&|<>()":
+        j = _close_quote(text, j, text[j]) if text[j] in "'\"" else j + (2 if text[j] == "\\" else 1)
+    return min(j, len(text))
+
+
+def _inert_end(text, i, end, q):
+    """text[i:end]가 한 덩어리 값일 때만 그 끝을 돌려준다(닫는 따옴표는 남긴다).
+
+    공백·연산자·치환이 있으면 값이 더 이어지거나 실행될 명령이 섞인 것일 수 있다."""
+    if q and text[end - 1:end] == q:
+        end -= 1
+    m = re.search(r"['\"]", text[i:end])
+    if m and q and re.match(r"[,}\]]", text[i + m.end():end]):
+        end = i + m.start()                              # 따옴표 안의 JSON — 뒤 항목은 숨기지 않는다
+    elif m:
+        raise Unsure("값에 따옴표가 이어 붙어 있음")
+    if re.search(r"[\s;&|<>()$`\\]", text[i:end]):
+        raise Unsure("값의 경계가 모호함")
+    return end
+
+
+def _shape_spans(text):
+    """앞말·옵션으로 알아본 비밀값의 (시작, 끝)."""
+    for m in SHAPE_RE.finditer(text):
+        i = m.end()
+        q = _shell_quote_at(text, i)
+        if m.group("head") and _shell_quote_at(text, m.start()) != q:
+            raise Unsure("헤더 이름과 값의 따옴표가 다름")
+        if m.group("head") and not q and re.search(r"\s", m.group(0)):
+            raise Unsure("따옴표 없는 헤더")
+        end = _word_end(text, i, q)
+        if m.group("url"):
+            end = text.rfind("@", i, end)
+            if end < 0:
+                continue                                 # host:port
+            q = ""
+        yield i, _inert_end(text, i, end, q)
+    flags = [(USER_FLAG_RE, ":")]
+    if re.search(r"\bcurl\b", text):
+        flags.append((COOKIE_FLAG_RE, "="))
+    for rx, mark in flags:
+        for m in rx.finditer(text):
+            i = m.end()
+            q = _shell_quote_at(text, i)
+            end = _word_end(text, i, q)
+            at = text.find(mark, i, end)
+            if at < 0:
+                continue                                 # sort -u · git push -u origin
+            if q:
+                raise Unsure("따옴표 안의 명령에 있는 암호 옵션")
+            word = text[i:end]
+            q = word[0] if word[0] in "'\"" and word[-1:] == word[0] else ""
+            yield at + 1, _inert_end(text, at + 1, end, q)
+
+
+def _value_spans(text):
+    """이름으로 알아본 비밀값의 (시작, 끝)."""
+    pos = 0
+    for m in SECRET_VALUE_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        i, sep = m.end(), m.group("sep")
+        pos = end = _value_end(text, i, _shell_quote_at(text, i), bool(sep) and sep not in ("=", "+="))
+        value = text[i:end]
+        name = re.match(r"[\w.-]*", m.group(0)).group(0)
+        if _SUBSTITUTION.search(value):
+            raise Unsure("비밀값 자리에 명령 치환")
+        if re.search(r"(?:cmd|command|exec|helper|script|program)", m.group(0), re.I):
+            raise Unsure("값이 실행될 명령일 수 있음")
+        rest = text[:m.start()] + text[end:]
+        if name and re.search(r"\$\{?!?%s\b" % re.escape(name), rest):
+            raise Unsure("가린 값을 뒤에서 다시 씀")
+        if re.search(r"[\s;&|<>()]", value) and re.search(r"[$`]|\beval\b|(?<!\S)-\w*c(?!\S)", rest):
+            raise Unsure("가린 값이 명령으로 실행될 수 있음")
+        if end > i:
+            yield i, end
+
+
+def mask_command(text):
+    """셸 명령에서 비밀값을 가린다. 알려진 형태만 찾는다 — 모든 비밀값을 찾는다는 보장은 없다.
+
+    모든 형태가 같은 규칙을 따른다: 값의 끝은 셸 따옴표로 정하고, 확신할 수 없으면 Unsure."""
+    if PEM_RE.search(text):
+        raise Unsure("개인 키 본문")
+    text = TOKEN_RE.sub("***", text)
+    user = any(":" in text[m.end():] for m in USER_FLAG_RE.finditer(text))
+    if not (SECRET_VALUE_RE.search(text) or user or COOKIE_FLAG_RE.search(text)
+            or any(m.group("head") or "@" in text[m.end():] for m in SHAPE_RE.finditer(text))):
+        return text
+    if "<<" in text or "$'" in text or "\\\n" in text or re.search(r"(?<!\S)#", text) \
+            or _shell_quote_at(text, len(text)):
+        raise Unsure("따옴표를 확실히 읽을 수 없는 명령")
+    out, pos = [], 0
+    for i, end in sorted([*_shape_spans(text), *_value_spans(text)]):
+        if i >= pos:
+            out += [text[pos:i], "***"]
+        pos = max(pos, end)                              # 겹친 값은 합쳐서 모두 가린다
+    return "".join(out) + text[pos:]
+
+
+def mask_input(tool, value, key=""):
+    """도구 입력 전체에서 비밀값을 가린 사본. JSON으로 만들기 전의 원래 값에 적용한다."""
+    if SECRET_KEY_RE.fullmatch(key):
+        return "***"                                     # 값이 객체·배열·숫자여도 통째로 가린다
+    if isinstance(value, (dict, list)):
+        # {"name": "password", "value": …} · ["--password", …] — 이름과 값이 따로 놓여 짝을 정할 수 없다
+        if any(isinstance(v, str) and SECRET_NAME_RE.fullmatch(v.strip())
+               for v in (value.values() if isinstance(value, dict) else value)):
+            raise Unsure("비밀 항목의 이름과 값이 떨어져 있음")
+        if isinstance(value, list):
+            return [mask_input(tool, v) for v in value]
+        return {mask_input(tool, str(k)): mask_input(tool, v, str(k)) for k, v in value.items()}
+    if not isinstance(value, str):
+        return value
+    if tool == "Bash" and key == "command" or key.lower() in ("command", "cmd", "script"):
+        return mask_command(value)
+    if SECRET_VALUE_RE.search(value) or PEM_RE.search(value) or any(
+            m.group("head") or "@" in value[m.end():] for m in SHAPE_RE.finditer(value)) \
+            or re.search(r"\bcurl\b", value) and mask_command(value) != value:
+        raise Unsure("본문에 비밀값으로 보이는 항목")       # 파일 내용 등 — 값의 끝을 정할 문법이 없다
+    return TOKEN_RE.sub("***", value)
+
+
+def _tt_json(method, path, body=None, timeout=10):
+    headers = {"content-type": "application/json"}
+    auth = bearer()
+    if auth:
+        headers["authorization"] = auth
+    req = urllib.request.Request(TT.rstrip("/") + path, method=method, headers=headers,
+                                 data=json.dumps(body, ensure_ascii=False).encode() if body is not None else None)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"null")
+
+
+def _tool_key(ev):
+    raw = json.dumps([ev.get("tool_name"), ev.get("tool_input")], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _send_close(xid, how, reason=""):
+    """결말을 서버에 보내고, 서버가 확인했을 때만 기록을 지운다. 실패하면 남겨 두고 False."""
+    with state() as st:
+        e = st["perms"].get(str(xid))
+        if e is None:
+            return True
+        e.setdefault("closing", {"how": how, "reason": reason})     # 먼저 정한 결말을 바꾸지 않는다
+        e["tried_at"] = now()
+        e = dict(e)
+    how, reason = e["closing"]["how"], e["closing"]["reason"]
+    base = "/issues/%s/decisions" % e["issue_id"]
+    try:
+        if how == "orphan":
+            # 생성 응답을 못 받았다 — 서버에 만들어졌다면 아무도 기다리지 않는 decision이다
+            with state() as st:
+                known = set(st["perms"])
+            # L0 규칙이나 빠른 답이면 이미 answered다 — 아직 반영되지 않은 것은 모두 철회한다
+            lost = [r for r in _tt_json("GET", base, timeout=5)
+                    if r.get("agent") == AGENT and r.get("status") in ("open", "answered")
+                    and str(r.get("id")) not in known and r.get("dispatch_id") == e["dispatch_id"]
+                    and r.get("question") == e["question"]]
+            for r in lost:
+                _tt_json("POST", "%s/%s/withdraw" % (base, r["id"]), {"reason": reason}, timeout=5)
+            if not lost and now() - e["at"] < PERM_ORPHAN_S:
+                return True                              # 늦게 저장될 수 있다 — 기록을 남겨 다시 찾는다
+        else:
+            _tt_json("POST", "%s/%s/%s" % (base, xid, how), {"reason": reason} if reason else {}, timeout=5)
+    except urllib.error.HTTPError as err:
+        if err.code not in (404, 409):                   # 404·409 = 서버에 이미 다른 결말이 있다
+            log("decision-%s-fail #%s: %s — 뒤에 다시 보냄" % (how, xid, err))
+            return False
+        log("decision #%s %s — 서버 %d, 종결" % (xid, how, err.code))
+    except Exception as err:  # noqa: BLE001
+        log("decision-%s-fail #%s: %s — 뒤에 다시 보냄" % (how, xid, err))
+        return False
+    else:
+        log("decision #%s %s%s" % (xid, how, " — " + reason if reason else ""))
+    with state() as st:
+        st["perms"].pop(str(xid), None)
+    return True
+
+
+def _close_perm(xid, how, reason=""):
+    """decision의 결말을 정하고 보고한다. how: applied | withdraw."""
+    return _send_close(xid, how, reason)
+
+
+def flush_perms(force=False):
+    """끝난 훅이 남긴 decision을 철회하고, 서버에 못 보낸 결말을 다시 보낸다(훅과 수신기가 함께 부른다)."""
+    with state() as st:
+        for e in st["perms"].values():
+            if not e.get("closing") and e["phase"] in ("waiting", "writing") and not _alive(e.get("pid")):
+                e["closing"] = {"how": "withdraw", "reason": "기다리던 훅이 끝남(화면에서 답했거나 중단됨)"}
+        due = [x for x, e in st["perms"].items() if e.get("closing")
+               and (force or now() - (e.get("tried_at") or 0) >= PERM_RETRY_S)]
+    for xid in due:
+        if not _send_close(xid, ""):
+            break                                        # TT가 응답하지 않는 동안 훅을 오래 붙잡지 않는다
+
+
+def perm_sweeper():
+    while True:
+        time.sleep(PERM_RETRY_S)
+        try:
+            flush_perms()
+        except Exception as e:  # noqa: BLE001
+            log("perm-sweep-error %s" % e)
+
+
+def settle_permissions(ev):
+    """이후 훅으로 앞선 권한 decision의 결말을 확정한다. 자기 session_id의 것만 본다.
+
+    권한 창은 훅이 기다리는 동안에도 떠 있어 화면·원격에서 먼저 답할 수 있다. 먼저 허용되면
+    claude는 훅을 끝내지 않고 늦은 출력을 버리므로, 그 도구의 PostToolUse로 알아낸다."""
+    name, sid = ev.get("hook_event_name"), ev.get("session_id")
+    if not read_state()["perms"]:
+        return
+    key = _tool_key(ev) if name == "PostToolUse" else None
+    with state() as st:
+        for e in st["perms"].values():
+            if not sid or e.get("session_id") != sid or e.get("closing"):
+                continue
+            if key and e["key"] == key:
+                e["closing"] = {"how": "withdraw", "reason": "화면에서 먼저 허용되어 이 답은 쓰이지 않음"}
+            elif name == "Stop" and e["phase"] == "denied":
+                e["closing"] = {"how": "applied", "reason": ""}   # 턴이 끝날 때까지 실행되지 않았다
+            elif name == "Stop":
+                e["closing"] = {"how": "withdraw", "reason": "답이 반영되지 않은 채 턴이 끝남"}
+    flush_perms(force=name == "Stop")
+
+
+def _permission_question(ev):
+    """(질문, 맥락). 전체를 TT에 담을 수 없거나 비밀값을 확실히 가릴 수 없으면 None."""
+    tool = ev.get("tool_name") or "?"
+    raw = ev.get("tool_input") or {}
+    if len(json.dumps(raw, ensure_ascii=False)) > 4 * PERM_CONTEXT_MAX:
+        return None
+    try:
+        ti = mask_input(tool, raw)
+    except Unsure as e:
+        log("decision-unsure %s — %s" % (tool, e))
+        return None
+    main = str(ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("pattern") or "")
+    context = json.dumps(ti, ensure_ascii=False)
+    if len(context) > PERM_CONTEXT_MAX:
+        return None
+    q = "%s 권한 요청: %s" % (tool, main)
+    if len(q) > PERM_QUESTION_MAX:
+        q = q[:PERM_QUESTION_MAX] + " …(전체는 맥락)"
+    return q, context
+
+
+def permission_decision(ev):
+    """진행 중 job의 PermissionRequest → decision을 올리고 답을 기다린다. 반환 (xid, 답) 또는 None.
+
+    None이면 훅이 아무것도 출력하지 않아 평소 권한 창이 남는다(기본값으로 진행하지 않는다)."""
+    if ev.get("tool_name") in PERM_SKIP_TOOLS:
+        return None
+    with state() as st:
+        cur = st.get("current")
+        job = st["jobs"].get(str(cur)) if cur else None
+        if not job or job.get("finished_at") or human_in_control(st):
+            return None
+        issue_id = job["issue_id"]
+    asked = _permission_question(ev)
+    if asked is None:
+        log("decision-skip #%s — 전체를 안전하게 보일 수 없는 요청, 평소 권한 창" % cur)
+        return None
+    # 올린 뒤 기록하기 전에 종료되면 decision이 열린 채 남는다 — 그 사이의 SIGTERM은 미룬다
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        d = _tt_json("POST", "/issues/%s/decisions" % issue_id,
+                     {"agent": AGENT, "kind": "permission", "question": asked[0],
+                      "options": ["allow", "deny"], "dispatch_id": int(cur), "context": asked[1]})
+        xid = str(d["id"])
+        with state() as st:
+            st["perms"][xid] = {"issue_id": issue_id, "session_id": ev.get("session_id"),
+                                "key": _tool_key(ev), "phase": "waiting", "pid": os.getpid(), "at": now()}
+            st["waiting"] = {"hook": "PermissionRequest", "at": now(), "decision_id": d["id"],
+                             "level": d.get("level"), "type": ev.get("tool_name") or "", "message": ""}
+    except Exception as e:  # noqa: BLE001
+        log("decision-fail #%s: %s" % (cur, e))
+        if isinstance(e, urllib.error.HTTPError) and e.code < 500:
+            return None                                  # 서버가 거절 — 만들어지지 않았다
+        # 응답을 못 받음 — 서버에는 만들어졌을 수 있다
+        with state() as st:
+            st["perms"]["?%s-%d" % (cur, os.getpid())] = {
+                "issue_id": issue_id, "session_id": ev.get("session_id"), "key": "", "phase": "waiting",
+                "pid": os.getpid(), "at": now(), "dispatch_id": int(cur), "question": asked[0].strip(),
+                "tried_at": now(), "closing": {"how": "orphan", "reason": "생성 응답을 받지 못해 기다리지 않음"}}
+        return None
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    log("decision #%s raised (%s) #%s" % (xid, d.get("level"), cur))
+    deadline, beat = now() + _f("TT_ADAPTER_DECISION_WAIT_S", 540), now()
+    while d.get("status") == "open" and now() < deadline:
+        time.sleep(_f("TT_ADAPTER_DECISION_POLL_S", 2))
+        mine = read_state()["perms"].get(xid)
+        if not mine or mine.get("closing"):
+            return None                                  # 다른 훅이 결말을 확정했다
+        if now() - beat >= _f("TT_ADAPTER_HEARTBEAT_S", 60):
+            beat = now()                                 # 답을 기다리는 job은 멈춘 것이 아니다(KQJR)
+            progress(issue_id, cur, "running")
+        try:
+            rows = _tt_json("GET", "/issues/%s/decisions" % issue_id)
+            d = next((r for r in rows if str(r.get("id")) == xid), d)
+        except Exception as e:  # noqa: BLE001 — 일시 오류는 다음 조회에서
+            log("decision-poll-fail #%s: %s" % (xid, e))
+    if d.get("status") != "answered" or d.get("answer") not in ("allow", "deny"):
+        _close_perm(xid, "withdraw", "제한 시간 안에 답이 없어 화면의 권한 창에 맡김")
+        return None
+    return xid, d["answer"], d.get("level"), d.get("answered_via")
+
+
+def run_permission(ev):
+    """답을 받아 훅 출력으로 쓰고, 쓴 뒤에 결말을 보고한다."""
+    def stop(*_):
+        # claude는 화면에서 거부·중단하면 훅에 SIGTERM을 보낸다
+        raise SystemExit(143)
+    old = signal.signal(signal.SIGTERM, stop) if threading.current_thread() is threading.main_thread() else None
+    try:
+        got = permission_decision(ev)
+        if got is None:
+            return
+        xid, answer, level, via = got
+        dec = {"behavior": answer}
+        if answer == "deny":
+            dec["message"] = "TT decision #%s에서 거부됨(%s, %s)" % (xid, level, via or "-")
+        text = json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                                  "decision": dec}}, ensure_ascii=False)
+        with state() as st:
+            e = st["perms"].get(xid)
+            if e is None or e.get("closing"):
+                return
+            e["phase"] = "writing"
+        # 출력에 성공한 뒤에만 반영 가능 상태로 바꾼다 — 그 사이의 SIGTERM은 미룬다
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            with state() as st:
+                if xid in st["perms"]:
+                    st["perms"][xid]["phase"] = "denied" if answer == "deny" else "allowed"
+        except (OSError, ValueError) as err:
+            log("decision-output-fail #%s: %s" % (xid, err))
+            _close_perm(xid, "withdraw", "답을 claude에 전달하지 못함")
+            return
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        if answer == "allow":
+            _close_perm(xid, "applied")
+        # 거부는 여기서 확정하지 않는다 — 화면에서 먼저 허용했을 수 있다(settle_permissions)
+    except SystemExit:
+        with state() as st:
+            mine = {x: e["phase"] for x, e in st["perms"].items()
+                    if e.get("pid") == os.getpid() and not e.get("closing")}
+        for x, phase in mine.items():
+            if phase == "allowed":
+                _close_perm(x, "applied")
+            elif phase != "denied":
+                _close_perm(x, "withdraw", "화면에서 거부하거나 중단함")
+        raise
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGTERM, old)
+
+
 def adopt_config():
     """훅 프로세스: 환경변수로 주지 않은 설정은 수신기가 상태에 남긴 값을 쓴다."""
     global TT, TARGET, AGENT, MACHINE, TMUX, SECRET_FILE, HUMAN_HOLD_S
@@ -675,7 +1156,13 @@ def hook_main():
         return 0
     adopt_config()
     try:
-        on_hook(ev)
+        settle_permissions(ev)
+    except Exception as e:  # noqa: BLE001
+        log("settle-error %s: %s" % (ev.get("hook_event_name"), e))
+    try:
+        action = on_hook(ev)
+        if ev.get("hook_event_name") == "PermissionRequest" and not action.startswith("ignored"):
+            run_permission(ev)
     except Exception as e:  # noqa: BLE001 — 훅 실패가 claude를 막으면 안 된다
         log("hook-error %s: %s" % (ev.get("hook_event_name"), e))
     return 0
