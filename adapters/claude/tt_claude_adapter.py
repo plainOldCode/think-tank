@@ -12,8 +12,10 @@
          - 바쁨 = 훅 상태(UserPromptSubmit~Stop 사이). 훅을 한 번도 못 본 경우만 pane 글자 보조.
          - human-in-control(태그 없는 프롬프트 = 사람 입력) 중이면 503 — 서버가 재시도한다.
          - 응답 후 백그라운드로 수령 확인을 기다리고, 없으면 Enter를 한 번 더(Enter 유실 복구).
-           그래도 없으면 ENTER-LOST 기록 + progress failed(미제출) — 조용히 사라지지 않는다.
-  hook   claude 훅 명령(settings.json hooks). stdin JSON. 지정 pane(TMUX_PANE)이 아니면 무동작.
+           그래도 없으면 ENTER-LOST 기록 + progress failed(수령 미확인) — 조용히 사라지지 않는다.
+  hook   claude 훅 명령(settings.json hooks). stdin JSON. 지정 pane(TMUX_PANE)이 아니면 무동작
+         (건수·사유는 상태·/health의 ignored). 단, pane의 대화가 백그라운드로 넘어가면 훅에
+         TMUX_PANE이 없다 — 우리가 입력한 [job:N]을 받은 세션만 session_id로 연결한다(KGX3).
          - UserPromptSubmit: [job:N] → progress running(진짜 수령 ack). 태그 없음 → 사람 입력,
            TT_ADAPTER_HUMAN_HOLD_S(기본 1800초) 동안 자동 입력 정지.
          - Stop: 진행 중 job → progress finished + 마지막 응답 요약 코멘트.
@@ -122,7 +124,9 @@ def bearer():
 
 EMPTY = {"jobs": {}, "current": None, "busy": False, "last_hook_at": None,
          "last_hook": None, "human_until": 0, "hooks_seen": 0, "waiting": None,
-         "pane_id": None, "config": {}, "reserved": None}
+         "pane_id": None, "config": {}, "reserved": None,
+         "bg_session": None,    # KGX3: pane에서 백그라운드로 넘어간 세션의 session_id
+         "ignored": None}       # KGX3: 무시한 훅 집계(ignore_hook)
 
 
 _TL = threading.local()
@@ -211,9 +215,11 @@ def send_enter(guard=None):
 
 # ── TT ──────────────────────────────────────────────────────────────────────
 
-def progress(issue_id, did, state_name, comment=None):
-    body = {"state": state_name, "machine": MACHINE, "session": "%s@%s" % (AGENT, TARGET),
-            "ts": iso()}
+def progress(issue_id, did, state_name, comment=None, late=False):
+    # KGX3: 서버는 (dispatch, session)마다 코멘트 있는 종료 보고를 한 번만 받는다. 수령 미확인으로
+    # failed를 보고한 job이 뒤늦게 수령되면 session을 구분해야 finished가 버려지지 않는다.
+    body = {"state": state_name, "machine": MACHINE,
+            "session": "%s@%s%s" % (AGENT, TARGET, "+late" if late else ""), "ts": iso()}
     if comment:
         body.update(comment=comment[:4000], author="adapter:%s" % AGENT)
     headers = {"content-type": "application/json", "x-tt-dispatch": str(did)}
@@ -310,7 +316,7 @@ def _cancel(did, why, comment):
 
 
 def watch_ack(did):
-    """응답 뒤 수령 확인 대기 — 없으면 Enter 1회 재전송, 그래도 없으면 미제출 보고.
+    """응답 뒤 수령 확인 대기 — 없으면 Enter 1회 재전송, 그래도 없으면 수령 미확인 보고.
     키를 보내기 직전마다 예약 소유·사람 제어를 확인한다(사람이 끼어들면 취소)."""
     wait = _f("TT_ADAPTER_ACK_WAIT_S", 8)
     for attempt in ("first", "enter-retry"):
@@ -335,8 +341,10 @@ def watch_ack(did):
                         send_enter(guard=ok)   # 잠금 안·키 직전 재확인
                     except Exception as e:  # noqa: BLE001
                         log("enter-retry-fail #%s: %s" % (did, e))
-    if _cancel(did, "ENTER-LOST", "adapter:%s dispatch#%s 미제출 — 입력 후 수령 훅(UserPromptSubmit) 없음, "
-               "Enter 재전송 후에도 없음. 서버 재발령 필요." % (AGENT, did)):
+    if _cancel(did, "ENTER-LOST", "adapter:%s dispatch#%s 수령 미확인(미제출 가능) — 입력 후 수령 훅"
+               "(UserPromptSubmit) 없음, Enter 재전송 후에도 없음. 지시가 도착했는데 훅만 끊겼을 수 있다: "
+               "카드에 응답이 있는지와 어댑터 /health의 ignored를 먼저 확인하고, 도착하지 않았을 때만 "
+               "다시 발령한다." % (AGENT, did)):
         return "lost"
     return "acked"
 
@@ -359,7 +367,9 @@ class Handler(BaseHTTPRequestHandler):
                                      "busy": st["busy"], "current": st["current"],
                                      "human_in_control": human_in_control(st),
                                      "last_hook": st["last_hook"], "last_hook_at": st["last_hook_at"],
-                                     "hooks_seen": st["hooks_seen"], "waiting": st["waiting"]})
+                                     "hooks_seen": st["hooks_seen"], "waiting": st["waiting"],
+                                     "background_session": bool(st["bg_session"]),
+                                     "ignored": ignored_summary(st)})
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -490,14 +500,57 @@ def last_assistant_text(ev):
     return ""
 
 
+def ignored_summary(st):
+    ig = st.get("ignored") or {}
+    return {"count": ig.get("count", 0), "by_reason": ig.get("by_reason", {}),
+            "last_at": ig.get("last_at"), "last_hook": ig.get("last_hook"),
+            "last_reason": ig.get("last_reason")}
+
+
+def ignore_hook(st, name, reason):
+    """무시한 훅을 센다. 로그는 사유마다 TT_ADAPTER_IGNORED_LOG_S(기본 600초)에 한 번 —
+    같은 호스트의 다른 claude 세션이 도구를 쓸 때마다 훅이 온다."""
+    ig = st["ignored"] = st.get("ignored") or {"count": 0, "by_reason": {}, "logged": {}}
+    ig["count"] += 1
+    ig["by_reason"][reason] = ig["by_reason"].get(reason, 0) + 1
+    ig["last_at"], ig["last_hook"], ig["last_reason"] = now(), name, reason
+    if now() - ig["logged"].get(reason, 0) >= _f("TT_ADAPTER_IGNORED_LOG_S", 600):
+        ig["logged"][reason] = now()
+        log("hook-ignored %s — %s (누적 %d)" % (name, reason, ig["by_reason"][reason]))
+
+
+def bind_background(st, name, ev):
+    """TMUX_PANE 없는 훅이 대상 pane에서 넘어간 세션의 것인가(KGX3).
+
+    claude가 대화를 백그라운드로 넘기면 훅이 TMUX_PANE 없는 프로세스에서 돈다. 같은 agent
+    이름의 다른 세션도 같은 모습이라 pane 검사를 없앨 수는 없다. 증거는 어댑터가 pane에 입력한,
+    아직 수령되지 않은 job 태그로 시작하는 프롬프트를 받았다는 사실이다 — 그 session_id를 연결한다."""
+    sid = ev.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return False
+    if sid == st.get("bg_session"):
+        return True
+    prompt = ev.get("prompt")
+    m = JOB_RE.match(prompt) if name == "UserPromptSubmit" and isinstance(prompt, str) else None
+    job = st["jobs"].get(m.group(1)) if m else None
+    if not job or job.get("acked_at"):
+        return False
+    st["bg_session"] = sid
+    log("background-bound #%s — TMUX_PANE 없는 세션이 입력한 job을 수령" % m.group(1))
+    return True
+
+
 def on_hook(ev, pane=None):
     """훅 1건 처리. 반환: 처리 요약 문자열(테스트·로그용)."""
     pane = pane if pane is not None else os.environ.get("TMUX_PANE", "")
     name = ev.get("hook_event_name") or ""
     with state() as st:
         mine = st.get("pane_id") or target_pane_id()
-        if not pane or not mine or pane != mine:
+        if not mine or (pane and pane != mine) or (not pane and not bind_background(st, name, ev)):
+            ignore_hook(st, name, "no-target" if not mine else "other-pane" if pane else "no-pane")
             return "ignored:other-pane"
+        if pane and name == "UserPromptSubmit":
+            st["bg_session"] = None              # pane이 다시 입력을 받는다 — 백그라운드 연결 해제
         st["pane_id"] = mine
         st["last_hook_at"], st["last_hook"] = now(), name
         st["hooks_seen"] = (st.get("hooks_seen") or 0) + 1
@@ -554,8 +607,9 @@ def on_hook(ev, pane=None):
                 job["hb_at"] = now()
                 post = (job["issue_id"], cur, "running", None)
                 action = "heartbeat:%s" % cur
+        late = bool(post and (st["jobs"].get(str(post[1])) or {}).get("lost_at"))
     if post:
-        progress(*post[:3], comment=post[3])
+        progress(*post[:3], comment=post[3], late=late)
     log("hook %s -> %s" % (name, action))
     return action
 
