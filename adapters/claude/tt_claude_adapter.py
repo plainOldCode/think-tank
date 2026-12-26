@@ -11,6 +11,7 @@
          - 메시지 앞에 `[job:<dispatch_id>]` 태그를 붙여 지정 pane에 입력(유일한 자동 입력자).
          - 바쁨 = 훅 상태(UserPromptSubmit~Stop 사이). 훅을 한 번도 못 본 경우만 pane 글자 보조.
          - human-in-control(태그 없는 프롬프트 = 사람 입력) 중이면 503 — 서버가 재시도한다.
+         - pane에서 claude가 실행 중이 아니면 503(P8BK) — 셸에 지시문을 입력하지 않는다.
          - 응답 후 백그라운드로 수령 확인을 기다리고, 없으면 Enter를 한 번 더(Enter 유실 복구).
            그래도 없으면 ENTER-LOST 기록 + progress failed(수령 미확인) — 조용히 사라지지 않는다.
   hook   claude 훅 명령(settings.json hooks). stdin JSON. 지정 pane(TMUX_PANE)이 아니면 무동작
@@ -183,6 +184,27 @@ def target_pane_id():
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+# P8BK: claude의 실행 이름 — 설치 방식에 따라 "claude" 또는 버전("2.1.358")으로 보인다.
+PANE_CLAUDE_RE = re.compile(r"claude|\d+\.\d+\.\d+")
+
+
+def pane_command():
+    """대상 pane에서 실행 중인 명령 이름. pane이 없거나 tmux가 답하지 않으면 None."""
+    try:
+        r = tmux("display-message", "-p", "-t", TARGET, "#{pane_current_command}")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def pane_ready(cmd):
+    """이 명령이 실행 중인 pane에 키를 보내도 되는가(P8BK). claude가 끝났거나 /background로 pane이
+    셸로 돌아오면 지시문과 Enter가 셸 명령으로 실행된다 — claude가 아니거나 모르면 보내지 않는다.
+    다른 실행 이름은 TT_ADAPTER_PANE_COMMANDS(쉼표 구분)로 더한다."""
+    extra = [c.strip() for c in os.environ.get("TT_ADAPTER_PANE_COMMANDS", "").split(",")]
+    return bool(cmd) and bool(PANE_CLAUDE_RE.fullmatch(cmd) or cmd in extra)
+
+
 def pane_text_busy():
     r = tmux("capture-pane", "-t", TARGET, "-p", "-S", "-5")
     return r.returncode == 0 and any(h in r.stdout for h in BUSY_HINTS)
@@ -334,7 +356,7 @@ def watch_ack(did):
             with state() as st:
                 def ok(st=st):
                     return owns(st, did) and not human_in_control(st) and \
-                        not (st["jobs"].get(str(did)) or {}).get("acked_at")
+                        not (st["jobs"].get(str(did)) or {}).get("acked_at") and pane_ready(pane_command())
                 if ok():
                     log("ENTER-RETRY #%s — %.0fs 동안 수령 훅 없음, Enter 재전송" % (did, wait))
                     try:
@@ -360,10 +382,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _pane_refused(self, did, iid, cmd):
+        log("PANE-NOT-CLAUDE #%s %s — pane 명령 %r, 키 미전송·503" % (did, iid, cmd))
+        return self._json(503, {"error": "claude not running in pane", "pane_command": cmd})
+
     def do_GET(self):
         if self.path.split("?")[0] in ("/health", "/hook", "/state"):
+            cmd = pane_command()                 # tmux 조회는 잠금 밖에서
             st = read_state()
             return self._json(200, {"ok": True, "target": TARGET, "agent": AGENT,
+                                     "pane_command": cmd, "pane_ready": pane_ready(cmd),
                                      "busy": st["busy"], "current": st["current"],
                                      "human_in_control": human_in_control(st),
                                      "last_hook": st["last_hook"], "last_hook_at": st["last_hook_at"],
@@ -391,6 +419,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": "bad secret"})
         if "dry=1" in self.path:
             return self._json(200, {"context": "dry-run", "would_relay": True})
+        cmd = pane_command()
+        if not pane_ready(cmd):
+            return self._pane_refused(did, iid, cmd)
         wait_s = _f("TT_ADAPTER_BUSY_WAIT_S", 5)
         deadline = now() + wait_s
         hooks = bool(read_state().get("hooks_seen"))
@@ -417,10 +448,15 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.2)
         # 최초 입력도 잠금 안에서, 키마다 직전에 예약 소유·사람 제어 재확인(리뷰 16812).
         # 실제 claude 훅(다른 프로세스)은 입력이 끝날 때까지 잠금에서 기다린다.
-        err = None
+        err, gone = None, []
         with state() as st:
             def ok(st=st):
-                return owns(st, did) and not human_in_control(st)
+                if not owns(st, did) or human_in_control(st):
+                    return False
+                cur = pane_command()             # P8BK: 키마다 — 입력 중에도 셸로 돌아갈 수 있다
+                if not pane_ready(cur):
+                    gone.append(cur)
+                return not gone
             try:
                 sent = ok() and send_prompt("[job:%s] %s" % (did, msg), guard=ok)
             except Exception as e:  # noqa: BLE001
@@ -432,6 +468,8 @@ class Handler(BaseHTTPRequestHandler):
         if err is not None:
             log("relay-fail #%s: %s" % (did, err))
             return self._json(500, {"error": "tmux relay failed"})
+        if gone:
+            return self._pane_refused(did, iid, gone[0])
         if not sent:
             log("HUMAN #%s %s — 입력 중 사람 제어로 전환, 키 중단·503" % (did, iid))
             return self._json(503, {"error": "human-in-control",
