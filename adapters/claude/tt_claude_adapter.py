@@ -47,6 +47,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -518,6 +519,7 @@ def serve():
                         "tmux": TMUX, "secret_file": SECRET_FILE,
                         "human_hold_s": _f("TT_ADAPTER_HUMAN_HOLD_S", HUMAN_HOLD_DEFAULT_S)}
     log("listening %s:%d target=%s pane=%s" % (BIND, PORT, TARGET, pid))
+    threading.Thread(target=perm_sweeper, daemon=True).start()
     srv.serve_forever()
 
 
@@ -671,22 +673,121 @@ def on_hook(ev, pane=None):
 # 답에 내용이 필요한 도구 — allow/deny로 대신 답할 수 없다
 PERM_SKIP_TOOLS = ("AskUserQuestion", "ExitPlanMode")
 PERM_QUESTION_MAX, PERM_CONTEXT_MAX = 400, 2000     # 서버가 저장하는 맥락 길이(2000)와 같다
+PERM_RETRY_S = 30                                   # 결말 보고 재시도 간격
+
+_SECRET_KEY = r"[\w.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|credential)[\w.-]*"
+SECRET_KEY_RE = re.compile(_SECRET_KEY, re.I)
+# 형태로 알아보는 값(공백을 품지 않는다)
 SECRET_RES = [(re.compile(p, re.I | re.S), r) for p, r in (
-    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", "***"),
-    (r"\b(gh[pousr]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{10,}", "***"),
-    (r"\b(bearer|basic)\s+[^\s'\"\\]+", r"\1 ***"),
-    (r"(://[^\s/:@]*:)[^\s/@]+@", r"\1***@"),
-    (r"([\w-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|credential)[\w-]*[\"'\\]*\s*[=:]\s*[\"'\\]*)"
-     r"(?!\*\*\*)[^\s\"'\\;&|,}]+", r"\1***"),
-    (r"(--?(?:password|passwd|passphrase|secret|token|api[_-]?key)\s+[\"']?)[^\s\"']+", r"\1***"),
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", "***"),
+    (r"\b(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{10,}", "***"),
+    (r"(\bauthorization\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?|\b(?:bearer|basic)\s+)[^\s'\"\\]+", r"\1***"),
+    (r"(\bcookie\s*:\s*)[^'\"\n]+", r"\1***"),
+    (r"(://[^\s/:@'\"]*:)[^\s/'\"]+@", r"\1***@"),
+    (r"((?<!\S)(?:-u|--user)(?:\s+|=)[\"']?[^\s:'\"]+:)[^\s'\"]+", r"\1***"),
 )]
+# 이름으로 알아보는 값: KEY=값 · "key": 값 · --key 값 · sshpass -p 값
+SECRET_VALUE_RE = re.compile(r"%s(?:\\?[\"'])?(?P<sep>\s*[=:]\s*)|(?<![\w-])--?%s\s+|\bsshpass\s+-p\s*"
+                             % (_SECRET_KEY, _SECRET_KEY), re.I)
+_SUBSTITUTION = re.compile(r"\$\(|`|[<>]\(")          # 가리면 실행될 명령까지 숨는다
 
 
-def mask_secrets(text):
-    """알려진 형태의 비밀값을 가린다 — 모든 비밀값을 찾는다는 보장은 없다."""
+class Unsure(Exception):
+    """비밀값의 끝을 확신할 수 없다 — 일부만 가리거나 명령을 숨기느니 TT에 올리지 않는다."""
+
+
+def _close_quote(text, i, q):
+    """text[i]의 따옴표 q를 닫는 위치 다음. q가 '\\"'처럼 이스케이프된 따옴표면 같은 모양으로 닫힌다."""
+    m = re.compile(r"(?<!\\)" + re.escape(q)).search(text, i + len(q)) if len(q) == 2 else \
+        re.compile(r"(?:\\.|[^\"\\])*\"" if q == '"' else r"[^']*'", re.S).match(text, i + 1)
+    if not m:
+        raise Unsure("닫히지 않은 따옴표")
+    return m.end()
+
+
+def _shell_quote_at(text, end):
+    """text[:end]를 읽은 뒤의 따옴표 상태('' · "'" · '"')."""
+    q, i = "", 0
+    while i < end:
+        c = text[i]
+        if c == "\\" and q != "'":
+            i += 2
+            continue
+        if c in "'\"" and q in ("", c):
+            q = "" if q else c
+        i += 1
+    return q
+
+
+def _value_end(text, i, q, loose):
+    """i에서 시작하는 비밀값이 끝나는 위치. 확신할 수 없으면 Unsure."""
+    def boundary(j, stop):
+        if j < len(text) and not text[j].isspace() and text[j] not in stop:
+            raise Unsure("값이 이어 붙어 있음")
+        return j
+    if text[i:i + 2] in ('\\"', "\\'"):
+        return boundary(_close_quote(text, i, text[i:i + 2]), ",}])&;|" + q)
+    if q:                                                # 따옴표 안의 JSON·폼·헤더·원격 명령
+        if text[i:i + 1] in ("'", '"') and text[i] != q:
+            return boundary(_close_quote(text, i, text[i]), ",}])&;|" + q)
+        j = i
+        while j < len(text) and text[j] != q and text[j] not in "&\n":
+            if text[j].isspace() or text[j] in ";|":
+                raise Unsure("따옴표 안에서 값의 끝이 모호함")
+            j += 2 if text[j] == "\\" else 1
+        if text[j:j + 1] == q:
+            boundary(j + 1, ";&|)")                      # 'password=''…' 처럼 이어 붙인 값
+        return j
+    j = i
+    while j < len(text) and not text[j].isspace() and text[j] not in ";&|<>()":
+        j = _close_quote(text, j, text[j]) if text[j] in "'\"" else j + (2 if text[j] == "\\" else 1)
+    if text[j:j + 1] == "(":
+        raise Unsure("값 안의 괄호")
+    if loose and not re.match(r"[ \t]*(?:[\n;&|]|$)", text[j:]):
+        raise Unsure("값에 공백이 있을 수 있음")           # `password: a b` — 셸 대입이 아니다
+    return j
+
+
+def mask_command(text):
+    """셸 명령에서 비밀값을 가린다. 알려진 형태만 찾는다 — 모든 비밀값을 찾는다는 보장은 없다."""
     for rx, to in SECRET_RES:
+        for m in rx.finditer(text):
+            if _SUBSTITUTION.search(m.group(0)):
+                raise Unsure("비밀값 자리에 명령 치환")
         text = rx.sub(to, text)
-    return text
+    out, pos = [], 0
+    for m in SECRET_VALUE_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        if "<<" in text or "$'" in text or _shell_quote_at(text, len(text)):
+            raise Unsure("따옴표를 확실히 읽을 수 없는 명령")
+        i, sep = m.end(), m.group("sep")
+        end = _value_end(text, i, _shell_quote_at(text, i), bool(sep) and sep != "=")
+        if _SUBSTITUTION.search(text[i:end]):
+            raise Unsure("비밀값 자리에 명령 치환")
+        if end > i:
+            out += [text[pos:i], "***"]
+            pos = min(end, len(text))
+    return "".join(out) + text[pos:]
+
+
+def mask_input(tool, value, key=""):
+    """도구 입력 전체에서 비밀값을 가린 사본. JSON으로 만들기 전의 원래 문자열에 적용한다."""
+    if isinstance(value, dict):
+        return {k: mask_input(tool, v, str(k)) for k, v in value.items()}
+    if SECRET_KEY_RE.fullmatch(key):
+        return "***"
+    if isinstance(value, list):
+        return [mask_input(tool, v) for v in value]
+    if not isinstance(value, str):
+        return value
+    if tool == "Bash" and key == "command":
+        return mask_command(value)
+    if SECRET_VALUE_RE.search(value):                    # 파일 내용 등 — 값의 끝을 정할 문법이 없다
+        raise Unsure("본문에 비밀값으로 보이는 항목")
+    for rx, to in SECRET_RES:
+        value = rx.sub(to, value)
+    return value
 
 
 def _tt_json(method, path, body=None, timeout=10):
@@ -713,19 +814,68 @@ def _alive(pid):
         return False
 
 
-def _close_perm(xid, how, reason=""):
-    """decision 하나의 결말을 한 번만 보고한다. how: applied | withdraw."""
+def _send_close(xid, how, reason=""):
+    """결말을 서버에 보내고, 서버가 확인했을 때만 기록을 지운다. 실패하면 남겨 두고 False."""
     with state() as st:
-        e = st["perms"].pop(str(xid), None)
-    if e is None:
-        return False
-    log("decision #%s %s%s" % (xid, how, " — " + reason if reason else ""))
+        e = st["perms"].get(str(xid))
+        if e is None:
+            return True
+        e.setdefault("closing", {"how": how, "reason": reason})     # 먼저 정한 결말을 바꾸지 않는다
+        e["tried_at"] = now()
+        e = dict(e)
+    how, reason = e["closing"]["how"], e["closing"]["reason"]
+    base = "/issues/%s/decisions" % e["issue_id"]
     try:
-        _tt_json("POST", "/issues/%s/decisions/%s/%s" % (e["issue_id"], xid, how),
-                 {"reason": reason} if reason else {}, timeout=5)
-    except Exception as err:  # noqa: BLE001 — 보고 실패는 기록만
-        log("decision-%s-fail #%s: %s" % (how, xid, err))
+        if how == "orphan":
+            # 생성 응답을 못 받았다 — 서버에 만들어졌다면 아무도 기다리지 않는 decision이다
+            with state() as st:
+                known = set(st["perms"])
+            for r in _tt_json("GET", base, timeout=5):
+                if r.get("agent") == AGENT and r.get("status") == "open" and str(r.get("id")) not in known \
+                        and r.get("dispatch_id") == e["dispatch_id"] and r.get("question") == e["question"]:
+                    _tt_json("POST", "%s/%s/withdraw" % (base, r["id"]), {"reason": reason}, timeout=5)
+        else:
+            _tt_json("POST", "%s/%s/%s" % (base, xid, how), {"reason": reason} if reason else {}, timeout=5)
+    except urllib.error.HTTPError as err:
+        if err.code not in (404, 409):                   # 404·409 = 서버에 이미 다른 결말이 있다
+            log("decision-%s-fail #%s: %s — 뒤에 다시 보냄" % (how, xid, err))
+            return False
+        log("decision #%s %s — 서버 %d, 종결" % (xid, how, err.code))
+    except Exception as err:  # noqa: BLE001
+        log("decision-%s-fail #%s: %s — 뒤에 다시 보냄" % (how, xid, err))
+        return False
+    else:
+        log("decision #%s %s%s" % (xid, how, " — " + reason if reason else ""))
+    with state() as st:
+        st["perms"].pop(str(xid), None)
     return True
+
+
+def _close_perm(xid, how, reason=""):
+    """decision의 결말을 정하고 보고한다. how: applied | withdraw."""
+    return _send_close(xid, how, reason)
+
+
+def flush_perms(force=False):
+    """끝난 훅이 남긴 decision을 철회하고, 서버에 못 보낸 결말을 다시 보낸다(훅과 수신기가 함께 부른다)."""
+    with state() as st:
+        for e in st["perms"].values():
+            if not e.get("closing") and e["phase"] in ("waiting", "writing") and not _alive(e.get("pid")):
+                e["closing"] = {"how": "withdraw", "reason": "기다리던 훅이 끝남(화면에서 답했거나 중단됨)"}
+        due = [x for x, e in st["perms"].items() if e.get("closing")
+               and (force or now() - (e.get("tried_at") or 0) >= PERM_RETRY_S)]
+    for xid in due:
+        if not _send_close(xid, ""):
+            break                                        # TT가 응답하지 않는 동안 훅을 오래 붙잡지 않는다
+
+
+def perm_sweeper():
+    while True:
+        time.sleep(PERM_RETRY_S)
+        try:
+            flush_perms()
+        except Exception as e:  # noqa: BLE001
+            log("perm-sweep-error %s" % e)
 
 
 def settle_permissions(ev):
@@ -734,32 +884,38 @@ def settle_permissions(ev):
     권한 창은 훅이 기다리는 동안에도 떠 있어 화면·원격에서 먼저 답할 수 있다. 먼저 허용되면
     claude는 훅을 끝내지 않고 늦은 출력을 버리므로, 그 도구의 PostToolUse로 알아낸다."""
     name, sid = ev.get("hook_event_name"), ev.get("session_id")
-    if not sid:
+    if not read_state()["perms"]:
         return
     key = _tool_key(ev) if name == "PostToolUse" else None
-    todo = []
     with state() as st:
-        for xid, e in st["perms"].items():
-            if e.get("session_id") != sid:
+        for e in st["perms"].values():
+            if not sid or e.get("session_id") != sid or e.get("closing"):
                 continue
             if key and e["key"] == key:
-                todo.append((xid, "withdraw", "화면에서 먼저 허용되어 이 답은 쓰이지 않음"))
-            elif e["phase"] == "denied" and name == "Stop":
-                todo.append((xid, "applied", ""))        # 턴이 끝날 때까지 그 도구가 실행되지 않았다
-            elif e["phase"] == "waiting" and (name == "Stop" or not _alive(e.get("pid"))):
-                todo.append((xid, "withdraw", "기다리던 훅이 끝남(화면에서 답했거나 중단됨)"))
-    for item in todo:
-        _close_perm(*item)
+                e["closing"] = {"how": "withdraw", "reason": "화면에서 먼저 허용되어 이 답은 쓰이지 않음"}
+            elif name == "Stop" and e["phase"] == "denied":
+                e["closing"] = {"how": "applied", "reason": ""}   # 턴이 끝날 때까지 실행되지 않았다
+            elif name == "Stop":
+                e["closing"] = {"how": "withdraw", "reason": "답이 반영되지 않은 채 턴이 끝남"}
+    flush_perms(force=name == "Stop")
 
 
 def _permission_question(ev):
-    """(질문, 맥락). 전체를 TT에 담을 수 없으면 None — 못 본 부분이 있는 요청은 승인받지 않는다."""
-    ti = ev.get("tool_input") or {}
-    main = mask_secrets(str(ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("pattern") or ""))
-    context = mask_secrets(json.dumps(ti, ensure_ascii=False))
+    """(질문, 맥락). 전체를 TT에 담을 수 없거나 비밀값을 확실히 가릴 수 없으면 None."""
+    tool = ev.get("tool_name") or "?"
+    raw = ev.get("tool_input") or {}
+    if len(json.dumps(raw, ensure_ascii=False)) > 4 * PERM_CONTEXT_MAX:
+        return None
+    try:
+        ti = mask_input(tool, raw)
+    except Unsure as e:
+        log("decision-unsure %s — %s" % (tool, e))
+        return None
+    main = str(ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("pattern") or "")
+    context = json.dumps(ti, ensure_ascii=False)
     if len(context) > PERM_CONTEXT_MAX:
         return None
-    q = "%s 권한 요청: %s" % (ev.get("tool_name") or "?", main)
+    q = "%s 권한 요청: %s" % (tool, main)
     if len(q) > PERM_QUESTION_MAX:
         q = q[:PERM_QUESTION_MAX] + " …(전체는 맥락)"
     return q, context
@@ -779,7 +935,7 @@ def permission_decision(ev):
         issue_id = job["issue_id"]
     asked = _permission_question(ev)
     if asked is None:
-        log("decision-skip #%s — 요청이 길어 전체를 보일 수 없음, 평소 권한 창" % cur)
+        log("decision-skip #%s — 전체를 안전하게 보일 수 없는 요청, 평소 권한 창" % cur)
         return None
     # 올린 뒤 기록하기 전에 종료되면 decision이 열린 채 남는다 — 그 사이의 SIGTERM은 미룬다
     old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
@@ -793,8 +949,16 @@ def permission_decision(ev):
                                 "key": _tool_key(ev), "phase": "waiting", "pid": os.getpid(), "at": now()}
             st["waiting"] = {"hook": "PermissionRequest", "at": now(), "decision_id": d["id"],
                              "level": d.get("level"), "type": ev.get("tool_name") or "", "message": ""}
-    except Exception as e:  # noqa: BLE001
+    except urllib.error.HTTPError as e:                  # 서버가 거절 — 만들어지지 않았다
         log("decision-fail #%s: %s" % (cur, e))
+        return None
+    except Exception as e:  # noqa: BLE001 — 응답을 못 받음: 서버에는 만들어졌을 수 있다
+        log("decision-fail #%s: %s" % (cur, e))
+        with state() as st:
+            st["perms"]["?%s-%d" % (cur, os.getpid())] = {
+                "issue_id": issue_id, "session_id": ev.get("session_id"), "key": "", "phase": "waiting",
+                "pid": os.getpid(), "at": now(), "dispatch_id": int(cur), "question": asked[0].strip(),
+                "tried_at": now(), "closing": {"how": "orphan", "reason": "생성 응답을 받지 못해 기다리지 않음"}}
         return None
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, old)
@@ -802,7 +966,8 @@ def permission_decision(ev):
     deadline, beat = now() + _f("TT_ADAPTER_DECISION_WAIT_S", 540), now()
     while d.get("status") == "open" and now() < deadline:
         time.sleep(_f("TT_ADAPTER_DECISION_POLL_S", 2))
-        if xid not in read_state()["perms"]:
+        mine = read_state()["perms"].get(xid)
+        if not mine or mine.get("closing"):
             return None                                  # 다른 훅이 결말을 확정했다
         if now() - beat >= _f("TT_ADAPTER_HEARTBEAT_S", 60):
             beat = now()                                 # 답을 기다리는 job은 멈춘 것이 아니다(KQJR)
@@ -829,25 +994,42 @@ def run_permission(ev):
         if got is None:
             return
         xid, answer, level, via = got
-        with state() as st:
-            e = st["perms"].get(xid)
-            if e is None:
-                return
-            e["phase"] = "denied" if answer == "deny" else "allowed"
         dec = {"behavior": answer}
         if answer == "deny":
             dec["message"] = "TT decision #%s에서 거부됨(%s, %s)" % (xid, level, via or "-")
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
-                                                            "decision": dec}}, ensure_ascii=False))
-        sys.stdout.flush()
+        text = json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                                  "decision": dec}}, ensure_ascii=False)
+        with state() as st:
+            e = st["perms"].get(xid)
+            if e is None or e.get("closing"):
+                return
+            e["phase"] = "writing"
+        # 출력에 성공한 뒤에만 반영 가능 상태로 바꾼다 — 그 사이의 SIGTERM은 미룬다
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            with state() as st:
+                if xid in st["perms"]:
+                    st["perms"][xid]["phase"] = "denied" if answer == "deny" else "allowed"
+        except (OSError, ValueError) as err:
+            log("decision-output-fail #%s: %s" % (xid, err))
+            _close_perm(xid, "withdraw", "답을 claude에 전달하지 못함")
+            return
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         if answer == "allow":
             _close_perm(xid, "applied")
         # 거부는 여기서 확정하지 않는다 — 화면에서 먼저 허용했을 수 있다(settle_permissions)
     except SystemExit:
         with state() as st:
-            mine = [x for x, e in st["perms"].items() if e.get("pid") == os.getpid()]
-        for x in mine:
-            _close_perm(x, "withdraw", "화면에서 거부하거나 중단함")
+            mine = {x: e["phase"] for x, e in st["perms"].items()
+                    if e.get("pid") == os.getpid() and not e.get("closing")}
+        for x, phase in mine.items():
+            if phase == "allowed":
+                _close_perm(x, "applied")
+            elif phase != "denied":
+                _close_perm(x, "withdraw", "화면에서 거부하거나 중단함")
         raise
     finally:
         if old is not None:

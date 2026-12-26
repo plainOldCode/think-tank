@@ -192,11 +192,14 @@ def applied_decision(issue_id: str, xid: int, request: Request, ctx: Ctx = Depen
         _agent_auth(c, d["agent"], request)
         if d["status"] == "open":
             raise HTTPException(409, "아직 답변 전")
-        if d["status"] == "withdrawn":
-            raise HTTPException(409, f"decision {xid} 는 철회됨")
-        c.execute("UPDATE decisions SET status='applied', applied_at=? WHERE id=?", (dbmod.now(), xid))
+        # 읽은 뒤에 철회됐을 수 있다 — 상태를 조건으로 갱신하고, 재시도(이미 applied)는 그대로 돌려준다
+        n = c.execute("UPDATE decisions SET status='applied', applied_at=? WHERE id=? AND status='answered'",
+                      (dbmod.now(), xid)).rowcount
         c.commit()
-        return _get(c, issue_id, xid)
+        d = _get(c, issue_id, xid)
+        if n != 1 and d["status"] != "applied":
+            raise HTTPException(409, f"decision {xid} 는 {d['status']}")
+        return d
 
 
 @router.post("/issues/{issue_id}/decisions/{xid}/withdraw",
