@@ -16,7 +16,8 @@ tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ─�
 | dispatch 수신 | 사람 입력 중 → 503 `{"error":"human-in-control","until"}` | 서버가 `deferred`로 보류, `until` 뒤 재전달(실패 아님, 31RN) |
 | dispatch 수신 | 훅상 작업 중·다른 job이 pane 예약 중 → 503 `claude busy` | 첫 전달이면 서버 재시도(backoff); 보류 행 재전달이면 5분 뒤로 보류 유지, 6회 초과 시 실패(JWM2) |
 | 입력 후 `UserPromptSubmit`에 `[job:N]` | 진짜 수령 | `progress running` |
-| 입력 후 수령 훅 없음 | 예약·사람 제어 재확인 후 Enter 1회 재전송 → 그래도 없으면 `ENTER-LOST` | `progress failed` + 미제출 코멘트 |
+| 입력 후 수령 훅 없음 | 예약·사람 제어 재확인 후 Enter 1회 재전송 → 그래도 없으면 `ENTER-LOST` | `progress failed` + 수령 미확인 코멘트(도착했을 수 있으니 확인 뒤 재발령) |
+| 수령 미확인 뒤 늦은 수령 훅 | 실제 수령 — session에 `+late`를 붙여 구분(서버는 dispatch·session마다 종료 보고를 한 번만 받는다) | `progress running` → `finished` |
 | 수령 전 사람 입력 | 자동 키 입력 중단(`HUMAN-CANCEL`) | `progress failed` + 취소 코멘트 |
 | 태그 없는 `UserPromptSubmit` | 사람 입력 | 자동 입력 정지 `TT_ADAPTER_HUMAN_HOLD_S`(기본 1800초) |
 | 수령한 job 진행 중 태그 없는 `UserPromptSubmit`(작업 알림·사람 끼어들기) | 같은 턴 체인(`human:in-job:N`) — job 유지 | 자동 입력 정지는 같고, 다음 `Stop`이 그 job의 `finished`(P3R9) |
@@ -25,6 +26,12 @@ tt-server ─POST /hook─▶ serve (launchd)  ── [job:<did>] 메시지 ─�
 | `Notification`/`PermissionRequest` | 선택·권한 대기 | 상태 `waiting` 기록(선택 프로토콜은 DSZA) |
 
 훅은 `TMUX_PANE`이 대상 pane일 때만 동작한다. 같은 호스트의 다른 claude 세션에는 영향이 없다.
+
+**백그라운드로 넘어간 세션(KGX3)**: pane의 대화를 백그라운드로 넘기면 키 입력은 계속 전달되지만 훅은
+`TMUX_PANE` 없이 실행된다. 어댑터가 입력한 미수령 `[job:N]`으로 시작하는 프롬프트를 받은 세션만
+`session_id`로 연결하고, 이후 그 세션의 훅을 pane의 훅처럼 처리한다. pane이 다시 프롬프트를 받으면 연결을 푼다.
+- 연결은 다음 dispatch가 도착할 때 이뤄진다. 그 전의 백그라운드 훅(사람 입력 포함)은 무시로 집계된다.
+- 작업 도중에 넘기면 진행 중이던 job의 `Stop`은 받지 못해 `busy`가 남는다 — pane에서 다시 입력하면 풀린다.
 
 ## 설치 (워커 호스트)
 
@@ -64,5 +71,7 @@ adapters/claude/install.sh --target %4 --bind <워커 tailnet IP> --port 7797 \
 ## 관측
 
 - 로그 `~/.local/state/tt-claude-adapter/adapter.log`: `relayed`, `hook … -> ack:N|finished:N|human`,
-  `ENTER-RETRY`, `ENTER-LOST`, `HUMAN`, `busy`.
+  `ENTER-RETRY`, `ENTER-LOST`, `HUMAN`, `busy`, `background-bound`, `hook-ignored`(사유마다 `TT_ADAPTER_IGNORED_LOG_S`=600초에 1회).
+- `/health`의 `ignored`(건수·사유·마지막 시각)와 `background_session`: `last_hook_at`이 멈췄는데 `no-pane`이 늘면
+  대상 세션이 백그라운드로 넘어갔을 가능성이 크다. `other-pane`·`no-pane`은 다른 claude 세션에서도 늘어난다.
 - 성공 기준(카드): Enter 유실·미제출 재발 0(`ENTER-LOST` 0), hermes 릴레이 0.
