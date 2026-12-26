@@ -676,8 +676,9 @@ PERM_QUESTION_MAX, PERM_CONTEXT_MAX = 400, 2000     # 서버가 저장하는 맥
 PERM_ORPHAN_S = 600                                 # 응답을 못 받은 생성이 서버에 나타나기를 기다리는 한도
 PERM_RETRY_S = 30                                   # 결말 보고 재시도 간격
 
-_SECRET_KEY = r"[\w.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|credential)[\w.-]*"
-SECRET_KEY_RE = re.compile(_SECRET_KEY + r"|(?:proxy-)?authorization|(?:set-)?cookies?", re.I)
+_SECRET_KEY = r"[\w.-]*(?:password|passwd|passphrase|secret|token|(?:api|private|access)[_-]?key|credential)[\w.-]*"
+SECRET_KEY_RE = re.compile(_SECRET_KEY + r"|(?:proxy-)?authorization|(?:set-)?cookies?|pass|pwd|passcode", re.I)
+SECRET_NAME_RE = re.compile(r"-{0,2}(?:%s):?|-u|--(?:proxy-)?user" % SECRET_KEY_RE.pattern, re.I)
 # 글자 모양만으로 알아보는 토큰 — 공백·따옴표·연산자를 품지 않으므로 그 자리만 지워도 안전하다
 TOKEN_RE = re.compile(r"\b(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{10,}")
 PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
@@ -859,20 +860,25 @@ def mask_command(text):
 
 
 def mask_input(tool, value, key=""):
-    """도구 입력 전체에서 비밀값을 가린 사본. JSON으로 만들기 전의 원래 문자열에 적용한다."""
-    if isinstance(value, dict):
-        return {k: mask_input(tool, v, str(k)) for k, v in value.items()}
+    """도구 입력 전체에서 비밀값을 가린 사본. JSON으로 만들기 전의 원래 값에 적용한다."""
     if SECRET_KEY_RE.fullmatch(key):
-        return "***"
-    if isinstance(value, list):
-        return [mask_input(tool, v) for v in value]
+        return "***"                                     # 값이 객체·배열·숫자여도 통째로 가린다
+    if isinstance(value, (dict, list)):
+        # {"name": "password", "value": …} · ["--password", …] — 이름과 값이 따로 놓여 짝을 정할 수 없다
+        if any(isinstance(v, str) and SECRET_NAME_RE.fullmatch(v.strip())
+               for v in (value.values() if isinstance(value, dict) else value)):
+            raise Unsure("비밀 항목의 이름과 값이 떨어져 있음")
+        if isinstance(value, list):
+            return [mask_input(tool, v) for v in value]
+        return {mask_input(tool, str(k)): mask_input(tool, v, str(k)) for k, v in value.items()}
     if not isinstance(value, str):
         return value
-    if tool == "Bash" and key == "command":
+    if tool == "Bash" and key == "command" or key.lower() in ("command", "cmd", "script"):
         return mask_command(value)
     if SECRET_VALUE_RE.search(value) or PEM_RE.search(value) or any(
-            m.group("head") or "@" in value[m.end():] for m in SHAPE_RE.finditer(value)):   # 파일 내용 등 — 값의 끝을 정할 문법이 없다
-        raise Unsure("본문에 비밀값으로 보이는 항목")
+            m.group("head") or "@" in value[m.end():] for m in SHAPE_RE.finditer(value)) \
+            or re.search(r"\bcurl\b", value) and mask_command(value) != value:
+        raise Unsure("본문에 비밀값으로 보이는 항목")       # 파일 내용 등 — 값의 끝을 정할 문법이 없다
     return TOKEN_RE.sub("***", value)
 
 

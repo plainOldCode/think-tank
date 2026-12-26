@@ -256,3 +256,23 @@ def test_생성_중_서버_오류는_만들어졌을_수_있는_것으로_본다
     monkeypatch.setattr(mod, "_tt_json", tt)
     assert mod.permission_decision(_ev()) is None
     assert bool(mod.read_state()["perms"]) is kept
+
+
+# ── 리뷰 19900: 비밀 키로 알아본 값은 유형과 무관하게 통째로 가린다 ──
+SHAPED = [A + B, f"{A} {B}", {"value": A}, {"a": {"b": [B, {"c": A}]}}, [A, B], [[A], {"x": B}], {A: B}, {"password": A, "v": B}]
+FIELDS = ["password", "token", "credentials", "apiKey", "private_key", "accessKey", "Authorization", "cookies", "pwd", "X-Api-Key"]
+
+
+def test_비밀_키의_값은_유형과_무관하게_통째로_가린다(env):  # noqa: F811
+    for field, value in itertools.product(FIELDS, SHAPED):
+        for ti in ({field: value, "url": "h"}, {"auth": {field: value}, "url": "h"}, {"items": [{"n": 1, field: value}], "url": "h"}):
+            q = env[0]._permission_question({**_ev(tool="mcp__x__login"), "tool_input": ti})
+            assert q and A not in q[1] and B not in q[1] and '"***"' in q[1] and '"url": "h"' in q[1], (ti, q)
+
+
+@pytest.mark.parametrize("ti", [
+    {"env": [{"name": "DB_PASSWORD", "value": A}]}, {"args": ["--password", A]}, {"args": ["-u", "bob:" + A]},
+    {"headers": [["Authorization", A]]}, {"headers": ["Cookie: a=" + A]}, {"body": json.dumps({"password": {"v": A}})},
+    {f"password={A}": 1}, {"text": f"curl -u bob:{A} h"}, {"command": f"curl -u 'bob:{A} x' h"}])
+def test_이름과_값이_떨어진_입력은_올리지_않는다(env, ti):  # noqa: F811
+    assert env[0]._permission_question({**_ev(tool="mcp__x__run"), "tool_input": ti}) is None
