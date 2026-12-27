@@ -83,14 +83,29 @@ adapters/claude/install.sh --target %4 --bind <워커 tailnet IP> --port 7797 \
 - claude는 실행 중에 바뀐 훅을 바로 쓰지 않을 수 있다 — `/hooks`에서 확인하거나 세션을 재시작한다.
   설치 후 `curl http://<bind>:<port>/health`의 `hooks_seen`이 0이면 훅이 아직 안 붙은 것이다.
 
+## 원격 제어 세션 (6R78)
+
+`claude remote-control`(`claude rc`)로 연 세션은 tmux 창의 세션과 별개다.
+
+- TT 발령은 tmux 창으로만 간다. 원격 제어 세션이 작업 중이어도 발령을 미루지 않고 `/health`에 `active`로 보이기만 한다.
+- TT 이름은 `claude-rc-<컴퓨터>`(예: `claude-rc-mbp`, `claude-rc-m2max`)로 tmux 세션(`claude-<컴퓨터>`)과 구분한다.
+  같은 이름을 쓰면 구현한 쪽과 리뷰한 쪽이 구분되지 않는다.
+- 이름은 시작할 때 준다: `TT_AGENT=claude-rc-mbp claude remote-control`. 셸 기본값(`.zshenv` 등)의 `TT_AGENT`가 있으면
+  그 이름으로 기록되므로 반드시 덮어쓴다. 이미 실행 중인 세션에는 적용되지 않는다 — 다시 시작해야 한다.
+
 ## 관측
 
 - 로그 `~/.local/state/tt-claude-adapter/adapter.log`: `relayed`, `hook … -> ack:N|finished:N|human`,
-  `ENTER-RETRY`, `ENTER-LOST`, `HUMAN`, `busy`, `background-bound`, `hook-ignored`(사유마다 `TT_ADAPTER_IGNORED_LOG_S`=600초에 1회).
+  `ENTER-RETRY`, `ENTER-LOST`, `HUMAN`, `busy`, `background-bound`, `hook-ignored`(세션·사유마다 `TT_ADAPTER_IGNORED_LOG_S`=600초에 1회).
 - `/health`의 `pane_command`·`pane_ready`: `pane_ready`가 false면 발령이 거절된다. claude의 실행 이름이
   `claude`나 버전 번호가 아닌 설치(예: `node`)는 서비스 환경에 `TT_ADAPTER_PANE_COMMANDS=node`를 더한다.
   claude의 세션 목록 화면은 명령 이름이 같아 구분하지 못한다. `/background` 뒤 pane이 셸이면
   `claude attach <작업 id>`로 다시 연결한다.
-- `/health`의 `ignored`(건수·사유·마지막 시각)와 `background_session`: `last_hook_at`이 멈췄는데 `no-pane`이 늘면
-  대상 세션이 백그라운드로 넘어갔을 가능성이 크다. `other-pane`·`no-pane`은 다른 claude 세션에서도 늘어난다.
+- `/health`의 `ignored`와 `background_session`: 무시한 훅 수는 그 자체로 유실이 아니다. `ignored.sessions`에서 출처를 본다.
+  세션마다 ID 앞 8자, 폴더 이름, 건수, 마지막 시각, 작업 중 여부(`active`)를 보인다(최근 20개, 대화 내용은 남기지 않음).
+  - `remote-control`: 원격 제어 세션 — TT 발령이 가지 않으므로 정상.
+  - `background`: 백그라운드 세션. 대상 창의 대화가 넘어간 것이면 다음 발령의 `[job:N]`으로 연결된다. 발령 뒤에도
+    `last_hook_at`이 멈춘 채 이 건수가 늘면 유실을 의심한다.
+  - `other`: 같은 호스트의 다른 claude 세션. `unknown`: 세션 파일이 없거나 형식이 다름.
+  - 출처는 claude의 세션 파일(`~/.claude/sessions`, 공개 계약 아님)로 추정한 표시용 값이고, 훅을 받을지는 정하지 않는다.
 - 성공 기준(카드): Enter 유실·미제출 재발 0(`ENTER-LOST` 0), hermes 릴레이 0.
