@@ -559,6 +559,14 @@ IGNORED_LOOKUP_S = 60                                # 세션 출처를 다시 �
 IGNORED_ACTIVE_S = 1800                              # Stop 없이 이만큼 조용하면 작업 중으로 보지 않는다
 
 
+def _known_source(d):
+    """실제로 확인한 형식(2.1.346·2.1.358)일 때만 출처를 정한다. 그 밖은 추측하지 않고 unknown."""
+    kind, bridge = d.get("kind"), d.get("bridgeSessionId")
+    if "bridgeSessionId" in d:
+        return "remote-control" if kind == "interactive" and isinstance(bridge, str) and bridge else "unknown"
+    return {"interactive": "other", "bg": "background"}.get(kind, "unknown") if isinstance(kind, str) else "unknown"
+
+
 def session_source(sid):
     """무시한 훅의 세션이 무엇인가: remote-control | background | other | unknown(6R78).
 
@@ -576,14 +584,13 @@ def session_source(sid):
                 d = json.loads(f.read(65536))
         except (OSError, ValueError, RecursionError):
             continue
-        if not isinstance(d, dict) or d.get("sessionId") != sid or not isinstance(d.get("kind"), str):
+        if not isinstance(d, dict) or d.get("sessionId") != sid:
             continue
-        at = d.get("updatedAt") if isinstance(d.get("updatedAt"), (int, float)) else 0
+        at = d.get("updatedAt")
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            return "unknown"                             # 어느 파일이 최신인지 정할 수 없다
         if at > newest:
-            bridge = d.get("bridgeSessionId")
-            newest = at
-            found = "remote-control" if isinstance(bridge, str) and bridge else \
-                "background" if d["kind"] == "bg" else "other"
+            newest, found = at, _known_source(d)
     return found
 
 

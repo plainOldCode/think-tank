@@ -69,7 +69,14 @@ def test_원격_작업_중에도_발령을_미루지_않는다(sess):
 
 @pytest.mark.parametrize("body", ["{", "[]", "null", "\"x\"", "", {"sessionId": 5}, {"sessionId": RC},
                                   {"sessionId": RC, "kind": 3, "bridgeSessionId": ["x"], "updatedAt": "x"},
-                                  "[" * 100000])
+                                  "[" * 100000,
+                                  # 리뷰 19942: 확인하지 않은 형식은 other로 단정하지 않는다
+                                  *[{"sessionId": RC, "updatedAt": 2, **f} for f in (
+                                      {"kind": ""}, {"kind": "future-kind"}, {"kind": ["bg"]}, {"kind": None}, {},
+                                      *[{"kind": "interactive", "bridgeSessionId": b}
+                                        for b in ({"id": "c"}, ["c"], "", None, 5, True)],
+                                      {"kind": "bg", "bridgeSessionId": "c"}, {"kind": "interactive", "updatedAt": "2"},
+                                      {"kind": "interactive", "updatedAt": None}, {"kind": "interactive", "updatedAt": True})]])
 def test_세션_정보의_형식이_다르면_미상이고_훅은_실패하지_않는다(sess, body):
     mod, url, put, _ = sess
     put(1, body)
@@ -165,3 +172,11 @@ def test_이전_버전으로_되돌려도_상태를_읽을_수_있다(sess):
     _hook(mod, "Stop", sid=RC)
     ig = mod.read_state()["ignored"]                             # KGX3 버전이 바로 읽고 쓰는 키
     assert isinstance(ig["logged"], dict) and isinstance(ig["by_reason"], dict) and ig["count"] == 1
+
+
+def test_같은_세션의_파일이_여럿이면_최신_형식을_따른다(sess):
+    mod, _, put, _ = sess
+    put(8, {"sessionId": RC, "kind": "interactive", "updatedAt": 9})
+    assert mod.session_source(RC) == "other"
+    put(8, {"sessionId": RC, "kind": "future-kind", "updatedAt": 9})
+    assert mod.session_source(RC) == "unknown"
