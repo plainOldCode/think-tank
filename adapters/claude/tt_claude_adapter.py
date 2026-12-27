@@ -15,7 +15,7 @@
          - 응답 후 백그라운드로 수령 확인을 기다리고, 없으면 Enter를 한 번 더(Enter 유실 복구).
            그래도 없으면 ENTER-LOST 기록 + progress failed(수령 미확인) — 조용히 사라지지 않는다.
   hook   claude 훅 명령(settings.json hooks). stdin JSON. 지정 pane(TMUX_PANE)이 아니면 무동작
-         (건수·사유는 상태·/health의 ignored). 단, pane의 대화가 백그라운드로 넘어가면 훅에
+         (건수·사유·세션 출처는 상태·/health의 ignored). 단, pane의 대화가 백그라운드로 넘어가면 훅에
          TMUX_PANE이 없다 — 우리가 입력한 [job:N]을 받은 세션만 session_id로 연결한다(KGX3).
          - UserPromptSubmit: [job:N] → progress running(진짜 수령 ack). 태그 없음 → 사람 입력,
            TT_ADAPTER_HUMAN_HOLD_S(기본 1800초) 동안 자동 입력 정지.
@@ -554,23 +554,90 @@ def last_assistant_text(ev):
     return ""
 
 
+IGNORED_SESSIONS_MAX = 20                           # 세션별 집계를 남기는 수(오래된 것부터 버린다)
+IGNORED_LOOKUP_S = 60                                # 세션 출처를 다시 확인하는 간격
+IGNORED_ACTIVE_S = 1800                              # Stop 없이 이만큼 조용하면 작업 중으로 보지 않는다
+
+
+def session_source(sid):
+    """무시한 훅의 세션이 무엇인가: remote-control | background | other | unknown(6R78).
+
+    claude가 남기는 세션 파일을 읽는다. 공개 계약이 아니므로 표시에만 쓰고, 없거나 형식이 다르면
+    unknown이다 — 훅을 받을지는 이 값으로 정하지 않는다."""
+    base = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "sessions")
+    found, newest = "unknown", -1
+    try:
+        names = [n for n in os.listdir(base) if n.endswith(".json")]
+    except OSError:
+        return found
+    for n in names[:200]:
+        try:
+            with open(os.path.join(base, n), encoding="utf-8") as f:
+                d = json.loads(f.read(65536))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(d, dict) or d.get("sessionId") != sid or not isinstance(d.get("kind"), str):
+            continue
+        at = d.get("updatedAt") if isinstance(d.get("updatedAt"), (int, float)) else 0
+        if at > newest:
+            bridge = d.get("bridgeSessionId")
+            newest = at
+            found = "remote-control" if isinstance(bridge, str) and bridge else \
+                "background" if d["kind"] == "bg" else "other"
+    return found
+
+
+def _folder(cwd):
+    """작업 폴더의 이름만(전체 경로는 남기지 않는다). 홈은 '~'."""
+    if not isinstance(cwd, str):
+        return ""
+    if os.path.normpath(cwd or ".") == os.path.expanduser("~"):
+        return "~"
+    return "".join(c for c in os.path.basename(cwd.rstrip("/")) if c.isprintable())[:40]
+
+
 def ignored_summary(st):
     ig = st.get("ignored") or {}
+    rows = sorted((ig.get("sessions") or {}).values(), key=lambda r: -r["last_at"])
     return {"count": ig.get("count", 0), "by_reason": ig.get("by_reason", {}),
+            "by_source": ig.get("by_source", {}),
             "last_at": ig.get("last_at"), "last_hook": ig.get("last_hook"),
-            "last_reason": ig.get("last_reason")}
+            "last_reason": ig.get("last_reason"),
+            "sessions": [{**{k: r[k] for k in ("session", "source", "folder", "count", "last_hook", "last_at")},
+                          "active": bool(r["busy"] and now() - r["last_at"] < IGNORED_ACTIVE_S)} for r in rows]}
 
 
-def ignore_hook(st, name, reason):
-    """무시한 훅을 센다. 로그는 사유마다 TT_ADAPTER_IGNORED_LOG_S(기본 600초)에 한 번 —
-    같은 호스트의 다른 claude 세션이 도구를 쓸 때마다 훅이 온다."""
-    ig = st["ignored"] = st.get("ignored") or {"count": 0, "by_reason": {}, "logged": {}}
+def ignore_hook(st, name, reason, ev):
+    """무시한 훅을 세션별로 센다. 로그는 세션·사유마다 TT_ADAPTER_IGNORED_LOG_S(기본 600초)에 한 번 —
+    같은 호스트의 다른 claude 세션이 도구를 쓸 때마다 훅이 온다. 대화 내용은 남기지 않는다."""
+    ig = st["ignored"] = st.get("ignored") or {"count": 0, "by_reason": {}}
+    ig.setdefault("logged", {})                          # 이전 버전으로 되돌려도 읽을 수 있게 남긴다
     ig["count"] += 1
     ig["by_reason"][reason] = ig["by_reason"].get(reason, 0) + 1
     ig["last_at"], ig["last_hook"], ig["last_reason"] = now(), name, reason
-    if now() - ig["logged"].get(reason, 0) >= _f("TT_ADAPTER_IGNORED_LOG_S", 600):
-        ig["logged"][reason] = now()
-        log("hook-ignored %s — %s (누적 %d)" % (name, reason, ig["by_reason"][reason]))
+    sid = ev.get("session_id")
+    sid = sid[:64] if isinstance(sid, str) else ""
+    rows = ig.setdefault("sessions", {})
+    r = rows.setdefault(sid, {"session": "".join(c for c in sid[:8] if c.isalnum() or c == "-"),
+                              "source": "unknown", "looked_at": 0, "folder": "", "count": 0,
+                              "busy": False, "logged": {}})
+    if now() - r["looked_at"] >= IGNORED_LOOKUP_S:
+        r["source"], r["looked_at"] = session_source(sid) if sid else "unknown", now()
+    r["folder"] = _folder(ev.get("cwd")) or r["folder"]
+    r["count"] += 1
+    r["last_at"], r["last_hook"] = now(), name
+    if name in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest"):
+        r["busy"] = True
+    elif name in ("Stop", "SessionEnd"):
+        r["busy"] = False
+    by = ig.setdefault("by_source", {})
+    by[r["source"]] = by.get(r["source"], 0) + 1
+    while len(rows) > IGNORED_SESSIONS_MAX:
+        rows.pop(min(rows, key=lambda k: rows[k]["last_at"]))
+    if now() - r["logged"].get(reason, 0) >= _f("TT_ADAPTER_IGNORED_LOG_S", 600):
+        r["logged"][reason] = now()
+        log("hook-ignored %s — %s · %s %s %s (세션 누적 %d)"
+            % (name, reason, r["session"] or "?", r["source"], r["folder"] or "?", r["count"]))
 
 
 def bind_background(st, name, ev):
@@ -601,7 +668,7 @@ def on_hook(ev, pane=None):
     with state() as st:
         mine = st.get("pane_id") or target_pane_id()
         if not mine or (pane and pane != mine) or (not pane and not bind_background(st, name, ev)):
-            ignore_hook(st, name, "no-target" if not mine else "other-pane" if pane else "no-pane")
+            ignore_hook(st, name, "no-target" if not mine else "other-pane" if pane else "no-pane", ev)
             return "ignored:other-pane"
         if pane and name == "UserPromptSubmit":
             st["bg_session"] = None              # pane이 다시 입력을 받는다 — 백그라운드 연결 해제
