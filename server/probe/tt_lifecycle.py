@@ -85,23 +85,32 @@ def _env_minutes(core, name, default):
 def _capacity_failures(issue):
     """현재 제출물의 자리 부족 실패 — ([실패 에이전트], 지금 재시도할 실패 또는 None).
 
-    재시도할 실패는 마지막 probe 발령 뒤 가장 최근의 러너 보고여야 하고, 그 리뷰어가
-    아직 현재 리뷰어이거나 점유가 비어 있어야 한다. 실패 뒤에 누가 다시 점유했으면
-    (tt-server 요청 마커) 사람이 이어받은 것으로 보고 손대지 않는다."""
+    재시도할 실패는 마지막 발령의 가장 최근 러너 보고여야 하고, 그 리뷰어가 아직 현재
+    리뷰어이거나 점유가 비어 있어야 한다. 발령 한 번은 점유(tt-server 요청 마커) → /dispatch
+    → probe 마커 순서로 기록되고, 실패 보고는 probe 마커보다 먼저 접수될 수 있다. 그래서
+    발령의 시작은 probe 마커가 아니라 그 앞의 점유다. 실패 뒤 점유만 있고 아직 리뷰어가
+    있으면 누가 이어받은 것이므로 손대지 않고, 점유가 풀렸으면(전달 실패) 다시 시도한다."""
     key = marker(issue, "tt-review")
-    agents, latest, started = [], None, False
+    agents = []
+    latest = before_claim = None  # before_claim: 마지막 점유 전에 끝난 실패
+    started = claimed = False
     for c in issue.get("comments") or []:
         author, body = str(c.get("author") or ""), c.get("body") or ""
-        if author in ("probe", "tt-server") and body.startswith(key):
-            if author == "probe":
-                started, latest = True, None
-            elif latest and issue.get("reviewer"):
+        if author == "tt-server" and body.startswith(key):
+            started = claimed = True
+            latest, before_claim = None, latest or before_claim
+        elif author == "probe" and body.startswith(key):
+            if not claimed:
                 latest = None
+            started, claimed, before_claim = True, False, None
         elif started and author.startswith("runner@"):
             m = _CAPACITY_RE.match(body)
             latest = {**m.groupdict(), "ts": c.get("ts") or ""} if m else None
+            before_claim = None
             if m:
                 agents.append(m["agent"])
+    if not issue.get("reviewer"):
+        latest = latest or before_claim
     if latest and issue.get("reviewer") not in (None, "", latest["agent"]):
         latest = None
     return agents, latest

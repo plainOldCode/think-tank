@@ -23,8 +23,9 @@ def fail_body(agent, did, reason=" reason=model-capacity"):
 class Card:
     """발령·실패를 원하는 시각에 기록하는 실제 카드."""
 
-    def __init__(self, client, tmp_path, assignee=None):
+    def __init__(self, client, tmp_path, assignee=None, report_first=False):
         self.client, self.db = client, tmp_path / "tt.db"
+        self.report_first = report_first
         self.issue = submitted(client)
         self.base = f"/issues/{self.issue['id']}"
         if assignee:
@@ -54,13 +55,18 @@ class Card:
                  (at + timedelta(hours=1)).isoformat(), self.issue["id"])
 
     def round(self, agent, at, reason=" reason=model-capacity", took=3, body=None):
-        """probe 발령 1회 + took분 뒤 실패. 실패 시각을 돌려준다."""
+        """probe 발령 1회 + took분 뒤 실패. 실패 시각을 돌려준다.
+
+        report_first면 실패 보고를 발령 마커보다 먼저 접수한다: 마커는 /dispatch 응답 뒤에
+        쓰이므로 바로 끝난 실행의 보고가 앞설 수 있다(리뷰 20984)."""
         self.client.patch(self.base, json={"reviewer": ""})
         self.claim(agent, at)
-        self.post("probe", f"[tt-review {self.subject}] reviewer={agent}", at)
         self.did += 1
         end = at + timedelta(minutes=took)
-        self.post("runner@m2max", body or fail_body(agent, self.did, reason), end)
+        posts = [("probe", f"[tt-review {self.subject}] reviewer={agent}", at),
+                 ("runner@m2max", body or fail_body(agent, self.did, reason), end)]
+        for p in reversed(posts) if self.report_first else posts:
+            self.post(*p)
         return end
 
     def plan(self, at, agents=FAMILY, others=(), **extra):
@@ -73,9 +79,15 @@ class Card:
         return [a for a in core.decide(s) if a["action"].startswith("tt-")]
 
 
+@pytest.fixture(params=[False, True], ids=["marker-first", "report-first"])
+def report_first(request):
+    """재시도 시험은 모두 두 접수 순서로 돈다."""
+    return request.param
+
+
 @pytest.fixture
-def card(client, tmp_path):
-    return Card(client, tmp_path)
+def card(client, tmp_path, report_first):
+    return Card(client, tmp_path, report_first=report_first)
 
 
 def mins(n):
@@ -123,8 +135,8 @@ def test_second_failure_prefers_another_family(card):
     assert [(a["agent"], a["retry"]) for a in acts] == [("claude-m2max", 2)]
 
 
-def test_second_failure_never_picks_implementer_family(client, tmp_path):
-    card = Card(client, tmp_path, assignee="claude-mbp")
+def test_second_failure_never_picks_implementer_family(client, tmp_path, report_first):
+    card = Card(client, tmp_path, assignee="claude-mbp", report_first=report_first)
     end = card.round("codex-m2max", card.round("codex-m2max", T0) + mins(3))
     assert card.plan(end + mins(9)) == []
     acts = card.plan(end + mins(10))
@@ -195,14 +207,18 @@ def test_new_submission_starts_a_new_budget(card):
 
 # --- 완료 기준 6: 기다리는 사이 상황이 바뀌면 보내지 않는다 ---
 
+def ready_agents(client):
+    for a in FAMILY:
+        assert client.post("/agents", json={k: a[k] for k in ("name", "receive_mode", "base_url")}
+                           ).status_code in (200, 201)
+
+
 def ready(card, client, monkeypatch):
     """재발령 직전 상태와 그 act — 이후 변화를 execute가 다시 확인해야 한다."""
     import service as svc
     monkeypatch.setattr(core, "api", _api(client))
     monkeypatch.setattr(svc, "deliver", lambda url, secret, payload: (200, ""))
-    for a in FAMILY:
-        assert client.post("/agents", json={k: a[k] for k in ("name", "receive_mode", "base_url")}
-                           ).status_code in (200, 201)
+    ready_agents(client)
     end = card.round("codex-m2max", T0)
     return end, card.plan(end + mins(3))[0]
 
@@ -301,6 +317,46 @@ def test_failed_delivery_is_tried_again_without_the_hour(card, client, monkeypat
     acts = card.plan(end + mins(4), unreachable_agents=["codex-m2max"])
     assert [(a["action"], a["retry"]) for a in acts] == [("tt-review", 1)]
     assert acts[0]["agent"] != "codex-m2max"
+
+
+def test_failure_reported_inside_the_dispatch_call_is_retried(client, tmp_path, monkeypatch):
+    """실제 발령 경로: 훅이 돌아오기 전에 러너가 실패를 접수한다(첫 발령과 재발령 모두)."""
+    import service as svc
+    card = Card(client, tmp_path)
+    ready_agents(client)
+    monkeypatch.setattr(core, "api", _api(client))
+
+    def fails_at_once(url, secret, payload):
+        if payload.get("message", "").startswith("[auto review]"):
+            did, agent = payload["dispatch_id"], payload["agent"]
+            r = client.post(f"{card.base}/dispatches/{did}/progress", json={
+                "state": "failed", "session": f"tt-{agent}-{did}", "author": "runner@m2max",
+                "comment": fail_body(agent, did), "ts": T0.isoformat()})
+            assert r.status_code == 200, r.text
+        return 200, ""
+
+    monkeypatch.setattr(svc, "deliver", fails_at_once)
+    now, picked = T0, []
+    for _ in range(3):
+        act = card.plan(now)[0]
+        picked.append((act["agent"], act["retry"]))
+        core.execute("http://tt", act)
+        card.sql("UPDATE comments SET ts=? WHERE issue_id=?", now.isoformat(), card.issue["id"])
+        assert not [a for a in card.plan(now + mins(2)) if a["action"] == "tt-review"]
+        now += mins(3)
+    assert picked == [("codex-m2max", 0), ("codex-m2max", 1), ("claude-m2max", 2)]
+    assert [a["action"] for a in card.plan(now)] == ["tt-review-stalled"]
+
+
+def test_old_failure_does_not_count_for_the_next_round(card):
+    """재발령이 이미 나갔으면 그 결과가 오기 전까지 지난 실패로 또 보내지 않는다."""
+    end = card.round("codex-m2max", T0)
+    card.client.patch(card.base, json={"reviewer": ""})
+    card.claim("codex-m2max", end + mins(3))
+    card.post("probe", f"[tt-review {card.subject}] reviewer=codex-m2max", end + mins(3))
+    assert card.plan(end + mins(30)) == []
+    card.client.patch(card.base, json={"reviewer": ""})
+    assert card.plan(end + mins(30)) == []
 
 
 # --- 완료 기준 7: 기존 동작 불변 ---
