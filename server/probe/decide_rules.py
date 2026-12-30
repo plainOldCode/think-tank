@@ -248,13 +248,18 @@ def _decide_tt_lifecycle(ctx):
     ctx.tt_cards = {i["id"] for i in issues if tt_lifecycle.eligible(i)}
     for i in issues:
         if i["id"] in ctx.tt_cards:
+            # D4GF — 끝난 리뷰의 점유가 남은 이 카드를 빼고 본 바쁜 에이전트(같은 리뷰어 재발령용)
+            elsewhere = claimed | {o.get("lease_by") for o in issues
+                                   if o is not i and o.get("lease_by") and o.get("lease_expires")
+                                   and (not now or o["lease_expires"] > now)}
             tt_actions = tt_lifecycle.plan(sys.modules["probe.core"], i, agents,
                                            busy_agents | claimed, now,
                                            delivery_context=(ctx.snap.get("delivery_context") or {}).get(i["id"]),
                                            linked=any(pr_card_id(p) == i["id"] for p in ctx.snap.get("prs") or []),
                                            discovered=(ctx.snap.get("discovered_delivery") or {}).get(i["id"]),
                                            patch_ids=ctx.snap.get("patch_ids"),
-                                           rmap=ctx.rmap, fallback=ctx.fb)
+                                           rmap=ctx.rmap, fallback=ctx.fb,
+                                           busy_elsewhere=elsewhere)
             actions.extend(tt_actions)
             claimed.update(a["agent"] for a in tt_actions if a["agent"] != "probe")
 

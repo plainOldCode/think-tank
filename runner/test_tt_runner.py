@@ -1910,6 +1910,99 @@ class BinaryPaneDecodeTest(unittest.TestCase):
         self.assertIn("step ok", summary)
 
 
+class TestFailureReason(unittest.TestCase):
+    """D4GF(MB2SX7AG-D4GF) — 실패 코멘트 첫 줄의 이유. 로그 모양은 m2max 실측
+    (dispatch#1758·#1761·#2147·#2207)을 줄인 것이다."""
+
+    CAP = "ERROR: Selected model is at capacity. Please try a different model."
+    END = CAP + "\n" + CAP + "\ntokens used\n116,042\n"
+
+    def setUp(self):
+        self._orig = R._project_with_retry
+        self.sent = []
+        R._project_with_retry = lambda ent, state, body: self.sent.append((state, body)) or True
+
+    def tearDown(self):
+        R._project_with_retry = self._orig
+
+    def _run(self, did, log, rc=1, out=None, tail=""):
+        key = "D4GF-1#%d" % did
+        session = "tt-codex-m2max-2-%d" % did
+        R.ensure_dirs()
+        runs = R.load_runs()
+        runs[key] = {"status": "running", "issue_id": "D4GF-1", "dispatch_id": did,
+                     "session": session, "ts": time.time()}
+        R.save_runs(runs)
+        base = os.path.join(R.RUNTIME_DIR, key.replace("#", "_"))
+        if log is not None:
+            with open(base + ".log", "w") as f:
+                f.write(log)
+        if out is not None:
+            with open(base + ".out", "w") as f:
+                f.write(out)
+        outcome = R.finalize(None, key, R.get_run(key), rc, tail=tail)
+        self.assertEqual(len(self.sent), 1)
+        return outcome, self.sent[0][1]
+
+    def test_capacity_at_log_end(self):
+        outcome, body = self._run(2207, "code\n" * 900 + "hook: PostToolUse Completed\n" + self.END)
+        lines = body.splitlines()
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(lines[0], "runner:testbox dispatch#2207 failed exit=1 "
+                                   "session=tt-codex-m2max-2-2207 reason=model-capacity")
+        self.assertEqual(lines[1], "모델 자리 부족으로 판정 없이 끝남")
+        self.assertLess(len(body), 1400)
+
+    def test_capacity_found_when_log_quotes_an_old_verdict(self):
+        """#2147 — 요약은 인용된 옛 판정부터 시작해 로그 끝의 오류 줄이 빠진다."""
+        log = "review: request-changes\nTT#X-1@a1/abc\n" + "근거\n" * 12000 + self.END
+        _, body = self._run(2147, log)
+        self.assertIn(" reason=model-capacity", body.splitlines()[0])
+        self.assertIn(self.CAP, body)
+
+    def test_capacity_wins_over_input_words_quoted_in_log(self):
+        outcome, body = self._run(2148, "doc: please confirm (y/n)\n" + self.END)
+        self.assertEqual(outcome, "failed")
+        self.assertIn(" reason=model-capacity", body.splitlines()[0])
+
+    def test_exit0_with_phrase_mid_log_is_done(self):
+        """#1761 — 카드의 #1758 실패 코멘트를 읽은 정상 리뷰."""
+        log = "exec tt show\n" + self.END + "작업 계속\n" * 50 + "판정을 게시했습니다.\n"
+        outcome, body = self._run(1761, log, rc=0, out="판정을 게시했습니다.\n")
+        self.assertEqual(outcome, "done")
+        self.assertNotIn("reason=", body)
+
+    def test_exit1_with_phrase_only_mid_log_is_unknown(self):
+        for did, after in ((31, "작업 계속\n" * 50 + "Segmentation fault\n"),
+                           (32, "Segmentation fault\n")):
+            with self.subTest(did=did):
+                self.sent.clear()
+                _, body = self._run(did, "exec tt show\n" + self.END + after)
+                lines = body.splitlines()
+                self.assertTrue(lines[0].endswith(" reason=unknown"), lines[0])
+                self.assertIn("Segmentation fault", lines[1])
+
+    def test_quoted_phrase_inside_last_line_is_unknown(self):
+        _, body = self._run(33, 'work\n  "body": "%s"\n' % self.CAP)
+        self.assertTrue(body.splitlines()[0].endswith(" reason=unknown"))
+
+    def test_unknown_shows_last_log_line_without_usage_trailer(self):
+        _, body = self._run(34, "a\nstream error: test-secret-value\n\ntokens used\n9,001\n")
+        lines = body.splitlines()
+        self.assertTrue(lines[0].endswith("session=tt-codex-m2max-2-34 reason=unknown"))
+        self.assertIn("로그 마지막 줄: stream error: ***", lines[1])
+
+    def test_unknown_without_log_uses_given_tail(self):
+        _, body = self._run(35, None, rc=143, tail="session missing without exit marker")
+        self.assertIn("exit=143 session=tt-codex-m2max-2-35 reason=unknown", body.splitlines()[0])
+        self.assertIn("session missing without exit marker", body.splitlines()[1])
+
+    def test_no_log_at_all(self):
+        _, body = self._run(36, None)
+        self.assertTrue(body.splitlines()[0].endswith(" reason=unknown"))
+        self.assertIn("로그 없음", body.splitlines()[1])
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -90,6 +90,9 @@ reviewers use the existing counterpart/fallback routing. Active dispatches and
 leases prevent duplicate work. A review dispatch is retried once after an hour
 without a verdict and without an active lease; exhaustion produces a TT
 `tt-review-stalled` handover notice. Hook errors are not success markers.
+A review that ended because the model had no capacity (`reason=model-capacity` on
+the runner's failure line) is retried after 3 minutes instead, at most twice per
+submission; see `reviewer_session_failed` in `docs/gate-failure-rules.md`.
 
 The reviewer receives `review-v2`; implementation work receives its pinned
 work contract. Review fixes stay in review and submit again. Reviewer absence
