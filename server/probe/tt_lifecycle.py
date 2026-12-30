@@ -67,6 +67,89 @@ def _stalled_reviewer(issue):
     return None
 
 
+# D4GF(MB2SX7AG-D4GF) — 러너가 이유를 적은 실패 코멘트의 첫 줄. 에이전트 이름이 숫자로
+# 끝날 수 있어(codex-m2max-2) 세션 이름은 끝에서부터 읽는다.
+_CAPACITY_RE = re.compile(
+    r"runner:\S+ dispatch#(?P<dispatch>\d+) failed exit=[1-9]\d* "
+    r"session=tt-(?P<agent>\S+)-\d+(?:-[0-9a-f]{8}-r\d+)? reason=model-capacity[ \t]*(?:\n|$)")
+CAPACITY_MAX_RETRIES = 2  # 제출물 하나의 자동 재발령 상한
+
+
+def _env_minutes(core, name, default):
+    try:
+        return max(0, int(core.os.getenv(name, str(default)))) * 60
+    except ValueError:
+        return default * 60
+
+
+def _capacity_failures(issue):
+    """현재 제출물의 자리 부족 실패 — ([실패 에이전트], 지금 재시도할 실패 또는 None).
+
+    재시도할 실패는 마지막 probe 발령 뒤 가장 최근의 러너 보고여야 하고, 그 리뷰어가
+    아직 현재 리뷰어이거나 점유가 비어 있어야 한다. 실패 뒤에 누가 다시 점유했으면
+    (tt-server 요청 마커) 사람이 이어받은 것으로 보고 손대지 않는다."""
+    key = marker(issue, "tt-review")
+    agents, latest, started = [], None, False
+    for c in issue.get("comments") or []:
+        author, body = str(c.get("author") or ""), c.get("body") or ""
+        if author in ("probe", "tt-server") and body.startswith(key):
+            if author == "probe":
+                started, latest = True, None
+            elif latest and issue.get("reviewer"):
+                latest = None
+        elif started and author.startswith("runner@"):
+            m = _CAPACITY_RE.match(body)
+            latest = {**m.groupdict(), "ts": c.get("ts") or ""} if m else None
+            if m:
+                agents.append(m["agent"])
+    if latest and issue.get("reviewer") not in (None, "", latest["agent"]):
+        latest = None
+    return agents, latest
+
+
+def _plan_capacity_retry(core, issue, agents, busy, now, rmap, fallback, failed, latest):
+    """자리 부족 재발령 대상 — (리뷰어 또는 None, 아직 기다리는 중인가).
+
+    첫 실패는 같은 리뷰어도 된다. 두 번째부터는 실패한 계열을 뺀 리뷰어를 먼저 고르고,
+    없으면 더 기다렸다가 같은 계열로 보낸다. busy에는 이 카드의 점유를 넣지 않는다."""
+    try:
+        waited = (datetime.fromisoformat(now)
+                  - datetime.fromisoformat(latest["ts"])).total_seconds()
+    except (ValueError, TypeError):
+        return None, True
+    if waited < _env_minutes(core, "TT_CAPACITY_RETRY_MIN", 3):
+        return None, True
+    # 자격 검사는 끝난 리뷰의 점유를 해제한 것으로 본다(ME5W와 같다).
+    free = {**issue, "lease_by": "", "lease_expires": ""}
+
+    def ok(name):
+        return bool(name) and core.policy.review_eligible(free, now=now, agent=name)[0]
+
+    if len(failed) >= 2:
+        families = {core.agent_family(a) for a in failed} - {None}
+        same = set(failed) | {a["name"] for a in agents
+                              if core.agent_family(a.get("name")) in families}
+        other = _pick(core, issue, agents, set(busy) | same, rmap, fallback)
+        if ok(other):
+            return other, False
+        if waited < _env_minutes(core, "TT_CAPACITY_RETRY_SAME_FAMILY_MIN", 10):
+            return None, True
+    name = core._resolve_agent(latest["agent"], agents)
+    own = core._impl_family(issue.get("assignee"))
+    if (name and name not in set(busy) | set(issue.get("unreachable_agents") or ())
+            and not (own and core.agent_family(name) == own) and ok(name)):
+        return name, False
+    target = _pick(core, issue, agents, set(busy), rmap, fallback)
+    return (target if ok(target) else None), False
+
+
+def _stalled_notice(issue, common):
+    notice = marker(issue, "tt-review-stalled")
+    if marked(issue, notice):
+        return []
+    return [{**common, "action": "tt-review-stalled", "marker": notice}]
+
+
 def _pick(core, issue, agents, busy, rmap, fallback):
     """리뷰어 선정 — 이 카드에서 최근 전달 실패한 리뷰어는 피한다(P4A5 F1).
 
@@ -101,7 +184,7 @@ def _kept_reviewer(core, issue, agents, busy, now):
 
 
 def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
-         discovered=None, patch_ids=None, rmap=None, fallback=None):
+         discovered=None, patch_ids=None, rmap=None, fallback=None, busy_elsewhere=None):
     """No gh dependency. Only the stored submission and its TT verdict authorize done."""
     token = subject(issue)
     common = {"issue": issue["id"], "subject": token, "agent": "probe"}
@@ -172,6 +255,22 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
         # 1시간 경과·리스 만료를 기다리지 않는다. 유예 경과 후 직전 리뷰어를
         # 회피해 재발령하고, execute가 점유를 해제한 뒤 claim한다.
         dead = _stalled_reviewer(issue)
+        # D4GF — 자리 부족으로 끝난 리뷰는 짧게 기다렸다 다시 보낸다. 상한은 여기서 먼저
+        # 본다: 아래 STALL-kill 경로는 횟수를 세지 않으므로, 자리 부족이 섞인 제출물은
+        # 그 경로로도 상한을 넘기지 않는다.
+        failed, latest = _capacity_failures(issue)
+        if failed and len(previous) > CAPACITY_MAX_RETRIES and (latest or dead):
+            return _stalled_notice(issue, common)
+        if latest:
+            target, waiting = _plan_capacity_retry(
+                core, issue, agents, busy if busy_elsewhere is None else busy_elsewhere,
+                now, rmap, fallback, failed, latest)
+            if target:
+                return [{**common, "action": "tt-review", "agent": target, "marker": key,
+                         "retry": len(previous), "release_lease": latest["agent"],
+                         "capacity_dispatch": latest["dispatch"]}]
+            if waiting:
+                return []
         if dead:
             dead_name, killed_at = dead
             try:
@@ -200,10 +299,7 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
         if elapsed < 3600 or (issue.get("lease_expires") or "") > now:
             return []
         if len(previous) >= 2:
-            notice = marker(issue, "tt-review-stalled")
-            if marked(issue, notice):
-                return []
-            return [{**common, "action": "tt-review-stalled", "marker": notice}]
+            return _stalled_notice(issue, common)
     target = None if previous else _kept_reviewer(core, issue, agents, busy, now)
     target = target or _pick(core, issue, agents, busy, rmap, fallback)
     if not target:
@@ -424,6 +520,11 @@ def _exec_review_or_fix(core, url, act, cur, decision):
                     and (c.get("body") or "").startswith(act["marker"])]
         if len(previous) != act.get("retry", 0):
             return
+        if act.get("capacity_dispatch"):
+            # D4GF — 계획 뒤에 누가 점유했거나 다른 실행 결과가 올라왔으면 보내지 않는다.
+            latest = _capacity_failures(cur)[1]
+            if not latest or latest["dispatch"] != act["capacity_dispatch"]:
+                return
     if kind == "tt-review-fix" and (decision != "request-changes" or marked(cur, act["marker"])):
         return
     dispatches = core.api(url, f"/issues/{iid}/dispatches") or []
@@ -444,6 +545,12 @@ def _exec_review_or_fix(core, url, act, cur, decision):
     fresh = core.api(url, f"/issues/{iid}")
     if not eligible(fresh) or subject(fresh) != act["subject"]:
         return
+    if act.get("capacity_dispatch"):
+        # D4GF — 기다리는 사이 판정이나 손 재발령이 잦다(실측 3건 모두). 발령 직전에 한 번 더 본다.
+        if verdict(fresh) is not None or any(
+                core._occupies_card(d, fresh.get("execution_attempt"))
+                for d in core.api(url, f"/issues/{iid}/dispatches") or []):
+            return
     payload = {
         "agent": target, "message": message,
     }

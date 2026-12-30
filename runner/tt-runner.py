@@ -855,6 +855,45 @@ def input_needed(text):
     return None
 
 
+# D4GF: 로그 끝에 오류 줄만 있을 때만 — 줄 전체가 일치해야 한다(인용·JSON 속 문구 제외).
+CAPACITY_LINE_RE = re.compile(r"ERROR: Selected model is at capacity\..*")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+FAIL_TAIL_CHARS = 1000
+REASON_TEXT = {"model-capacity": "모델 자리 부족으로 판정 없이 끝남"}
+
+
+def _log_end(key, limit=65536):
+    """실행 로그의 실제 끝부분(.log, 없으면 .out).
+
+    _run_summary는 판정 줄부터 보존하므로, 로그가 옛 판정을 인용하면 끝의 오류 줄이
+    빠진다(dispatch#2147). 이유 분류는 요약이 아니라 이 값을 본다."""
+    base = os.path.join(RUNTIME_DIR, key.replace("#", "_"))
+    for suffix in (".log", ".out"):
+        try:
+            with open(base + suffix, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - limit))
+                text = ANSI_RE.sub("", f.read().decode("utf-8", "replace"))
+        except OSError:
+            continue
+        if text.strip():
+            return text
+    return ""
+
+
+def _last_line(text):
+    """마지막 의미 있는 줄 — codex가 끝에 붙이는 'tokens used' + 숫자 줄은 건너뛴다."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) >= 2 and lines[-2] == "tokens used" and re.fullmatch(r"[\d,]+", lines[-1]):
+        lines = lines[:-2]
+    return lines[-1] if lines else ""
+
+
+def failure_reason(log_end):
+    """exit!=0 실행의 이유 (D4GF). 로그 중간의 같은 문구는 세지 않는다(dispatch#1761)."""
+    return "model-capacity" if CAPACITY_LINE_RE.fullmatch(_last_line(log_end)) else "unknown"
+
+
 def sanitize_workspace_value(ws):
     """dispatch 오버라이드 값 1차_SANITIZE: 제어문자·NUL·개행 차단 (M3BZS1G3 ③)."""
     s = str(ws or "")
@@ -1518,10 +1557,13 @@ def finalize(runs_dir_name, key, ent, exit_code, tail="", summary=None, write=Tr
         if write:
             update_run_if_round(key, ent, status="done", exit=exit_code, ended=time.time())
         return "done"
+    # D4GF: 이유는 로그 끝에서 정한다. 자리 부족이면 로그 중간의 승인 문구 인용보다 우선한다.
+    log_end = _log_end(key)
+    reason = failure_reason(log_end)
     # (M3BZS1G3 ①) 실패 출력에서 입력/승인 요구 시그니처 → crashed가 아니라 BLOCKED.
     # 재시도 하지 않고 사람에게 결정 지점을 넘긴다(TT측 waiting_for=human 연결).
     combined = (tail or "") + "\n" + (summary or "")
-    sig = input_needed(combined)
+    sig = input_needed(combined) if reason == "unknown" else None
     if sig:
         bbody = ("runner:%s dispatch#%s BLOCKED — 입력/승인 요구 감지(%s) exit=%s session=%s "
                  "waiting_for=human. 재지시('승인' 또는 지시)를 기다림; 자동 재시도 없음.\n%s"
@@ -1539,8 +1581,13 @@ def finalize(runs_dir_name, key, ent, exit_code, tail="", summary=None, write=Tr
             update_run_if_round(key, ent, status="blocked", exit=exit_code,
                                 blocked_on=sig, ended=time.time())
         return "blocked"
-    fbody = ("runner:%s dispatch#%s failed exit=%s session=%s\n%s"
-             % (machine_name(), did, exit_code, session, mask(tail or summary)))
+    # 첫 줄 형식은 probe가 읽는다(tt_lifecycle._CAPACITY_RE) — reason은 session 뒤에만 붙인다.
+    shown = mask(tail or log_end or summary)
+    why = REASON_TEXT.get(reason) or ("이유를 분류하지 못함 — 로그 마지막 줄: %s"
+                                      % (_last_line(shown)[-300:] or "(로그 없음)"))
+    fbody = ("runner:%s dispatch#%s failed exit=%s session=%s reason=%s\n%s\n\n%s"
+             % (machine_name(), did, exit_code, session, reason, why,
+                shown[-FAIL_TAIL_CHARS:]))
     proj = _project_with_retry(ent, "failed", fbody)
     if proj == "stale":
         return _stale_suppressed(key, ent, exit_code, "failed", write)
@@ -1549,7 +1596,7 @@ def finalize(runs_dir_name, key, ent, exit_code, tail="", summary=None, write=Tr
     if proj is not True:
         # CAS 우회 폴백 제거 (리뷰 R3) — 로컬 보관 후 progress 경유 재전송
         _store_pending_report(key, "failed", fbody, ent)
-    log("FAILED dispatch#%s exit=%s" % (did, exit_code))
+    log("FAILED dispatch#%s exit=%s reason=%s" % (did, exit_code, reason))
     if write:
         update_run_if_round(key, ent, status="failed", exit=exit_code, ended=time.time())
     return "failed"

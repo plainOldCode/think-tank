@@ -47,12 +47,17 @@ FAILURE_RULES = (
 
     {"code": "reviewer_session_failed",
      "judgment": "리뷰 발령 후 1h 무판정+lease 유휴, 또는 runner 실패 코멘트 "
-                 "(STALL-kill session=tt-<agent>-<id> — 즉시 트리거)",
+                 "(STALL-kill session=tt-<agent>-<id> — 즉시 트리거), 또는 현재 제출물의 "
+                 "마지막 러너 보고 첫 줄이 reason=model-capacity(D4GF)",
      "default": "tt-review 재발령(retry<2, 직전 리뷰어 회피) — STALL-kill은 "
                 "TT_STALL_REDISPATCH_GRACE_MIN(기본 10분) 유예 후(ME5W); "
-                "2회 재시도 후 tt-review-stalled 표기+인수계 코멘트 1회",
+                "2회 재시도 후 tt-review-stalled 표기+인수계 코멘트 1회. "
+                "자리 부족은 TT_CAPACITY_RETRY_MIN(기본 3분) 뒤 같은 리뷰어도 허용, 두 번째부터 "
+                "다른 계열 우선(없으면 TT_CAPACITY_RETRY_SAME_FAMILY_MIN 기본 10분 뒤 같은 계열), "
+                "제출물당 최대 2회 재시도 후 즉시 tt-review-stalled. 그 밖의 실패(reason=unknown)는 1h 규칙",
      "handling": HANDLING_R, "wired": "server/probe/tt_lifecycle.py _STALL_KILL_RE/_stall_grace_sec/"
-                             "plan tt-review 재시도/_exec_review_stalled (TT M4M9BTC1-12MZ·ME5W)",
+                             "plan tt-review 재시도/_exec_review_stalled (TT M4M9BTC1-12MZ·ME5W), "
+                             "_CAPACITY_RE/_capacity_failures/_plan_capacity_retry (D4GF)",
      "agg": "1(WS3C 실측)", "note": "§12 신규 행 — 2026-10-11 구현, 2026-10-20 P2 현행화"},
 
     {"code": "evidence_rejected",
