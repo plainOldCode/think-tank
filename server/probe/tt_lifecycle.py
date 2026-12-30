@@ -33,7 +33,10 @@ def marked(issue, key):
                for c in issue.get("comments") or [])
 
 
-_STALL_KILL_RE = re.compile(r"session=tt-(.+?)-(\d+)\b")
+# 러너 세션 이름 tt-<에이전트>-<발령 번호>[-<sha8>-r<회차>]. 에이전트 이름이 숫자로 끝날 수
+# 있어(codex-m2max-2) 끝에서부터 읽는다. 아래 두 정규식이 함께 쓴다(MB3FH6NG-00DM).
+_SESSION = r"session=tt-(?P<agent>\S+)-\d+(?:-[0-9a-f]{8}-r\d+)?(?!\S)"
+_STALL_KILL_RE = re.compile(_SESSION)
 
 
 def _stall_grace_sec(core):
@@ -62,16 +65,15 @@ def _stalled_reviewer(issue):
         if not str(c.get("author") or "").startswith("runner@") or "STALL-killed" not in body:
             continue
         m = _STALL_KILL_RE.search(body)
-        if m and m.group(1) == issue.get("reviewer"):
-            return (m.group(1), c.get("ts") or "")
+        if m and m["agent"] == issue.get("reviewer"):
+            return (m["agent"], c.get("ts") or "")
     return None
 
 
-# D4GF(MB2SX7AG-D4GF) — 러너가 이유를 적은 실패 코멘트의 첫 줄. 에이전트 이름이 숫자로
-# 끝날 수 있어(codex-m2max-2) 세션 이름은 끝에서부터 읽는다.
+# D4GF(MB2SX7AG-D4GF) — 러너가 이유를 적은 실패 코멘트의 첫 줄.
 _CAPACITY_RE = re.compile(
     r"runner:\S+ dispatch#(?P<dispatch>\d+) failed exit=[1-9]\d* "
-    r"session=tt-(?P<agent>\S+)-\d+(?:-[0-9a-f]{8}-r\d+)? reason=model-capacity[ \t]*(?:\n|$)")
+    + _SESSION + r" reason=model-capacity[ \t]*(?:\n|$)")
 CAPACITY_MAX_RETRIES = 2  # 제출물 하나의 자동 재발령 상한
 
 
