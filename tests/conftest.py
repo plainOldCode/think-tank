@@ -1,4 +1,5 @@
 import os
+import socketserver
 import tempfile
 
 import pytest
@@ -10,6 +11,11 @@ from app import create_app
 # 않게 한다(커밋 전 rm 습관의 근본 해결). 명시적 경로를 쓰는 테스트는 무관.
 os.environ.setdefault("TT_JUDGE_LOG", os.path.join(
     tempfile.gettempdir(), "tt-test-judge-%d.jsonl" % os.getpid()))
+
+
+# 시험용 HTTP 서버의 shutdown()은 serve_forever가 다음에 확인할 때까지 기다린다. 기본 0.5초면 서버를
+# 띄우는 시험마다 최대 0.5초를 버리므로 짧게 확인한다(ZGZ4). 새 시험도 따로 적을 필요가 없다.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 
 @pytest.fixture
