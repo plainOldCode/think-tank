@@ -505,8 +505,20 @@ def test_returning_probe_does_not_alert_unexpired_or_replaced_records(client, wo
     world.cycle(None)
     world.age(40)
     resubmit(client, issue, SPEC)  # 앞 제출물의 기록은 새 제출물의 대기가 아니다
+    world.age(6)
     world.cycle(RUN)
     assert world.alerts(issue) == []
+
+
+def test_returning_probe_judges_only_the_cards_whose_record_expired(client, world):
+    """probe가 멈춘 사이 새로 제출돼 아직 관측한 적 없는 카드를, 다른 카드의 지난 기록 때문에 알리지 않는다."""
+    old = card(client)
+    world.cycle(RUN)
+    world.cycle(None)
+    new = card(client)
+    world.age(6)
+    world.cycle(RUN)
+    assert world.alerts(old) == [NOT_ISSUED] and world.alerts(new) == []
 
 
 @pytest.mark.parametrize("seed", range(12))
