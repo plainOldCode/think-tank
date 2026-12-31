@@ -58,6 +58,13 @@ while describing a different commit in prose.
   incomplete response never merges and is retried next cycle; only a title ID that TT
   does not list anywhere (404) is ignored. A new push still requires every card to
   resubmit, so one PR per card stays the default.
+- **High-risk card on the PR (FHH8, MB4XQ3B8-V1HQ)**: if the card or any open card
+  sharing its PR has a `risk:*` label, the probe never merges, whichever card's turn it
+  is. Approvals come first: while a bundled card is not approved, only `tt-bundle-hold`
+  is written and nobody is asked to merge. Once all are approved, a `tt-high-risk-hold`
+  comment names the high-risk cards and asks a person to merge on GitHub. After that
+  merge every card finishes with its own receipt. Removing the label resumes automatic
+  merging. Labels that cannot be read hold the merge until the next cycle.
 - Already-merged PRs can finish after the same identity/approval checks without
   a second merge. Failed or queued merges do not count as delivered.
 - Legacy reports without delivery remain compatible only for unlinked report
