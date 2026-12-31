@@ -512,17 +512,23 @@ def ci_observations(snap: dict, _req) -> dict:
     """AHN9 — 이번 사이클에 본 CI 상태 {카드: {subject, state}}. 정체 판정(stalls)이 쓴다.
 
     보류 코멘트는 같은 이유를 다시 쓰지 않아 현재 상태를 말해 주지 못하므로 사이클마다 보낸다.
-    review 카드를 모두 보낸다 — 더는 PR이 없으면 그 사실도 앞의 기록을 바꿔야 한다."""
+    review 카드를 모두 보낸다 — 더는 PR이 없으면 그 사실도 앞의 기록을 바꿔야 한다.
+    PR 목록을 읽지 못한 주기에는 'PR 없음'이라고 할 수 없다. 자동 연결은 모든 저장소의 목록에서
+    찾으므로, 하나라도 실패했고 연결된 PR을 못 찾았으면 조회 실패(unknown)로 보낸다."""
     from delivery import ci_state
     from review_subject import subject
+    list_failed = "failed" in (snap.get("pr_observed") or {}).values()
     out = {}
     for i in snap.get("issues") or []:
         if i.get("state") != "review" or not subject(i):
             continue
         target = _req(i)
         found = (snap.get("discovered_delivery") or {}).get(i["id"])
-        if found and not (i.get("completion_report") or {}).get("delivery"):
-            target = found
+        if not (i.get("completion_report") or {}).get("delivery"):
+            if not found and list_failed:
+                out[i["id"]] = {"subject": subject(i), "state": "unknown"}
+                continue
+            target = found or target
         out[i["id"]] = {"subject": subject(i), "state": ci_state(
             target, (snap.get("delivery_context") or {}).get(i["id"]), snap.get("patch_ids"))}
     return out

@@ -89,6 +89,9 @@ def ci_state(spec, observed, patch_ids=None):
         return "other"
     if not observed or observed.get("state") == "UNKNOWN":
         return "unknown"
+    if {k for k in TARGET_KEYS if spec.get(k) != observed.get(k)} == {"head_sha"} and not all(
+            (patch_ids or {}).get((spec.get("repo"), o.get("head_sha"))) for o in (spec, observed)):
+        return "unknown"  # head가 바뀌었는데 같은 변경인지 비교할 patch-id를 못 읽었다
     reason = readiness(spec, observed, patch_ids)
     return "passed" if reason is None else next(
         (state for state, hold in CI_HOLDS.items() if hold == reason), "other")

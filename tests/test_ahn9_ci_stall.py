@@ -140,16 +140,105 @@ def test_no_alert_while_ci_runs_seen_through_rollup(client, world):
     assert world.alerts(issue) == []
 
 
-def test_auto_linked_pr_is_treated_the_same(client, world, monkeypatch):
-    """보고에 PR이 없어 브랜치로 자동 연결된 카드도 같은 CI 상태로 판단한다."""
+def auto_linked(client, world, monkeypatch):
+    """보고에 PR이 없어 브랜치로 자동 연결되는 카드. lists: 저장소 → PR 목록, None이면 목록 조회 실패."""
     issue = submitted(client)
     gh = world.gh
-    pr = [{"number": 124, "headRefName": f"tt/{issue['id']}-x", "headRefOid": HEAD, "baseRefName": "main",
-           "title": "PR", "isDraft": False, "labels": [], "statusCheckRollup": []}]
-    listed = lambda *a: pr if a[:2] == ("pr", "list") and "example/project" in a else gh(*a)
+    lists = {"example/project": [
+        {"number": 124, "headRefName": f"tt/{issue['id']}-x", "headRefOid": HEAD, "baseRefName": "main",
+         "title": "PR", "isDraft": False, "labels": [], "statusCheckRollup": []}], "example/other": []}
+
+    def listed(*a):
+        repo = a[a.index("--repo") + 1] if "--repo" in a else None
+        if a[:2] != ("pr", "list") or repo not in lists:
+            return gh(*a)
+        if lists[repo] is None:
+            raise RuntimeError("gh pr list 실패")
+        return lists[repo]
     monkeypatch.setattr(core, "gh_json", listed)
     monkeypatch.setattr(cards, "gh_json", listed)
-    monkeypatch.setattr(core, "_repos_default", lambda: ["example/project"])
+    monkeypatch.setattr(core, "_repos_default", lambda: list(lists))
+    return issue, lists
+
+
+def record(client, issue):
+    con = sqlite3.connect(client.app.state.db_path)
+    try:
+        return con.execute("SELECT state, unknown_since IS NOT NULL FROM ci_states WHERE issue_id=?",
+                           (issue["id"],)).fetchone()
+    finally:
+        con.close()
+
+
+def test_failed_pr_list_is_not_a_missing_pr(client, world, monkeypatch):
+    """자동 연결된 PR의 목록 조회가 한 번 실패해도 알리지 않고 진행 시계도 지킨다(리뷰 22376)."""
+    issue, lists = auto_linked(client, world, monkeypatch)
+    pr = lists["example/project"]
+    world.cycle(RUN)
+    world.age(10)
+    world.cycle()
+    lists["example/project"] = None
+    world.cycle()
+    assert world.alerts(issue) == [] and record(client, issue) == ("pending", 1)
+    lists["example/project"] = pr
+    world.cycle()
+    assert record(client, issue) == ("pending", 0)
+    world.age(21)
+    world.cycle()
+    assert world.alerts(issue) == [SLOW]
+
+
+def test_lasting_pr_list_failure_is_a_lookup_failure(client, world, monkeypatch):
+    issue, lists = auto_linked(client, world, monkeypatch)
+    world.cycle(RUN)
+    world.age(10)
+    lists["example/project"] = None
+    world.cycle()
+    world.age(6)
+    world.cycle()
+    world.cycle()
+    assert world.alerts(issue) == [NOT_ISSUED]
+
+
+def test_pr_gone_from_a_readable_list_ends_the_ci_wait(client, world, monkeypatch):
+    """목록을 제대로 읽었는데 PR이 없어졌으면 CI를 기다리는 것이 아니다. 전과 같이 제출 때부터 센다."""
+    issue, lists = auto_linked(client, world, monkeypatch)
+    world.cycle(RUN)
+    world.age(10)
+    lists["example/project"] = []
+    world.cycle()
+    assert record(client, issue) == ("other", 0) and world.alerts(issue) == [NOT_ISSUED]
+
+
+def test_other_repo_list_failure_does_not_hide_a_linked_pr(client, world, monkeypatch):
+    issue, lists = auto_linked(client, world, monkeypatch)
+    lists["example/other"] = None
+    world.cycle(RUN)
+    assert record(client, issue) == ("pending", 0)
+    world.cycle(OK)
+    assert record(client, issue) == ("passed", 0)
+
+
+def test_unreadable_patch_id_does_not_reset_the_ci_clock(client, world, monkeypatch):
+    """rebase로 head가 바뀐 PR에서 patch-id를 못 읽은 것도 조회 실패다. 'PR 대상 변경'이 아니다."""
+    issue = card(client)
+    world.head = "b" * 40
+    ids = {HEAD: "same", world.head: "same"}
+    monkeypatch.setattr(core, "patch_ids_for",
+                        lambda repo, base, shas: {(repo, s): ids[s] for s in shas if ids.get(s)})
+    world.cycle(RUN)
+    world.age(10)
+    ids[world.head] = None
+    world.cycle()
+    assert world.alerts(issue) == [] and record(client, issue) == ("pending", 1)
+    ids[world.head] = "different"  # 읽어 보니 정말 다른 변경이면 CI 대기가 아니다
+    world.cycle()
+    assert record(client, issue) == ("other", 0) and world.alerts(issue) == [NOT_ISSUED]
+
+
+def test_auto_linked_pr_is_treated_the_same(client, world, monkeypatch):
+    """보고에 PR이 없어 브랜치로 자동 연결된 카드도 같은 CI 상태로 판단한다."""
+    issue, _ = auto_linked(client, world, monkeypatch)
     world.cycle()
     world.age(10)
     world.cycle()
@@ -352,6 +441,92 @@ def test_first_observation_after_a_stop_does_not_erase_the_record(client, world,
     world.cycle()
     assert world.alerts(issue) == [SLOW]
     assert world.stalls(issue, SLOW)[0]["resolved_at"]
+
+
+def watch_once(client):
+    con = db.connect(client.app.state.db_path)
+    try:
+        return stalls.watch(con, client.app.state.db_path)
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("watched", [True, False])
+@pytest.mark.parametrize("back", [OK, RUN, ["CANCELLED"]], ids=str)
+def test_lookup_failure_due_first_is_kept_when_the_probe_returns(client, world, monkeypatch, watched, back):
+    """조회 실패 유예와 진행 상한이 probe가 멈춘 사이 모두 지났다. 먼저 끝난 조회 실패가 한 번
+    남는다(리뷰 22376). 알림 워커가 먼저 보든, 돌아온 probe가 먼저 보든 같다."""
+    monkeypatch.setenv("TT_PROBE_INTERVAL", "60")
+    issue = card(client)
+    world.cycle(RUN)
+    world.age(24.75)
+    world.cycle(None)
+    world.age(5.5)
+    if watched:
+        watch_once(client)
+        assert world.alerts(issue) == [NOT_ISSUED]
+    world.cycle(back)
+    assert world.alerts(issue)[:1] == [NOT_ISSUED]
+    assert world.alerts(issue)[1:] == ([SLOW] if back is RUN else [])
+    assert world.stalls(issue)[0]["resolved_at"]
+
+
+@pytest.mark.parametrize("watched", [True, False])
+def test_running_limit_due_first_is_kept_when_the_probe_returns(client, world, watched):
+    issue = card(client)
+    world.cycle(RUN)
+    world.age(28)
+    world.cycle(None)
+    world.age(6)
+    if watched:
+        watch_once(client)
+    world.cycle(OK)
+    assert world.alerts(issue) == [SLOW] and world.stalls(issue, SLOW)[0]["resolved_at"]
+
+
+@pytest.mark.parametrize("before", [OK, ["SUCCESS", "SKIPPED"]], ids=str)
+def test_finished_ci_wait_is_kept_when_ci_reruns(client, world, before):
+    """끝난 CI의 유예가 지난 채 probe가 돌아와 다시 도는 CI를 봐도, 지난 대기는 한 번 남는다."""
+    issue = card(client)
+    world.cycle(before)
+    world.age(6)
+    world.cycle(RUN)
+    world.cycle()
+    assert world.alerts(issue) == [NOT_ISSUED] and world.stalls(issue)[0]["resolved_at"]
+
+
+def test_returning_probe_does_not_alert_unexpired_or_replaced_records(client, world):
+    issue = card(client)
+    world.cycle(RUN)
+    world.cycle(None)
+    world.age(4)
+    world.cycle(RUN)
+    assert world.alerts(issue) == []
+    world.cycle(None)
+    world.age(40)
+    resubmit(client, issue, SPEC)  # 앞 제출물의 기록은 새 제출물의 대기가 아니다
+    world.cycle(RUN)
+    assert world.alerts(issue) == []
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_random_outages_never_lose_or_double_an_expired_wait(client, world, seed):
+    """진행 중에 조회 실패와 probe 중단이 무작위로 겹쳐도, 기한이 먼저 지난 규칙 하나가 꼭 남는다."""
+    rng = random.Random(seed)
+    issue = card(client)
+    gap = rng.choice([0, rng.uniform(1, 12)])
+    running = rng.uniform(15, 29) if gap else rng.uniform(20, 40)
+    world.cycle(RUN)
+    world.age(running)
+    if gap:
+        world.cycle(None)
+        world.age(gap)
+    if rng.random() < 0.5:
+        watch_once(client)
+    world.cycle(OK)
+    dues = [(running + 5, NOT_ISSUED)] if gap else []
+    late = [r for due, r in sorted(dues + [(30, SLOW)]) if due <= running + gap]
+    assert world.alerts(issue) == late[:1], (running, gap)
 
 
 def test_stopped_and_resumed_probe_alerts_once(client, world, monkeypatch):
