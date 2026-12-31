@@ -68,28 +68,61 @@ def test_두_api_문서의_내용이_같다():
 
 # --- 기준 2·3: 리뷰 계약 ---
 
-@pytest.fixture(params=["claim-review", "dispatch"])
-def review_contract(request, client, monkeypatch):
-    """리뷰어가 실제로 받는 계약 — claim-review 응답과 probe의 리뷰 발령."""
-    issue = _submitted(client)
-    if request.param == "claim-review":
-        r = client.post(f"/issues/{issue['id']}/claim-review", json={"agent": "codex"})
-        assert r.status_code == 200, r.text
-        return r.json()["work_contract"]
-    out = []
+def _connect(client, monkeypatch, mode):
+    """수신 방식별 리뷰어를 등록하고, 그 리뷰어가 실제로 받은 발령을 돌려주는 함수를 준다."""
+    received = []
+    monkeypatch.setattr(service, "deliver",
+                        lambda url, secret, payload: (received.append(payload), (200, "s"))[1])
+    where = {"poll": {"runner_name": "r"}, "hook": {"base_url": "http://127.0.0.1:9"}}[mode]
+    r = client.post("/agents", json={"name": "codex", "secret": "s", "receive_mode": mode, **where})
+    assert r.status_code == 201, r.text
 
     def api(url, path, method="GET", body=None):
-        if path.endswith("/dispatch"):
-            out.append(body)
-            return {"id": 1, "status": "ok"}
         r = client.request(method, path, json=body)
         assert r.status_code < 400, r.text
         return r.json()
 
     monkeypatch.setattr(core, "api", api)
-    core.execute("http://tt", core.decide(snap(issue))[0])
-    assert len(out) == 1
-    return out[0]["work_contract"]
+
+    def inbox():
+        if mode == "hook":
+            return received
+        assert not received
+        r = client.get("/agents/r/pending", headers={"authorization": "Bearer s"})
+        assert r.status_code == 200, r.text
+        return r.json()
+    return inbox
+
+
+@pytest.fixture(params=["claim-review", "probe-hook", "probe-poll", "manual-hook", "manual-poll"])
+def review_contract(request, client, monkeypatch):
+    """리뷰어가 실제로 받는 계약 — 보낸 요청이 아니라 웹훅과 pending inbox에 도착한 내용이다."""
+    issue = _submitted(client)
+    sender, _, mode = request.param.partition("-")
+    if sender == "claim":
+        r = client.post(f"/issues/{issue['id']}/claim-review", json={"agent": "codex"})
+        assert r.status_code == 200, r.text
+        return r.json()["work_contract"]
+    inbox = _connect(client, monkeypatch, mode)
+    if sender == "probe":
+        core.execute("http://tt", core.decide(snap(issue))[0])
+    else:  # 정체 알림이 안내하는 명령: 계약을 싣지 않는다
+        core.api("", f"/issues/{issue['id']}/dispatch", "POST", {
+            "agent": "codex", "message": f"[auto review] 리뷰 요청 {issue['review_subject']}"})
+    [got] = inbox()
+    assert issue["review_subject"] in got["message"]
+    # 카드에 고정된 구현 계약은 그대로다
+    assert client.get(f"/issues/{issue['id']}").json()["work_contract"] == issue["work_contract"]
+    return got["work_contract"]
+
+
+@pytest.mark.parametrize("mode", ["hook", "poll"])
+def test_구현과_수정_발령은_카드에_고정된_구현_계약을_받는다(client, monkeypatch, mode):
+    issue = _submitted(client)
+    inbox = _connect(client, monkeypatch, mode)
+    for message in ("[발령] 구현", "[review-fix] 수정", "리뷰어에게 [auto review] 문구를 설명해라"):
+        core.api("", f"/issues/{issue['id']}/dispatch", "POST", {"agent": "codex", "message": message})
+        assert inbox()[-1]["work_contract"] == issue["work_contract"], message
 
 
 def test_리뷰_계약은_호출자_너머까지_보고_지적마다_근거를_적게_한다(review_contract):
@@ -142,5 +175,10 @@ def test_이미_수령한_카드의_계약은_바뀌지_않는다(client):
 # --- 기준 7: 문서 ---
 
 def test_리뷰_계약_버전이_문서와_같다():
-    doc = (ROOT / "docs/tt-submission-review.md").read_text()
-    assert set(re.findall(r"review-v\d+", doc)) == {service.REVIEW_CONTRACT["version"]}
+    """현재 동작을 설명하는 모든 문서. 지난 기록(changelog, archive)은 뺀다."""
+    docs = [*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md"), *(ROOT / "server").rglob("*.md"),
+            *(ROOT / "skills").rglob("*.md"), *(ROOT / "runner").glob("*.md")]
+    found = {str(d.relative_to(ROOT)): set(re.findall(r"review-v\d+", d.read_text())) for d in docs}
+    found = {name: versions for name, versions in found.items() if versions}
+    assert {"README.md", "README.ko.md", "docs/tt-submission-review.md"} <= found.keys()
+    assert all(v == {service.REVIEW_CONTRACT["version"]} for v in found.values()), found

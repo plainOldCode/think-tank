@@ -111,6 +111,13 @@ def _idem_key(issue_id: str, agent: str, attempt: int, message: str) -> str:
 
 def _dispatch_payload(issue, ag, p, did, issue_id, request, ctx, prev, tail,
                       agent_name=None, approves=None):
+    contract = p.work_contract
+    if contract is None and p.message.startswith(service.REVIEW_DISPATCH_PREFIX):
+        # SCKM — 발령 행에는 계약이 저장되지 않아, poll 수령처럼 행에서 다시 조립하면 리뷰
+        # 계약이 빠진다. 계약 없이 손으로 보낸 리뷰 발령도 같다. 리뷰어는 늘 리뷰 계약을 받는다.
+        contract = service.REVIEW_CONTRACT
+    if contract is None:
+        contract = json.loads(issue["work_contract"]) if issue["work_contract"] else ctx.contract
     return {
         "dispatch_id": did, "issue_id": issue_id, "issue_title": issue["title"],
         # 러너가 페이로드의 agent로 프로필을 정확 매칭한다 — 등록명(폴백 해석 후)을
@@ -122,8 +129,7 @@ def _dispatch_payload(issue, ag, p, did, issue_id, request, ctx, prev, tail,
         "comments": tail,
         "tt_url": str(request.base_url).rstrip("/"),
         "model": ag["model"] or "",  # RZ20: 감사 추적 — 이 회차가 어떤 모델로 실행되는지 선언값
-        "work_contract": (p.work_contract if p.work_contract is not None else
-                          (json.loads(issue["work_contract"]) if issue["work_contract"] else ctx.contract)),
+        "work_contract": contract,
         "execution_attempt": issue["execution_attempt"],
         # P34D: 서버가 승인 암구호를 확인해 발행한 승인일 때만 실린다. 러너는 이 표식이
         # 있고 대상 dispatch가 일치하는 승인만 held 런을 방출한다(자기신고 author 불신).
