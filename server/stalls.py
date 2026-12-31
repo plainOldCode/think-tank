@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import config
@@ -287,6 +288,24 @@ def _ci_record(issue, ctx):
     return row if row and row["subject"] == subject(issue) else None
 
 
+def _lookup_owns_wait(issue, ctx):
+    """CI가 도는 중에 조회가 끊긴 대기를 어느 규칙이 알릴지 — True면 review-not-issued, 아니면
+    ci-running-long. 하나의 대기에 둘이 겹치지 않게 두 규칙이 이 답을 함께 쓴다.
+
+    먼저 알린 쪽이 계속 맡는다. 조회가 되살아났다 다시 끊겨도, 같은 진행 구간에서는
+    조회 실패를 한 번만 알리고 그 뒤는 ci-running-long의 상한에 맡긴다."""
+    ci = _ci_record(issue, ctx)
+    gap = parse_ts(ci["unknown_since"])
+    if not gap or gap + timedelta(minutes=grace_min(RULES_BY_ID["review-not-issued"])) > ctx["now"]:
+        return False
+    target = f"{issue['id']}:{ci['subject'][-12:]}"
+    if any(not s["resolved_at"] for s in ctx["stalls"].get(f"ci-running-long:{target}", ())):
+        return False
+    told = ctx["stalls"].get(f"review-not-issued:{target}", ())
+    return any(not s["resolved_at"] for s in told) or not any(
+        parse_ts(s["onset_at"]) >= parse_ts(ci["since"]) for s in told)
+
+
 def _ci_wait(issue, ctx):
     """review-not-issued를 언제부터 셀지 — (시작 시각, 진단에 붙일 CI 설명). 알리지 않을 때는 None."""
     submitted, ci = _last_submit_ts(issue), _ci_record(issue, ctx)
@@ -295,6 +314,8 @@ def _ci_wait(issue, ctx):
         why = f" CI 조회 실패가 {gap}부터 이어지고 있다."
         if state in ("", "other"):
             return submitted, why
+        if state == "pending":
+            return (gap, why) if _lookup_owns_wait(issue, ctx) else None
         # CI가 끝났거나 실패가 알려지지 않은 채였으면 그때부터, 아니면 조회가 안 된 때부터
         ended = state in ("passed", "skipped") or (state == "failed" and not ci_fail_noted(issue))
         return (ci["since"] if ended else gap), why
@@ -313,7 +334,8 @@ def _ci_wait(issue, ctx):
 def rule_ci_running_long(issue, ctx):
     """AHN9 — 리뷰를 기다리는 제출물의 CI가 계속 '진행 중'. probe가 멈춰 기록이 남은 경우도 잡는다."""
     ci = _ci_record(issue, ctx)
-    if not ci or ci["state"] != "pending" or not _review_missing(issue, ctx):
+    if not ci or ci["state"] != "pending" or not _review_missing(issue, ctx) \
+            or _lookup_owns_wait(issue, ctx):
         return []
     spec = (issue.get("completion_report") or {}).get("delivery") or {}
     return [Finding("ci-running-long", issue["id"], ci["subject"][-12:], ci["since"],
@@ -659,16 +681,23 @@ def _eligible(issue):
         return False
 
 
-def evaluate(c, now=None):
-    """현재 정체 목록(순수 판독). now: aware datetime. 각 항목은 Finding + 규칙 메타."""
+def evaluate(c, now=None, only=None):
+    """현재 정체 목록(순수 판독). now: aware datetime. 각 항목은 Finding + 규칙 메타.
+    only: 판정할 규칙 id들(기본 전부)."""
     now = now or datetime.now(timezone.utc)
     issues, children, agents = _load(c)
     ctx = {"now": now, "children": children, "fallback": _fallback_factory(c, agents),
            "eligible": _eligible,
-           "ci": {r["issue_id"]: dict(r) for r in c.execute("SELECT * FROM ci_states")}}
+           "ci": {r["issue_id"]: dict(r) for r in c.execute("SELECT * FROM ci_states")},
+           "stalls": {}}
+    for r in c.execute("SELECT key, onset_at, resolved_at FROM stalls "
+                       "WHERE rule IN ('review-not-issued', 'ci-running-long')"):
+        ctx["stalls"].setdefault(r["key"], []).append(dict(r))
     found = []
     for issue in issues:
         for rule in RULES:
+            if only and rule["id"] not in only:
+                continue
             for f in rule["check"](issue, ctx):
                 onset = parse_ts(f["onset"]) or now
                 stall_at = onset + timedelta(minutes=grace_min(rule))
@@ -738,16 +767,18 @@ def _needs_renotify(c, row, now):
     return True
 
 
-def sweep(c, now=None):
+def sweep(c, now=None, only=None):
     """판정 → stalls 테이블 동기화. 새 정체 = 행 추가 + stall.detected 이벤트(notify 대상)
     + 카드 코멘트, 사라진 정체 = resolved_at + stall.resolved 이벤트. 같은 키의 열린
-    정체는 갱신만 한다(중복 억제). 호출부가 트랜잭션·커밋을 책임진다."""
+    정체는 갱신만 한다(중복 억제). 호출부가 트랜잭션·커밋을 책임진다.
+    only를 주면 그 규칙들만 판정하고 다른 규칙의 열린 정체는 건드리지 않는다."""
     from service import log_event, record_comment
     now = now or datetime.now(timezone.utc)
     ts = fmt_ts(now)
-    found = {f["key"]: f for f in evaluate(c, now)}
+    found = {f["key"]: f for f in evaluate(c, now, only)}
     open_rows = {r["key"]: dict(r) for r in
-                 c.execute("SELECT * FROM stalls WHERE resolved_at IS NULL")}
+                 c.execute("SELECT * FROM stalls WHERE resolved_at IS NULL")
+                 if not only or r["rule"] in only}
     detected, resolved = [], []
     for key, f in found.items():
         if key in open_rows:
@@ -781,6 +812,61 @@ def sweep(c, now=None):
                   {"stall_id": row["id"], "key": key, "rule": row["rule"]})
         resolved.append({**row, "resolved_at": ts})
     return {"detected": detected, "resolved": resolved, "open": len(found)}
+
+
+def observe(c, observed, now=None):
+    """probe 한 주기의 관측을 기록하고 판정한다.
+
+    기록하기 전에, 남아 있던 '진행 중'이 이미 상한을 넘었는지부터 본다(AHN9). probe가 멈췄다
+    돌아온 첫 관측이 '통과'면 옛 기록이 덮여 오래 걸린 사실이 알려지지 않은 채 사라진다."""
+    late = sweep(c, now, only=("ci-running-long",)) if observed else {"detected": [], "resolved": []}
+    record_ci(c, observed, now)
+    out = sweep(c, now)
+    return {"detected": late["detected"] + out["detected"],
+            "resolved": late["resolved"] + out["resolved"], "open": out["open"]}
+
+
+# ── probe와 독립된 판정(AHN9) ────────────────────────────────────────────────
+# 판정을 probe 사이클에만 맡기면 probe가 멈춘 동안에는 정체도 알려지지 않는다. 알림 워커가
+# watch()를 불러 이어받는다. 같은 정체는 키로 합쳐지므로 probe와 겹쳐도 두 번 알리지 않는다.
+
+WATCH_EVERY_S = 5.0          # 만료된 '진행 중' 기록을 보는 간격
+_last_sweep = {}             # db_path → 마지막 전체 판정 시각(monotonic)
+
+
+def swept(db_path):
+    _last_sweep[db_path] = time.monotonic()
+
+
+def _probe_overdue_s():
+    """probe가 이 시간 넘게 판정을 부르지 않으면 멈춘 것으로 본다. probe를 쓰지 않는 서버는 None."""
+    interval = config.probe_interval()
+    return max(300.0, 10.0 * interval) if interval > 0 else None
+
+
+def watch(c, db_path, now=None):
+    """만료된 '진행 중' 기록은 바로, 나머지 규칙은 probe가 멈췄을 때만 판정한다.
+    사이클이 도는 중에 전체를 판정하면 probe가 곧 처리할 일을 정체로 잡기 때문이다."""
+    now = now or datetime.now(timezone.utc)
+    limit = _probe_overdue_s()
+    last = _last_sweep.setdefault(db_path, time.monotonic())
+    only = None
+    if limit is None or time.monotonic() - last < limit:
+        only = ("ci-running-long",)
+        expired = now - timedelta(minutes=grace_min(RULES_BY_ID["ci-running-long"]))
+        if not any(parse_ts(r["since"]) <= expired
+                   for r in c.execute("SELECT since FROM ci_states WHERE state='pending'")):
+            return None  # 쓰기 잠금을 잡지 않는다
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        out = sweep(c, now, only)
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    if only is None:  # 멈춘 동안에는 1분마다 다시 본다
+        _last_sweep[db_path] = time.monotonic() - limit + 60
+    return out
 
 
 def mark_notified(c, stall_id, ts=None):

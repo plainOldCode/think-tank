@@ -32,9 +32,8 @@ class SweepIn(BaseModel):
 def sweep(body: SweepIn | None = None, ctx: Ctx = Depends(get_ctx)):
     with ctx.con() as c:
         c.execute("BEGIN IMMEDIATE")
-        if body:
-            stalls.record_ci(c, {k: v.model_dump() for k, v in body.ci.items()})
-        out = stalls.sweep(c)
+        out = stalls.observe(c, {k: v.model_dump() for k, v in body.ci.items()} if body else {})
+    stalls.swept(ctx.db_path)
     return {"detected": [f["key"] for f in out["detected"]],
             "resolved": [r["key"] for r in out["resolved"]], "open": out["open"]}
 

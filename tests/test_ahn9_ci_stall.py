@@ -2,16 +2,21 @@
 
 probe 한 주기(run_once: 관측 → 판정 → 실행 → 정체 판정)를 실제 서버 API로 돌리고 gh만 흉내 낸다.
 시간은 서버에 남은 시각을 뒤로 밀어(age) 흘려보낸다."""
-import json
+import random
 import re
 import sqlite3
+import time
 import urllib.error
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+import db
 import probe.cards as cards
 import probe.core as core
+import stalls
+from app import create_app
 from delivery import readiness
 from probe.providers import inspect_delivery
 from test_dksh_stalls import _hook_agent
@@ -295,6 +300,119 @@ def test_stopped_probe_leaves_running_record_and_is_caught(client, world):
     assert world.alerts(issue) == [SLOW]
 
 
+class ProbeDown:
+    """같은 DB로 다시 띄운 서버. probe는 매번 실패하고, 정체 판정을 POST로 부르는 곳도 없다."""
+
+    def __init__(self, world, monkeypatch):
+        self.world, self.errors = world, []
+
+        def boom(url):
+            self.errors.append(1)
+            raise RuntimeError("snapshot 실패")
+        monkeypatch.setattr(core, "snapshot", boom)
+        monkeypatch.setenv("TT_PROBE_INTERVAL", "1")
+        monkeypatch.setenv("TT_NOTIFY_WORKER", "1")
+        self.path = world.client.app.state.db_path
+
+    def run(self, until, timeout=6):
+        with TestClient(create_app(self.path)) as server:
+            end = time.time() + timeout
+            while time.time() < end and not (self.errors and until(server)):
+                time.sleep(0.05)
+            assert self.errors, "probe가 실패하지 않음 — 시험이 의도한 상황이 아니다"
+            polls = server.app.state.notify_entry["polls"]
+            while time.time() < end and server.app.state.notify_entry["polls"] < polls + 4:
+                time.sleep(0.05)  # 몇 번 더 돌아도 늘지 않는지
+
+
+def test_server_reports_slow_ci_while_the_probe_is_down(client, world, monkeypatch):
+    issue = card(client)
+    world.cycle()
+    world.age(31)
+    ProbeDown(world, monkeypatch).run(lambda _: world.alerts(issue))
+    assert world.alerts(issue) == [SLOW]
+    assert len(world.stalls(issue, SLOW)) == 1
+
+
+def test_server_waits_for_the_limit_while_the_probe_is_down(client, world, monkeypatch):
+    issue = card(client)
+    world.cycle()
+    world.age(29)
+    ProbeDown(world, monkeypatch).run(lambda _: True)
+    assert world.alerts(issue) == []
+
+
+@pytest.mark.parametrize("ci", [OK, BAD, ["CANCELLED"]], ids=str)
+def test_first_observation_after_a_stop_does_not_erase_the_record(client, world, ci):
+    """probe가 돌아와 처음 본 CI가 끝나 있어도, 상한을 넘긴 기록은 한 번 알리고 해소한다."""
+    issue = card(client)
+    world.cycle()
+    world.age(31)
+    world.cycle(ci)
+    world.cycle()
+    assert world.alerts(issue) == [SLOW]
+    assert world.stalls(issue, SLOW)[0]["resolved_at"]
+
+
+def test_stopped_and_resumed_probe_alerts_once(client, world, monkeypatch):
+    issue = card(client)
+    world.cycle()
+    world.age(31)
+    with monkeypatch.context() as down:
+        ProbeDown(world, down).run(lambda _: world.alerts(issue))
+    world.cycle()
+    world.cycle(OK)
+    assert world.alerts(issue) == [SLOW]
+
+
+def test_other_rules_are_also_judged_when_the_probe_stops(client, world, monkeypatch):
+    """probe가 멈추면 다른 정체도 판정되지 않던 것은 같은 잘못이다. 멈춘 것이 확실할 때만 이어받는다."""
+    issue = card(client, {"mode": "report"})
+    world.age(6)
+    path = client.app.state.db_path
+    con = db.connect(path)
+    monkeypatch.setenv("TT_PROBE_INTERVAL", "30")
+    try:
+        stalls.swept(path)
+        assert stalls.watch(con, path) is None and world.alerts(issue) == []  # probe가 방금 판정했다
+        stalls._last_sweep[path] -= 299
+        assert stalls.watch(con, path) is None and world.alerts(issue) == []
+        stalls._last_sweep[path] -= 2
+        stalls.watch(con, path)
+        stalls.watch(con, path)
+        assert world.alerts(issue) == [NOT_ISSUED]
+        # probe를 쓰지 않는 서버는 전과 같이 스스로 판정하지 않는다
+        other = card(client, {"mode": "report"})
+        world.age(6)
+        monkeypatch.setenv("TT_PROBE_INTERVAL", "0")
+        stalls._last_sweep[path] -= 10000
+        stalls.watch(con, path)
+        assert world.alerts(other) == []
+    finally:
+        con.close()
+
+
+def test_probe_sweep_tells_the_server_it_is_alive(client, world):
+    path = client.app.state.db_path
+    stalls._last_sweep[path] = 0.0
+    world.cycle()
+    assert time.monotonic() - stalls._last_sweep[path] < 30
+
+
+def test_failing_judgement_does_not_stop_notifications(client, world, monkeypatch):
+    def broken(*a, **k):
+        raise RuntimeError("판정 실패")
+    monkeypatch.setattr(stalls, "watch", broken)
+    con = sqlite3.connect(client.app.state.db_path)
+    done = lambda: con.execute("SELECT COUNT(*) FROM events WHERE notified<>1").fetchone()[0] == 0
+    con.execute("INSERT INTO events (kind, entity, entity_id, ts, notified) "
+                "VALUES ('comment.added','issue','X',?,0)", (db.now(),))
+    con.commit()
+    ProbeDown(world, monkeypatch).run(lambda _: done())
+    assert done()
+    con.close()
+
+
 def test_slow_limit_comes_from_env(client, world, monkeypatch):
     monkeypatch.setenv("TT_STALL_GRACE_CI_RUNNING_LONG", "12")
     issue = card(client)
@@ -375,6 +493,78 @@ def test_lasting_lookup_failure_after_running_is_alerted(client, world):
     world.age(6)
     world.cycle()
     assert world.alerts(issue) == [NOT_ISSUED]
+
+
+def test_one_wait_is_not_alerted_by_both_rules(client, world):
+    """조회 실패 5분과 진행 30분이 같은 때 차면 조회 실패만 알린다(리뷰 22296의 순서 그대로)."""
+    issue = card(client)
+    world.cycle()
+    world.age(25)
+    world.cycle(None)
+    world.age(6)
+    for _ in range(3):
+        world.cycle(None)
+    assert world.alerts(issue) == [NOT_ISSUED]
+    # 진행 시작 시각은 남아 있어, 조회가 되살아나면 상한을 넘긴 것을 바로 안다
+    world.cycle(RUN)
+    assert world.alerts(issue) == [NOT_ISSUED, SLOW]
+    # 같은 진행 구간에서 조회가 다시 끊겨도 또 알리지 않는다
+    world.age(6)
+    world.cycle(None)
+    world.age(6)
+    world.cycle(None)
+    assert world.alerts(issue) == [NOT_ISSUED, SLOW]
+
+
+def test_slow_alert_keeps_the_wait_when_lookup_fails_later(client, world):
+    issue = card(client)
+    world.cycle()
+    world.age(31)
+    world.cycle()
+    world.cycle(None)
+    world.age(10)
+    world.cycle(None)
+    assert world.alerts(issue) == [SLOW] and not world.stalls(issue, SLOW)[0]["resolved_at"]
+
+
+def test_repeated_lookup_failure_is_told_once_per_run(client, world):
+    issue = card(client)
+    world.cycle()
+    for _ in range(2):
+        world.cycle(None)
+        world.age(6)
+        world.cycle(None)
+        world.cycle(RUN)
+    assert world.alerts(issue) == [NOT_ISSUED]
+    world.cycle(["CANCELLED"])  # 다시 돌린 CI는 새 구간이다
+    world.cycle(RUN)
+    world.age(1)
+    world.cycle(None)
+    world.age(6)
+    world.cycle(None)
+    assert world.alerts(issue) == [NOT_ISSUED, NOT_ISSUED]
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_random_ci_histories_never_double_alert(client, world, seed):
+    """무작위 순서로 상태와 시간을 바꿔도, 열린 정체는 늘 하나 이하이고 같은 진행 구간에서
+    규칙마다 한 번만 알린다."""
+    rng = random.Random(seed)
+    issue = card(client)
+    running, before = False, []
+    for _ in range(25):
+        ci = rng.choice([RUN, RUN, RUN, None, None, ["CANCELLED"]])
+        world.age(rng.choice([1, 4, 6, 12]))
+        world.cycle(ci)
+        if ci not in (RUN, None):
+            running = False
+        elif ci is RUN and not running:
+            running, before = True, world.alerts(issue)
+        rules = [s["rule"] for s in client.get("/stalls").json()["items"] if s["issue_id"] == issue["id"]]
+        assert len(rules) <= 1, rules
+        if running:
+            new = world.alerts(issue)[len(before):]
+            assert len(new) == len(set(new)), new
 
 
 @pytest.mark.parametrize("mode", ["report", "local"])
