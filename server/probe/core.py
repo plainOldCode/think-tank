@@ -5,6 +5,7 @@
 구동 — standalone dispatchd shim·plist·TT_DISPATCH_* 는 U6(M5A4HZQB-AT3N)으로 퇴역.
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -508,8 +509,35 @@ def _prepare_delivery_context(snap: dict, _req, gh_json) -> dict:
     return snap
 
 
+def ci_observations(snap: dict, _req) -> dict:
+    """AHN9 — 이번 사이클에 본 CI 상태 {카드: {subject, state}}. 정체 판정(stalls)이 쓴다.
+
+    보류 코멘트는 같은 이유를 다시 쓰지 않아 현재 상태를 말해 주지 못하므로 사이클마다 보낸다.
+    review 카드를 모두 보낸다 — 더는 PR이 없으면 그 사실도 앞의 기록을 바꿔야 한다.
+    PR 목록을 읽지 못한 주기에는 'PR 없음'이라고 할 수 없다. 자동 연결은 모든 저장소의 목록에서
+    찾으므로, 하나라도 실패했고 연결된 PR을 못 찾았으면 조회 실패(unknown)로 보낸다."""
+    from delivery import ci_state
+    from review_subject import subject
+    list_failed = "failed" in (snap.get("pr_observed") or {}).values()
+    out = {}
+    for i in snap.get("issues") or []:
+        if i.get("state") != "review" or not subject(i):
+            continue
+        target = _req(i)
+        found = (snap.get("discovered_delivery") or {}).get(i["id"])
+        if not (i.get("completion_report") or {}).get("delivery"):
+            if not found and list_failed:
+                out[i["id"]] = {"subject": subject(i), "state": "unknown"}
+                continue
+            target = found or target
+        out[i["id"]] = {"subject": subject(i), "state": ci_state(
+            target, (snap.get("delivery_context") or {}).get(i["id"]), snap.get("patch_ids"))}
+    return out
+
+
 def run_once(url):
     """1회 스캔→판정→집행 — 서버 내장 스레드 전용(U6로 standalone 퇴역)."""
+    at = _observation_at()
     snap = snapshot(url)
     repos = list(_repos_default())
     for r in collect_repos(snap.get("issues") or []):
@@ -534,7 +562,7 @@ def run_once(url):
     for a in acts:
         print(time.strftime("%F %T"), a, flush=True)
         execute(url, a)
-    sweep_stalls(url)
+    sweep_stalls(url, ci_observations(snap, _req), at)
     redeliver_deferred(url)
     # 내장화 관측점: 서버 로그에서 사이클 생존을 확인 가능하게(빈 라운드도 1행)
     skips = snap.get("probe_skips") or {}
@@ -561,14 +589,26 @@ def redeliver_deferred(url):
     return out
 
 
-def sweep_stalls(url):
+_last_at = 0.0  # 지금까지 보냈거나 서버가 받은 관측 순서의 최댓값
+
+
+def _observation_at():
+    """이번 관측의 순서(at). 시계가 뒤로 가거나 다시 시작해도 앞의 것보다 크다 — 서버가 새 관측을
+    늦게 온 옛 관측으로 보고 버리지 않게 한다. 다시 시작한 뒤 첫 응답에서 서버의 값을 배운다."""
+    return max(time.time(), math.nextafter(_last_at, math.inf))
+
+
+def sweep_stalls(url, ci=None, at=None):
     """DKSH — 주기마다 정체 판정. 이번 사이클 집행 뒤에 돌려 probe가 방금 처리한 건은
     정체로 잡지 않는다. 실패해도 probe 사이클은 계속한다(관측 보조 경로)."""
+    global _last_at
+    _last_at = max(_last_at, at or 0.0)
     try:
-        out = api(url, "/stalls/sweep", "POST", {}) or {}
+        out = api(url, "/stalls/sweep", "POST", {"ci": ci or {}, "at": at}) or {}
     except Exception as e:
         print(time.strftime("%F %T"), f"[probe] stall sweep 실패: {str(e)[:120]}", flush=True)
         return None
+    _last_at = max(_last_at, out.get("at") or 0.0)
     if out.get("detected") or out.get("resolved"):
         print(time.strftime("%F %T"),
               f"[probe] stalls: +{len(out.get('detected') or [])} "

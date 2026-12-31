@@ -6,7 +6,7 @@ import urllib.error
 
 from review_subject import subject, verdict
 from verification import CompletionReport
-from delivery import requirement, readiness, TARGET_KEYS
+from delivery import CI_HOLDS, TARGET_KEYS, ci_fail_noted, readiness, requirement
 from . import providers
 from .cards import title_card_ids
 
@@ -231,6 +231,8 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
                          "marker": key, "delivery": target,
                          "checks_failed": [c.get("name") or "?" for c in observed["checks"]
                                            if c.get("state") == "FAILURE"]}]
+        if delivery_problem == CI_HOLDS["failed"] and ci_fail_noted(issue):
+            return []  # AHN9 — [CI:fail]이 이미 알렸다. 보류 코멘트도 담당자를 깨우므로 겹쳐 쓰지 않는다
         tag = hashlib.sha256(delivery_problem.encode()).hexdigest()[:12]
         key = marker(issue, f"tt-delivery-hold-{tag}")
         if marked(issue, key):

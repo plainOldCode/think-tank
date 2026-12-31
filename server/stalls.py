@@ -22,10 +22,12 @@ import hashlib
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import config
 import db as dbmod
+from delivery import ci_fail_noted
 from review_subject import principal, subject, verdict
 from verdicts import first_line_verdict, is_machine_author
 
@@ -53,6 +55,19 @@ CREATE TABLE IF NOT EXISTS stalls (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS stalls_open_key ON stalls(key) WHERE resolved_at IS NULL;
 CREATE INDEX IF NOT EXISTS stalls_issue ON stalls(issue_id);
+-- AHN9: probe가 본 현재 제출물의 CI 상태. since는 그 상태가 시작된 때. 조회 실패는 상태를
+-- 바꾸지 않고 unknown_since에만 남긴다. state ''는 아직 한 번도 읽지 못한 것.
+-- observed는 이 카드에서 받은 관측의 순서(at) 가운데 가장 큰 값, past는 앞서 기록했던
+-- 제출물들(JSON). 둘로 늦게 온 옛 관측을 거른다.
+CREATE TABLE IF NOT EXISTS ci_states (
+  issue_id TEXT PRIMARY KEY,
+  subject TEXT NOT NULL,
+  state TEXT NOT NULL,
+  since TEXT NOT NULL,
+  unknown_since TEXT,
+  observed REAL,
+  past TEXT NOT NULL DEFAULT '[]'
+);
 """
 
 
@@ -231,23 +246,145 @@ def rule_reviewer_cleared(issue, ctx):
                     [_claim_cmd(issue["id"], who)])]
 
 
-def rule_review_not_issued(issue, ctx):
-    """제출 후 유예 안에 리뷰 발령(요청 마커)도 판정도 없음."""
+def _current_subject(c, issue_id):
+    row = c.execute("SELECT * FROM issues WHERE id=?", (issue_id,)).fetchone()
+    return subject(dbmod.to_dict(row)) if row else None
+
+
+def record_ci(c, observed, now=None, at=None):
+    """AHN9 — probe가 이번 주기에 본 CI 상태를 기록한다. 같은 상태가 이어지면 시작 시각을 지킨다.
+
+    제출물(subject)이 바뀌면 새로 시작한다. 조회 실패(unknown)는 앞의 상태를 지우지 않는다 —
+    도는 중에 한 번 실패했다고 오래 걸리는 CI를 세는 시계가 되돌아가면 안 된다.
+
+    관측은 카드를 읽고 한참 뒤에 도착하고, 늦거나 거듭 올 수도 있다. 그래서 쓰기 직전에 대조해
+    현재 제출물의 관측만, 이미 받은 것보다 뒤의 것(at)일 때만 받는다. 순서는 이 카드에서
+    기록한 적 있는 제출물에만 따진다. 새 제출물의 첫 관측을 앞 제출물 때의 빨랐던 시계로 막으면
+    안 된다. at이 없는 관측은 순서를 모르므로
+    받되, 알고 있던 순서를 지우지 않는다."""
+    ts = fmt_ts(now or datetime.now(timezone.utc))
+    for iid, o in observed.items():
+        current = _current_subject(c, iid)
+        row = c.execute("SELECT * FROM ci_states WHERE issue_id=?", (iid,)).fetchone()
+        known = bool(row) and row["subject"] == current
+        last, past = (row["observed"], json.loads(row["past"])) if row else (None, [])
+        # 담당자를 바꿨다 되돌리면 subject도 되돌아온다 — 앞서 기록했던 제출물도 본 적 있는 것이다
+        late = (known or current in past) and None not in (at, last) and at <= last
+        if late or o["subject"] != current:
+            continue
+        if row and not known and row["subject"] not in past:
+            past.append(row["subject"])
+        row = dict(row) if known else {"state": "", "since": ts, "unknown_since": None}
+        if o["state"] == "unknown":
+            row["unknown_since"] = row["unknown_since"] or ts
+        else:
+            row["unknown_since"] = None
+            if row["state"] != o["state"]:
+                row["state"], row["since"] = o["state"], ts
+        c.execute("INSERT OR REPLACE INTO ci_states "
+                  "(issue_id, subject, state, since, unknown_since, observed, past) VALUES (?,?,?,?,?,?,?)",
+                  (iid, current, row["state"], row["since"], row["unknown_since"],
+                   max((t for t in (at, last) if t is not None), default=None), json.dumps(past)))
+
+
+def _review_missing(issue, ctx):
+    """현재 제출물에 리뷰 발령도 판정도 없다."""
     if issue["state"] != "review" or not ctx["eligible"](issue):
-        return []
+        return False
     token = subject(issue)
     if not token or verdict(issue) or _verdict_comments(issue, token):
-        return []
+        return False
     if any(t == token for t, _, _ in _review_markers(issue)):
-        return []
+        return False
     # 8DEP: 같은 회차 재제출은 reviewer를 유지하므로 reviewer만으로는 '발령됨'이 아니다 —
     # 현재 제출물 마커(claim-review가 남김) 또는 그 리뷰어의 유효 lease가 있어야 한다.
     rv = issue.get("reviewer")
     exp = parse_ts(issue.get("lease_expires"))
     if rv and issue.get("lease_by") == rv and exp and exp > ctx["now"]:
+        return False
+    # 원인이 더 구체적인 reviewer-unreachable이 맡는다(같은 정체 중복 알림 방지)
+    return not rule_reviewer_unreachable(issue, ctx)
+
+
+def _ci_record(issue, ctx):
+    """현재 제출물의 CI 기록. 앞 제출물의 기록은 쓰지 않는다."""
+    row = ctx["ci"].get(issue["id"])
+    return row if row and row["subject"] == subject(issue) else None
+
+
+def _due(ts, rule):
+    """ts에 시작한 대기가 그 규칙의 유예를 다 쓰는 시각. ts가 없으면 None."""
+    start = parse_ts(ts)
+    return start and start + timedelta(minutes=grace_min(RULES_BY_ID[rule]))
+
+
+def _lookup_owns_wait(issue, ctx):
+    """CI가 도는 중에 조회가 끊긴 대기를 어느 규칙이 알릴지 — True면 review-not-issued, 아니면
+    ci-running-long. 하나의 대기에 둘이 겹치지 않게 두 규칙이 이 답을 함께 쓴다.
+
+    기한(조회 실패 유예, 진행 상한)이 먼저 끝난 쪽이 맡는다. 판정이 늦어 둘 다 지난 뒤에 봐도
+    같다. 관측은 주기 단위라 1분 안의 선후는 알 수 없으므로 같은 때로 보고 조회 실패가 맡는다.
+    이미 열린 ci-running-long은 그대로 둔다. 조회가 되살아났다 다시 끊겨도, 같은 진행 구간에서는 조회 실패를 한 번만 알리고
+    그 뒤는 ci-running-long의 상한에 맡긴다."""
+    ci = _ci_record(issue, ctx)
+    due = _due(ci["unknown_since"], "review-not-issued")
+    if not due or due > ctx["now"] or \
+            due > _due(ci["since"], "ci-running-long") + timedelta(minutes=1):
+        return False
+    target = f"{issue['id']}:{ci['subject'][-12:]}"
+    if any(not s["resolved_at"] for s in ctx["stalls"].get(f"ci-running-long:{target}", ())):
+        return False
+    told = ctx["stalls"].get(f"review-not-issued:{target}", ())
+    return any(not s["resolved_at"] for s in told) or not any(
+        parse_ts(s["onset_at"]) >= parse_ts(ci["since"]) for s in told)
+
+
+def _ci_wait(issue, ctx):
+    """review-not-issued를 언제부터 셀지 — (시작 시각, 진단에 붙일 CI 설명). 알리지 않을 때는 None."""
+    submitted, ci = _last_submit_ts(issue), _ci_record(issue, ctx)
+    state, gap = (ci["state"], ci["unknown_since"]) if ci else ("other", None)
+    if gap:
+        why = f" CI 조회 실패가 {gap}부터 이어지고 있다."
+        if state in ("", "other"):
+            return submitted, why
+        if state == "pending":
+            return (gap, why) if _lookup_owns_wait(issue, ctx) else None
+        # CI가 끝났거나 실패가 알려지지 않은 채였으면 그때부터, 아니면 조회가 안 된 때부터
+        ended = state in ("passed", "skipped") or (state == "failed" and not ci_fail_noted(issue))
+        return (ci["since"] if ended else gap), why
+    if state == "pending":
+        return None  # 정상 대기. 오래 걸리면 ci-running-long이 알린다
+    if state == "failed":
+        if ci_fail_noted(issue):
+            return None  # 담당자에게 이미 나갔다
+        return ci["since"], f" CI 실패({ci['since']}부터)인데 [CI:fail] 알림이 나가지 않았다."
+    if state in ("passed", "skipped"):
+        done = "통과했다" if state == "passed" else "끝났지만 건너뛴 체크가 있어 보류됐다"
+        return ci["since"], f" CI는 {ci['since']}에 {done}."
+    return submitted, ""
+
+
+def rule_ci_running_long(issue, ctx):
+    """AHN9 — 리뷰를 기다리는 제출물의 CI가 계속 '진행 중'. probe가 멈춰 기록이 남은 경우도 잡는다."""
+    ci = _ci_record(issue, ctx)
+    if not ci or ci["state"] != "pending" or not _review_missing(issue, ctx) \
+            or _lookup_owns_wait(issue, ctx):
         return []
-    if rule_reviewer_unreachable(issue, ctx):
-        return []  # 원인이 더 구체적인 reviewer-unreachable이 맡는다(같은 정체 중복 알림 방지)
+    spec = (issue.get("completion_report") or {}).get("delivery") or {}
+    return [Finding("ci-running-long", issue["id"], ci["subject"][-12:], ci["since"],
+                    f"CI가 {ci['since']}부터 계속 진행 중으로 기록돼 있어 리뷰가 나가지 않는다. "
+                    "CI가 밀렸거나 멈췄는지, probe가 멈춰 기록만 남았는지 확인한다.",
+                    [f"gh pr checks {spec['number']} --repo {spec['repo']}"
+                     if spec.get("mode") == "pr" else f"tt show {issue['id']}"])]
+
+
+def rule_review_not_issued(issue, ctx):
+    """제출 후 유예 안에 리뷰 발령(요청 마커)도 판정도 없음. CI를 기다린 시간은 세지 않는다(AHN9)."""
+    wait = _ci_wait(issue, ctx)
+    if not wait or not _review_missing(issue, ctx):
+        return []
+    onset, ci_note = wait
+    token = subject(issue)
     occ = _occupying(issue)
     if occ:
         busy = ", ".join(f"#{d['id']} {d['agent']} {d['run_state']} a{d.get('attempt')}"
@@ -265,11 +402,11 @@ def rule_review_not_issued(issue, ctx):
         cmds = ([_claim_cmd(issue["id"], cands[0]),
                  f'tt dispatch {issue["id"]} -A {cands[0]} "{REVIEW_PREFIX} 리뷰 요청 {token}"']
                 if cands else [f"tt agents"])
+    diag += ci_note
     note = _probe_note_since(issue, _last_submit_ts(issue))
     if note:
         diag += f" probe 최근 기록: {note}"
-    return [Finding("review-not-issued", issue["id"], token[-12:], _last_submit_ts(issue),
-                    diag, cmds)]
+    return [Finding("review-not-issued", issue["id"], token[-12:], onset, diag, cmds)]
 
 
 def rule_reviewer_unreachable(issue, ctx):
@@ -457,6 +594,9 @@ RULES = [
           "reviewer가 비어 직전 리뷰어 판정이 무시됨(8DEP 이후 같은 회차 재제출은 유지)", rule_reviewer_cleared),
     _rule("review-not-issued", "high", 5,
           "제출 후 리뷰 발령 없음", rule_review_not_issued),
+    # AHN9: 유예가 곧 상한이다. 2026-12-31 실측에서 끝까지 돈 PR CI는 가장 긴 것이 22.6분.
+    _rule("ci-running-long", "medium", 30,
+          "CI가 오래 걸려 리뷰가 나가지 않음", rule_ci_running_long),
     _rule("reviewer-unreachable", "high", 0,
           "리뷰어 hook 연속 전달 실패", rule_reviewer_unreachable),
     _rule("submission-not-reviewable", "medium", 15,
@@ -574,15 +714,25 @@ def _eligible(issue):
         return False
 
 
-def evaluate(c, now=None):
-    """현재 정체 목록(순수 판독). now: aware datetime. 각 항목은 Finding + 규칙 메타."""
+def evaluate(c, now=None, only=None, cards=None):
+    """현재 정체 목록(순수 판독). now: aware datetime. 각 항목은 Finding + 규칙 메타.
+    only: 판정할 규칙 id들, cards: 판정할 카드 id들(기본 전부)."""
     now = now or datetime.now(timezone.utc)
     issues, children, agents = _load(c)
     ctx = {"now": now, "children": children, "fallback": _fallback_factory(c, agents),
-           "eligible": _eligible}
+           "eligible": _eligible,
+           "ci": {r["issue_id"]: dict(r) for r in c.execute("SELECT * FROM ci_states")},
+           "stalls": {}}
+    for r in c.execute("SELECT key, onset_at, resolved_at FROM stalls "
+                       "WHERE rule IN ('review-not-issued', 'ci-running-long')"):
+        ctx["stalls"].setdefault(r["key"], []).append(dict(r))
     found = []
     for issue in issues:
+        if cards is not None and issue["id"] not in cards:
+            continue
         for rule in RULES:
+            if only and rule["id"] not in only:
+                continue
             for f in rule["check"](issue, ctx):
                 onset = parse_ts(f["onset"]) or now
                 stall_at = onset + timedelta(minutes=grace_min(rule))
@@ -652,16 +802,24 @@ def _needs_renotify(c, row, now):
     return True
 
 
-def sweep(c, now=None):
+def sweep(c, now=None, only=None, cards=None, unseen=None):
     """판정 → stalls 테이블 동기화. 새 정체 = 행 추가 + stall.detected 이벤트(notify 대상)
     + 카드 코멘트, 사라진 정체 = resolved_at + stall.resolved 이벤트. 같은 키의 열린
-    정체는 갱신만 한다(중복 억제). 호출부가 트랜잭션·커밋을 책임진다."""
+    정체는 갱신만 한다(중복 억제). 호출부가 트랜잭션·커밋을 책임진다.
+    only·cards를 주면 그 규칙과 카드만 판정하고 나머지 열린 정체는 건드리지 않는다.
+    unseen {카드: 현재 제출물}은 CI를 아직 모르는 카드다. 그 제출물의 CI_RULES는 이번에 판정하지
+    않는다(다음 관측에 맡긴다). 앞 제출물의 열린 정체는 이미 끝난 일이므로 미루지 않고 해소한다.
+    open은 이번에 찾은 수가 아니라 실제로 열려 있는 정체의 수다."""
     from service import log_event, record_comment
     now = now or datetime.now(timezone.utc)
     ts = fmt_ts(now)
-    found = {f["key"]: f for f in evaluate(c, now)}
+    waiting = {f"{rule}:{iid}:{current[-12:]}" for iid, current in (unseen or {}).items() for rule in CI_RULES}
+    found = {f["key"]: f for f in evaluate(c, now, only, cards) if f["key"] not in waiting}
     open_rows = {r["key"]: dict(r) for r in
-                 c.execute("SELECT * FROM stalls WHERE resolved_at IS NULL")}
+                 c.execute("SELECT * FROM stalls WHERE resolved_at IS NULL")
+                 if (not only or r["rule"] in only)
+                 and (cards is None or r["issue_id"] in cards)
+                 and r["key"] not in waiting}
     detected, resolved = [], []
     for key, f in found.items():
         if key in open_rows:
@@ -694,7 +852,111 @@ def sweep(c, now=None):
         log_event(c, "stall.resolved", "issue", row["issue_id"],
                   {"stall_id": row["id"], "key": key, "rule": row["rule"]})
         resolved.append({**row, "resolved_at": ts})
-    return {"detected": detected, "resolved": resolved, "open": len(found)}
+    left = c.execute("SELECT COUNT(*) FROM stalls WHERE resolved_at IS NULL").fetchone()[0]
+    return {"detected": detected, "resolved": resolved, "open": left}
+
+
+CI_RULES = ("review-not-issued", "ci-running-long")  # CI 기록(ci_states)으로 판정하는 규칙
+
+
+def _recorded_waits(c, now, states=()):
+    """기록만으로 기한이 지난 것을 아는 카드 id들 — 상한을 넘긴 '진행 중', 유예를 넘긴
+    조회 실패, 그리고 states의 상태로 유예를 넘긴 것.
+
+    앞 제출물의 기록은 빼고 본다. 넣으면 새 제출물이 앞 제출물의 기한 때문에 판정된다."""
+    out = set()
+    for r in c.execute("SELECT s.* FROM ci_states s JOIN issues i ON i.id=s.issue_id "
+                       "WHERE i.state='review' AND i.archived=0").fetchall():
+        dues = [_due(r["unknown_since"], "review-not-issued"),
+                _due(r["since"], "ci-running-long") if r["state"] == "pending" else None,
+                _due(r["since"], "review-not-issued") if r["state"] in states else None]
+        if any(d and d <= now for d in dues) and r["subject"] == _current_subject(c, r["issue_id"]):
+            out.add(r["issue_id"])
+    return out
+
+
+def _unseen(c):
+    """CI를 아직 모르는 카드들 {id: 현재 제출물} — 현재 제출물의 관측이 한 번도 기록되지 않은 review 카드.
+
+    기록이 없는 것은 'PR 없음'이 아니라 '아직 모름'이다. 관측을 버린 카드뿐 아니라, probe가 카드
+    목록을 읽은 뒤 제출되어 관측에 아예 없는 카드도 있으므로 요청이 아니라 DB에서 찾는다."""
+    rows = c.execute("SELECT i.id, s.subject FROM issues i LEFT JOIN ci_states s ON s.issue_id=i.id "
+                     "WHERE i.state='review' AND i.archived=0").fetchall()
+    current = {r["id"]: _current_subject(c, r["id"]) for r in rows}
+    return {r["id"]: current[r["id"]] for r in rows if current[r["id"]] and current[r["id"]] != r["subject"]}
+
+
+def last_observed(c):
+    """지금까지 받은 관측 순서(at)의 최댓값. probe가 다음 관측의 at을 이보다 크게 정한다."""
+    return c.execute("SELECT MAX(observed) FROM ci_states").fetchone()[0]
+
+
+def observe(c, observed, now=None, at=None):
+    """probe 한 주기의 관측을 기록하고 판정한다. observed가 None이면 관측 없이 부른 판정이다 —
+    다음 관측이 온다고 볼 수 없으므로 미루지 않고 있는 기록으로 판정한다.
+
+    기록하기 전에, 남아 있던 기록의 기한이 이미 지났는지부터 본다(AHN9). probe가 멈췄다 돌아온
+    첫 관측이 옛 기록을 덮으면, 오래 기다린 사실이 알려지지 않은 채 사라진다."""
+    now = now or datetime.now(timezone.utc)
+    if observed is None:
+        return sweep(c, now)
+    cards = _recorded_waits(c, now, ("passed", "skipped", "failed")) & set(observed)
+    late = sweep(c, now, CI_RULES, cards) if cards else {"detected": [], "resolved": []}
+    record_ci(c, observed, now, at)
+    out = sweep(c, now, unseen=_unseen(c))
+    return {"detected": late["detected"] + out["detected"],
+            "resolved": late["resolved"] + out["resolved"], "open": out["open"]}
+
+
+# ── probe와 독립된 판정(AHN9) ────────────────────────────────────────────────
+# 판정을 probe 사이클에만 맡기면 probe가 멈춘 동안에는 정체도 알려지지 않는다. 알림 워커가
+# watch()를 불러 이어받는다. 같은 정체는 키로 합쳐지므로 probe와 겹쳐도 두 번 알리지 않는다.
+
+WATCH_EVERY_S = 5.0          # 기한이 지난 CI 기록을 보는 간격
+_last_sweep = {}             # db_path → 마지막 전체 판정 시각(monotonic)
+
+
+def swept(db_path):
+    _last_sweep[db_path] = time.monotonic()
+
+
+def _probe_overdue_s():
+    """probe가 이 시간 넘게 판정을 부르지 않으면 멈춘 것으로 본다. probe를 쓰지 않는 서버는 None."""
+    interval = config.probe_interval()
+    return max(300.0, 10.0 * interval) if interval > 0 else None
+
+
+def _watch_scope(c, db_path, now):
+    """watch가 지금 판정할 범위 (규칙들, 카드들). None은 전부. 판정할 것이 없으면 None."""
+    limit = _probe_overdue_s()
+    if limit is not None and time.monotonic() - _last_sweep.setdefault(db_path, time.monotonic()) >= limit:
+        return None, None
+    cards = _recorded_waits(c, now)
+    return (CI_RULES, cards) if cards else None
+
+
+def watch(c, db_path, now=None):
+    """기한이 지난 '진행 중'과 조회 실패는 바로, 나머지는 probe가 멈췄을 때만 판정한다.
+    사이클이 도는 중에 전체를 판정하면 probe가 곧 처리할 일을 정체로 잡기 때문이다.
+
+    먼저 잠금 없이 보고 할 일이 없으면 그만둔다. 그때 고른 범위는 쓰지 않는다 — 잠금을 기다리는
+    사이 카드가 바뀌거나 probe가 돌아올 수 있으므로, 잠금을 얻은 뒤 시각부터 다시 정한다."""
+    if not _watch_scope(c, db_path, now or datetime.now(timezone.utc)):
+        return None  # 쓰기 잠금을 잡지 않는다
+    out = None
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        now = now or datetime.now(timezone.utc)
+        scope = _watch_scope(c, db_path, now)
+        if scope:
+            out = sweep(c, now, *scope)
+            if scope[0] is None:  # 멈춘 동안에는 1분마다 다시 본다
+                _last_sweep[db_path] = time.monotonic() - _probe_overdue_s() + 60
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    return out
 
 
 def mark_notified(c, stall_id, ts=None):

@@ -11,14 +11,11 @@ def _rollup_checks(rollup):
     """statusCheckRollup → gh pr checks --json name,state 동형 변환(M6KNSCP9-VTX7).
 
     CheckRun은 conclusion이, StatusContext는 state가 판정값이다. 진행 중은
-    conclusion이 비어 PENDING이 된다. 체크 0개는 [] — 관측 실패(None)와 구별."""
-    out = []
-    for c in rollup or []:
-        state = (c.get("conclusion") or c.get("state") or "PENDING").upper()
-        out.append({"name": c.get("name") or c.get("context") or "",
-                    "state": state if state in ("SUCCESS", "FAILURE", "PENDING",
-                                                "SKIPPING", "EXPECTED") else "PENDING"})
-    return out
+    conclusion이 비어 PENDING이 된다. 체크 0개는 [] — 관측 실패(None)와 구별.
+    취소·시간 초과·건너뜀은 끝난 상태이므로 그대로 둔다(AHN9 — PENDING이면 계속 도는 것으로 보인다)."""
+    return [{"name": c.get("name") or c.get("context") or "",
+             "state": (c.get("conclusion") or c.get("state") or "PENDING").upper()}
+            for c in rollup or []]
 
 
 def collect_github(repos, query):

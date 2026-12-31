@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
@@ -331,7 +332,8 @@ def notify_loop(db_path, entry, interval=0.3):
     프로세스 크래시로 notified=2 잔행은 유실(프로세스 수명 best-effort — 이벤트 원장
     자체는 유실 0). 영구 연결 1개 폴링 — 틱마다 connect+migrate를 반복하면 스레드
     수만큼 스키마 컴파일이 쌓여 프로세스 전체가 질질 끈다(실측)."""
-    con = None
+    import stalls
+    con, watched = None, None
     try:
         while True:
             with _notify_reg_lock:
@@ -348,6 +350,9 @@ def notify_loop(db_path, entry, interval=0.3):
                         continue
                     con = dbmod.connect(db_path)
                 con.row_factory = sqlite3.Row
+                if watched is None or time.monotonic() - watched >= stalls.WATCH_EVERY_S:
+                    watched = time.monotonic()  # 먼저 적는다 — 판정이 실패해도 다음 틱은 알림을 전달한다
+                    stalls.watch(con, db_path)  # AHN9 — probe가 멈춰도 정체를 판정한다
                 entry["polls"] = entry.get("polls", 0) + 1
                 rows = con.execute("SELECT seq, kind, entity_id, payload FROM events "
                                    "WHERE notified=0 ORDER BY seq LIMIT ?", (200,)).fetchall()
