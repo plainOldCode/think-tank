@@ -1,0 +1,311 @@
+"""MB4S5SAC-0420: 여러 카드가 같이 쓰는 PR은 모두 승인된 뒤에만 probe가 병합한다.
+
+시험의 카드·PR 모양은 HiCARES 실측(#762·#763·#772·#783)을 따른다."""
+import urllib.error
+
+import pytest
+
+import failure_rules
+import probe.core as core
+from probe import tt_lifecycle
+from conftest import mk
+from test_pr_delivery import HEAD, SPEC, observation, resubmit
+from test_tt_lifecycle import approve, snap, submitted
+
+OLD_PR = {**SPEC, "number": 99}
+OLD_HEAD = {**SPEC, "head_sha": "c" * 40}
+HOLD = "[tt-bundle-hold"
+
+
+class World:
+    """gh와 TT API를 흉내 낸다. 병합은 merges에 남고, fail에 넣은 경로의 조회는 실패한다."""
+
+    def __init__(self, client, monkeypatch):
+        self.client, self.merges, self.fail = client, [], {}
+        self.title, self.merged, self.gets = "", False, []
+        monkeypatch.setattr(core, "gh_json", self.gh)
+        monkeypatch.setattr(core, "gh_exec", self.merge)
+        monkeypatch.setattr(core, "api", self.api)
+
+    def titled(self, *cards, sep=", "):
+        self.title = "화면 고치기 (TT " + sep.join(
+            c if isinstance(c, str) else c["id"] for c in cards) + ")"
+
+    def gh(self, *args):
+        if args[:2] == ("pr", "checks"):
+            return [{"name": "ci", "state": "SUCCESS"}]
+        info = {"state": "MERGED" if self.merged else "OPEN", "headRefOid": HEAD,
+                "baseRefName": "main", "isDraft": False, "title": self.title,
+                "mergeCommit": {"oid": "b" * 40} if self.merged else None,
+                "mergedAt": "2026-12-31T01:00:00Z" if self.merged else None}
+        return {k: v for k, v in info.items() if k in args[-1].split(",")}  # 요청한 항목만 준다
+
+    def merge(self, *args):
+        assert not self.merged, "두 번 병합"
+        self.merges.append(args)
+        self.merged = True
+
+    def api(self, url, path, method="GET", body=None):
+        if method == "GET":
+            self.gets.append(path)
+            for part, code in self.fail.items():
+                if part in path:
+                    raise urllib.error.HTTPError(path, code, "x", {}, None)
+        r = self.client.request(method, path, json=body)
+        if r.status_code >= 400:
+            raise urllib.error.HTTPError(path, r.status_code, r.text, {}, None)
+        return r.json()
+
+    def get(self, card):
+        return self.client.get(f"/issues/{card['id']}").json()
+
+    def turn(self, card):
+        """그 카드 차례의 probe 한 주기(계획과 실행)."""
+        card = self.get(card)
+        state = "MERGED" if self.merged else "OPEN"
+        for a in core.decide({**snap(card), "delivery_context": {card["id"]: observation(state)}}):
+            core.execute("http://tt", a)
+        return self.get(card)
+
+    def holds(self, card):
+        return [c["body"] for c in self.get(card)["comments"]
+                if c["author"] == "probe" and c["body"].startswith(HOLD)]
+
+
+@pytest.fixture
+def world(client, monkeypatch):
+    return World(client, monkeypatch)
+
+
+def card(client, verdict=None, delivery=SPEC):
+    issue = resubmit(client, submitted(client), delivery)
+    return approve(client, issue, verdict) if verdict else issue
+
+
+def held(world, issue, *waiting):
+    """병합하지 않고 대기 코멘트에 기다리는 카드를 적었는지 확인하고 코멘트를 돌려준다."""
+    got = world.turn(issue)
+    assert not world.merges
+    assert got["state"] == "review"
+    notes = world.holds(issue)
+    assert len(notes) == 1
+    for w in waiting:
+        assert w["id"] in notes[0]
+    return notes[0]
+
+
+# --- 기준 1~4: 병합하지 않는 경우 ---
+
+def test_783_rejected_sibling_blocks_merge(client, world):
+    ok = card(client, "approve")
+    bad1, bad2 = card(client, "request-changes"), card(client, "request-changes")
+    world.titled(ok, bad1, bad2)
+    assert held(world, ok, bad1, bad2).count("반려") == 2
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_772_sibling_not_submitted_blocks_merge(client, world, claimed):
+    ok, todo = card(client, "approve"), mk(client, title="아직 시작 전")
+    if claimed:
+        client.post(f"/issues/{todo['id']}/claim", json={"agent": "worker"})
+    world.titled(ok, todo)
+    assert ("in_progress" if claimed else "todo") in held(world, ok, todo)
+
+
+@pytest.mark.parametrize("verdict", ["approve", "request-changes", None])
+@pytest.mark.parametrize("old", [OLD_PR, OLD_HEAD], ids=["old-pr", "old-head"])
+def test_763_sibling_report_for_old_target_blocks_merge(client, world, old, verdict):
+    ok, stale = card(client, "approve"), card(client, verdict, old)
+    world.titled(ok, stale)
+    held(world, ok, stale)
+
+
+def test_sibling_awaiting_verdict_blocks_merge(client, world):
+    ok, waiting = card(client, "approve"), card(client)
+    world.titled(ok, waiting)
+    held(world, ok, waiting)
+
+
+def test_sibling_missing_from_title_is_found_by_its_report(client, world):
+    ok, hidden, other = card(client, "approve"), card(client), card(client, None, OLD_PR)
+    world.titled(ok)
+    assert other["id"] not in held(world, ok, hidden)
+
+
+def test_report_repo_case_does_not_hide_sibling(client, world):
+    ok = card(client, "approve")
+    hidden = card(client, None, {**SPEC, "repo": SPEC["repo"].title()})
+    world.titled(ok)
+    held(world, ok, hidden)
+
+
+def test_title_ids_joined_with_korean_particles_are_found(client, world):
+    ok, bad = card(client, "approve"), card(client, "request-changes")
+    world.title = f"{ok['id']}와 {bad['id']}를 함께 고친다"
+    held(world, ok, bad)
+
+
+def test_report_only_delivery_sibling_blocks_merge(client, world):
+    """보고에 PR이 없는 카드의 승인은 이 PR의 승인이 아니다."""
+    ok, other = card(client, "approve"), card(client, "approve", {"mode": "report"})
+    world.titled(ok, other)
+    held(world, ok, other)
+
+
+def test_same_family_approval_of_sibling_does_not_count(client, world, monkeypatch):
+    """구현자와 같은 계열의 승인은 자기 차례에서도 병합하지 않는다 — 형제로 볼 때도 같다."""
+    ok, own = card(client, "approve"), card(client, "approve")
+    world.titled(ok, own)
+    monkeypatch.setattr(tt_lifecycle, "_same_family_review",
+                        lambda core, issue: issue["id"] == own["id"])
+    assert "같은 계열" in held(world, ok, own)
+
+
+# --- 기준 5: 모두 승인되면 한 번만 병합하고 카드마다 완료 ---
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_all_approved_merges_once_and_finishes_each(client, world, first):
+    cards = [card(client, "approve"), card(client, "approve")]
+    world.titled(*cards)
+    for c in (cards[first], cards[1 - first]):
+        got = world.turn(c)
+        assert got["state"] == "done"
+        assert got["delivery_receipt"]["number"] == SPEC["number"]
+        assert got["delivery_receipt"]["merge_commit"] == "b" * 40
+    assert len(world.merges) == 1
+    assert not world.holds(cards[0]) and not world.holds(cards[1])
+
+
+def test_merges_after_the_last_sibling_is_approved(client, world):
+    ok, late = card(client, "approve"), card(client)
+    world.titled(ok, late)
+    held(world, ok, late)
+    approve(client, world.get(late))
+    assert world.turn(late)["state"] == "done"
+    assert world.turn(ok)["state"] == "done"
+    assert len(world.merges) == 1
+
+
+@pytest.mark.parametrize("state", ["done", "cancelled"])
+def test_finished_siblings_are_not_waited_for(client, world, state):
+    ok = card(client, "approve")
+    if state == "done":
+        other = card(client, "approve", {"mode": "report"})
+        client.post(f"/issues/{other['id']}/verify", json={
+            "verifier": "probe", "completion_report": other["completion_report"],
+            "review_subject": other["review_subject"]})
+    else:
+        other = mk(client, title="취소한 카드")
+        client.patch(f"/issues/{other['id']}", json={"state": "cancelled"})
+    assert world.get(other)["state"] == state
+    world.titled(ok, other)
+    assert world.turn(ok)["state"] == "done"
+    assert len(world.merges) == 1
+
+
+# --- 기준 6: 조회 실패 ---
+
+@pytest.mark.parametrize("what", ["title-card", "reported-card", "review-list"])
+@pytest.mark.parametrize("code", [500, 403])
+def test_lookup_failure_never_merges_and_is_retried(client, world, what, code):
+    ok, other = card(client, "approve"), card(client, "approve")
+    world.titled(*([ok, other] if what == "title-card" else [ok]))
+    key = "/issues?" if what == "review-list" else f"/issues/{other['id']}"
+    world.fail[key] = code
+    assert world.turn(ok)["state"] == "review"
+    assert not world.merges and not world.holds(ok)
+    world.fail.clear()
+    assert world.turn(ok)["state"] == "done"
+    assert len(world.merges) == 1
+
+
+def test_unknown_title_id_is_ignored(client, world):
+    ok = card(client, "approve")
+    world.titled(ok, "MZZZZZZZ-ZZZZ")
+    assert world.turn(ok)["state"] == "done"
+    assert "/issues/MZZZZZZZ-ZZZZ" in world.gets  # 실제로 조회해 404를 받았다
+
+
+def test_review_list_is_read_to_the_last_page(client, world, monkeypatch):
+    """서버의 쪽 크기가 작아도 뒤쪽 카드를 놓치지 않는다."""
+    hidden, ok = card(client), card(client, "approve")
+    world.titled(ok)
+    api = world.api
+
+    def paged(url, path, method="GET", body=None):
+        out = api(url, path, method, body)
+        return out[:1] if method == "GET" and path.startswith("/issues?") else out
+
+    monkeypatch.setattr(core, "api", paged)
+    held(world, ok, hidden)
+
+
+# --- 기준 7: 대기 코멘트 ---
+
+def test_hold_comment_once_until_status_changes(client, world):
+    ok, other = card(client, "approve"), card(client)
+    world.titled(ok, other)
+    first = held(world, ok, other)
+    assert "판정 전" in first
+    assert "제목" in first and "빼" in first  # 푸는 방법
+    world.turn(ok)
+    assert len(world.holds(ok)) == 1
+    approve(client, world.get(other), "request-changes")
+    world.turn(ok)
+    world.turn(ok)
+    notes = world.holds(ok)
+    assert len(notes) == 2 and "반려" in notes[1]
+    # 예전 상태로 되돌아가도 새 변화이므로 다시 알린다
+    resubmit(client, world.get(other), SPEC)
+    world.turn(ok)
+    world.turn(ok)
+    assert len(world.holds(ok)) == 3
+    assert not world.merges
+
+
+def test_removing_id_from_title_releases_hold(client, world):
+    ok, later = card(client, "approve"), mk(client, title="배포 카드")
+    world.titled(ok, later)
+    held(world, ok, later)
+    world.titled(ok)
+    assert world.turn(ok)["state"] == "done"
+
+
+# --- 기준 8: 바뀌지 않는 동작 ---
+
+def test_single_card_pr_merges_as_before(client, world):
+    ok, elsewhere = card(client, "approve"), card(client, None, OLD_PR)
+    world.titled(ok)
+    assert world.turn(ok)["state"] == "done"
+    assert len(world.merges) == 1 and not world.holds(ok)
+    assert world.get(elsewhere)["state"] == "review"
+
+
+def test_high_risk_hold_comes_first(client, world):
+    ok, bad = card(client, "approve"), card(client, "request-changes")
+    client.patch(f"/issues/{ok['id']}", json={"labels": ["risk:security"]})
+    world.titled(ok, bad)
+    got = world.turn(ok)
+    assert got["state"] == "review" and not world.merges
+    assert any("tt-high-risk-hold" in c["body"] for c in got["comments"])
+    assert not world.holds(ok)
+
+
+def test_human_merge_still_finishes_approved_card(client, world):
+    ok, bad = card(client, "approve"), card(client, "request-changes")
+    world.titled(ok, bad)
+    world.merged = True
+    assert world.turn(ok)["state"] == "done"
+    assert not world.merges and not world.holds(ok)
+    assert world.get(bad)["state"] == "review"
+
+
+# --- 기준 9: 문서와 규칙표 ---
+
+def test_docs_describe_bundle_hold():
+    from pathlib import Path
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    for name in ("gate-failure-rules.md", "tt-submission-review.md"):
+        assert "tt-bundle-hold" in (docs / name).read_text(), name
+    row = failure_rules.get("bundle_waiting")
+    assert row and row["handling"] == "R" and "_bundle_waiting" in row["wired"]

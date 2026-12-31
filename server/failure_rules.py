@@ -20,7 +20,7 @@ HANDLING_C = "C"          # 분류(advisory) + 사람 확인
 HANDLING_PENDING = "미확인"  # 행 자체가 미확정(§8) — 운영 처리 구분 아님, 확인 전 표기
 
 # G1DD — 규칙표 버전. 행 추가/수정·연결 변경 시 이 값을 올리고 CHANGELOG에 기록한다.
-RULE_VERSION = "gf-r1"
+RULE_VERSION = "gf-r2"
 
 AGG_SOURCE = ("혼합 출처(gate-failure-rules.md §8): 기존 행=413장 코멘트 패턴 추정, dependency=제한된 이벤트 창(seq<=1363, 2026-10-09T13:38~10-11T17:35+0900)의 blocked 전이 관측 0건, marker_mismatch/stale_base=기록 경로 부재로 미확인. WVBY 코멘트 2026-10-11")
 
@@ -59,6 +59,15 @@ FAILURE_RULES = (
                              "plan tt-review 재시도/_exec_review_stalled (TT M4M9BTC1-12MZ·ME5W), "
                              "_CAPACITY_RE/_capacity_failures/_plan_capacity_retry (D4GF)",
      "agg": "1(WS3C 실측)", "note": "§12 신규 행 — 2026-10-11 구현, 2026-10-20 P2 현행화"},
+
+    {"code": "bundle_waiting",
+     "judgment": "승인된 카드의 PR을 병합하기 직전, PR 제목의 카드 ID 또는 보고의 delivery로 같은 PR에 "
+                 "묶인 다른 카드(done·cancelled 제외) 중 이 PR의 현재 head로 승인되지 않은 것이 있음",
+     "default": "병합하지 않고 [tt-bundle-hold-…]에 기다리는 카드·상태·푸는 방법 기록(내용이 바뀔 때만 "
+                "다시). 묶인 카드 조회 실패는 병합 없이 다음 사이클에 재확인, 제목 ID의 404만 무시",
+     "handling": HANDLING_R, "wired": "server/probe/tt_lifecycle.py _bundle_waiting/_bundle_status/"
+                                      "_note_bundle_hold (TT MB4S5SAC-0420)",
+     "agg": "6(2026-12-29~31 HiCARES 병합)", "note": "카드 한 장에 PR 하나가 기본, 이 검사는 안전망"},
 
     {"code": "evidence_rejected",
      "judgment": "tt-server 시스템 코멘트 'done 증거 없음 또는 실패/미확정 보고' "

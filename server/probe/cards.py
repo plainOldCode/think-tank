@@ -19,6 +19,14 @@ def ci_passed(pr):
 CARD_IN_ANY = re.compile(r"\bM[A-Z0-9]{6,9}-[A-Z0-9]{4}\b")
 
 
+_CARD_IN_TITLE = re.compile(CARD_IN_ANY.pattern, re.ASCII)  # ID 뒤에 한글 조사가 붙어도 찾는다
+
+
+def title_card_ids(title):
+    """PR 제목에 있는 모든 카드 ID — 등장 순, 중복 제거(MB4S5SAC-0420)."""
+    return list(dict.fromkeys(_CARD_IN_TITLE.findall(title or "")))
+
+
 def card_from_branch(branch):
     # tt/ 접두어에 한정하지 않고 브랜치 전체에서 카드 ID 스캔 — 재작업 브랜치
     # (hermes/…, fix/…) 흡수. 매칭은 8-4 ULID 실루엣(무작위 오탐 사실상 없음).
