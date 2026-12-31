@@ -151,32 +151,43 @@ def test_답이_없으면_출력하지_않고_철회한다(perm, monkeypatch):
     assert len(_raised()) == 1 and len(_closed("withdraw")) == 1 and not _closed("applied")
 
 
+def _wait_recorded(mod):
+    """훅이 decision을 올려 상태에 적을 때까지 기다린다. 그 전에는 허용하거나 종료해도 정리할 것이 없다."""
+    end = time.time() + 8
+    while not mod.read_state()["perms"] and time.time() < end:
+        time.sleep(0.05)
+
+
 def test_기다리는_동안_화면에서_허용하면_즉시_그만두고_철회한다(perm, monkeypatch):
     mod, _, _ = perm
     monkeypatch.setenv("TT_ADAPTER_DECISION_WAIT_S", "10")
-    t = threading.Timer(0.3, lambda: mod.settle_permissions(_ev("PostToolUse")))
+    allowed = []
+
+    def allow_on_screen():
+        _wait_recorded(mod)
+        allowed.append(time.time())
+        mod.settle_permissions(_ev("PostToolUse"))
+    t = threading.Thread(target=allow_on_screen)
     t.start()
-    t0 = time.time()
     assert _hook(mod, monkeypatch, _ev()) is None
-    assert time.time() - t0 < 5 and len(_closed("withdraw")) == 1
+    assert time.time() - allowed[0] < 5
+    t.join(5)                                   # 훅은 철회가 정해지면 바로 끝난다 — 전송은 타이머 쪽이 마친다
+    assert len(_closed("withdraw")) == 1
 
 
-def _spawn():
+def _spawn(mod):
     p = subprocess.Popen([sys.executable, str(SRC), "hook"], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, env={**os.environ, "TT_ADAPTER_DECISION_WAIT_S": "20"})
     p.stdin.write(json.dumps(_ev()).encode())
     p.stdin.close()
-    end = time.time() + 8
-    while not _raised() and time.time() < end:
-        time.sleep(0.05)
-    time.sleep(0.3)
+    _wait_recorded(mod)
     return p
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
 def test_훅이_종료되면_decision이_열린_채_남지_않는다(perm, monkeypatch, sig):
     mod, _, _ = perm
-    p = _spawn()
+    p = _spawn(mod)
     try:
         assert len(_raised()) == 1
         p.send_signal(sig)
