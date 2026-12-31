@@ -1,6 +1,7 @@
 """TT owns submission/review/verification; providers supply optional context."""
 from datetime import datetime
 import hashlib
+import json
 import re
 import urllib.error
 
@@ -9,6 +10,7 @@ from verification import CompletionReport
 from delivery import requirement, readiness, TARGET_KEYS
 from . import providers
 from .cards import title_card_ids
+from .linked_pr import merge_key
 
 
 def eligible(issue):
@@ -204,7 +206,7 @@ def _same_family_review(core, issue):
 
 def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
          discovered=None, patch_ids=None, rmap=None, fallback=None, busy_elsewhere=None,
-         linked_deliveries=None):
+         linked_cards=None):
     """No gh dependency. Only the stored submission and its TT verdict authorize done."""
     token = subject(issue)
     common = {"issue": issue["id"], "subject": token, "agent": "probe"}
@@ -241,13 +243,12 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
     if _same_family_review(core, issue):
         return []
     if decision == "approve":
-        others = {k: v for k, v in (linked_deliveries or {}).items() if k != issue["id"]}
         return [{**common, "action": "tt-deliver" if target["mode"] == "pr" else "tt-verify",
                  "reason": "current TT submission approved",
                  **({"delivery": target, "patch_ids": dict(patch_ids or {})}
                     if target["mode"] == "pr" else {}),
-                 # 0420 — 자동 연결된 다른 카드도 묶음 검사에서 같은 산출물로 본다
-                 **({"linked": others} if target["mode"] == "pr" and others else {})}]
+                 # 0420 — 묶음 검사가 자동 연결된 카드의 산출물과 승인 커밋을 본다
+                 **({"linked": linked_cards} if target["mode"] == "pr" and linked_cards else {})}]
     if issue.get("busy_agents"):
         return []
     if decision == "request-changes":
@@ -378,6 +379,8 @@ def _bundle_status(core, issue, target, observed, linked):
     mismatch = _head_mismatch(spec, observed)
     if mismatch:
         return mismatch
+    if _unbound(issue, linked):
+        return UNBOUND
     if decision != "approve":
         return "판정 전"
     if _same_family_review(core, issue):
@@ -388,50 +391,91 @@ def _bundle_status(core, issue, target, observed, linked):
 def _selected_pr(issue, linked):
     """카드의 산출물 — 보고의 delivery, 없으면 plan과 같은 자동 연결(SRJY)."""
     return ((issue.get("completion_report") or {}).get("delivery")
-            or (linked or {}).get(issue["id"]) or {})
+            or ((linked or {}).get(issue["id"]) or {}).get("delivery") or {})
 
 
-def _review_cards(core, url):
-    """review 카드 전체. 보관된 카드도 완료가 아니므로 포함한다(목록 기본값은 제외)."""
+UNBOUND = "승인이 어느 커밋에 대한 것인지 확인할 수 없음(보고에 PR을 적어 다시 제출)"
+
+
+def _auto_linked(issue):
+    return not (issue.get("completion_report") or {}).get("delivery")
+
+
+def _unbound(issue, linked):
+    """자동 연결 카드인데 제출 뒤 PR이나 head가 바뀌었거나, 바뀌지 않았다고 확인할 수 없다."""
+    return _auto_linked(issue) and not ((linked or {}).get(issue["id"]) or {}).get("bound")
+
+
+_CARD_KEYS = ("id", "state", "archived", "assignee", "reviewer", "execution_attempt",
+              "work_contract", "completion_report", "comments")
+
+
+def _card_ids(core, url, query=""):
+    """카드 ID 전체. 보관된 카드도 완료가 아니므로 포함한다(목록 기본값은 제외)."""
     out = []
     while True:
-        page = core.api(url, f"/issues?state=review&archived=all&limit=1000&offset={len(out)}")
+        page = core.api(url, f"/issues?{query}archived=all&limit=1000&offset={len(out)}")
         if not isinstance(page, list):
-            raise ValueError("review 카드 목록 응답이 불완전함 — 병합 보류")
+            raise ValueError("카드 목록 응답이 불완전함 — 병합 보류")
         if not page:
-            return out
-        out.extend(page)
+            return set(out)
+        out.extend(row["id"] for row in page)
 
 
-def _bundle_waiting(core, url, iid, target, observed, linked):
-    """MB4S5SAC-0420 — 같은 PR에 묶여 병합을 막는 [(카드, 이유)].
+def _read_card(core, url, iid):
+    """판정에 쓰는 항목이 모두 있는 카드 상세. 하나라도 빠지면 예외로 병합을 막는다."""
+    issue = core.api(url, f"/issues/{iid}")
+    missing = [k for k in _CARD_KEYS if k not in issue]
+    if missing or issue["id"] != iid or not isinstance(issue["comments"], list):
+        raise ValueError(f"{iid} 응답이 불완전함({', '.join(missing)}) — 병합 보류")
+    return issue
+
+
+def _bundle_cards(core, url, mine, target, observed, linked):
+    """같은 PR에 묶인 다른 카드 중 done·cancelled가 아닌 것.
 
     PR 제목의 카드 ID와, 산출물이 이 PR인 review 카드를 합친다(#772는 보고가,
-    제목에서 빠진 카드는 제목이 놓친다). 제목에만 있고 TT에 없는 ID(404)만 무시한다.
-    그 밖의 조회 실패나 불완전한 응답은 예외로 올려 이번 주기의 병합을 막는다."""
+    제목에서 빠진 카드는 제목이 놓친다). 목록은 ID만 믿고 내용은 상세에서 읽는다.
+    TT 어디에도 없는 제목 ID(404)만 무시한다. 그 밖의 조회 실패나 불완전한 응답은
+    예외로 올려 이번 주기의 병합을 막는다."""
     if not isinstance(observed.get("title"), str):
         raise ValueError("PR 제목을 읽지 못함 — 병합 보류")
-    selected = {i["id"] for i in _review_cards(core, url)
-                if _same_pr(_selected_pr(i, linked), target)}
-    waiting, active = [], False
-    for other in sorted((selected | set(title_card_ids(observed["title"]))) - {iid}):
+    titled = set(title_card_ids(observed["title"])) - {mine}
+    review = _card_ids(core, url, "state=review&") - {mine}
+    cards = []
+    for other in sorted(titled | review):
         try:
-            issue = core.api(url, f"/issues/{other}")
+            issue = _read_card(core, url, other)
         except urllib.error.HTTPError as e:
-            if e.code == 404 and other not in selected:
+            if e.code == 404 and other not in review and other not in _card_ids(core, url):
                 continue
             raise
-        if issue["state"] in ("done", "cancelled"):
-            continue
-        active = True
-        why = _bundle_status(core, issue, target, observed, linked)
-        if why:
-            waiting.append((other, why))
-    # 병합을 시작하는 카드도 같은 기준이다. 남은 카드가 없으면 기존 단일 카드 규칙을 따른다.
-    mine = _head_mismatch(target, observed)
-    if active and mine:
-        waiting.append((iid, mine))
-    return sorted(waiting)
+        if issue["state"] not in ("done", "cancelled") and (
+                other in titled or _same_pr(_selected_pr(issue, linked), target)):
+            cards.append(issue)
+    return cards
+
+
+def _bundle_waiting(core, issue, cards, target, observed, linked):
+    """MB4S5SAC-0420 — 묶인 카드가 있을 때 병합을 막는 [(카드, 이유)].
+
+    병합을 시작하는 카드도 같은 기준이다. 묶인 카드가 없으면 기존 단일 카드 규칙을 따른다."""
+    if not cards:
+        return []
+    waiting = [(c["id"], _bundle_status(core, c, target, observed, linked)) for c in cards]
+    waiting.append((issue["id"], _head_mismatch(target, observed)
+                    or (UNBOUND if _unbound(issue, linked) else None)))
+    return sorted((card, why) for card, why in waiting if why)
+
+
+def _record_bundle_merge(core, url, cards, observed):
+    """병합 직전 — 자동 연결 카드에 PR을 남겨, 병합 뒤 주기가 끊겨도 영수증을 찾게 한다."""
+    spec = {"mode": "pr", **{k: observed[k] for k in TARGET_KEYS}}
+    for issue in cards:
+        body = f"{merge_key(issue)} 함께 묶인 PR을 병합한다\n{json.dumps(spec)}"
+        if _auto_linked(issue) and not marked(issue, body):
+            core.api(url, f"/issues/{issue['id']}/comments", "POST",
+                     {"author": "probe", "body": body})
 
 
 def _note_bundle_hold(core, url, issue, waiting):
@@ -482,10 +526,14 @@ def _exec_verify_or_deliver(core, url, act, cur):
                         "body": f"{key} 고위험(risk:*) 라벨 — probe 자동병합 휴면, "
                                 "사람 병합 승인 대기"})
                 return
-            waiting = _bundle_waiting(core, url, iid, target, observed, act.get("linked"))
+            linked = act.get("linked")
+            cards = _bundle_cards(core, url, iid, target, observed, linked)
+            waiting = _bundle_waiting(core, fresh, cards, target, observed, linked)
             if waiting:
                 _note_bundle_hold(core, url, fresh, waiting)
                 return
+            if cards:
+                _record_bundle_merge(core, url, [fresh, *cards], observed)
             providers.merge_delivery(target, core.gh_exec, head=observed.get("head_sha"))
             observed = providers.inspect_delivery(target, core.gh_json)
         if observed.get("state") != "MERGED" or readiness(target, observed, pids):

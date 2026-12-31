@@ -7,7 +7,7 @@ import pytest
 
 import failure_rules
 import probe.core as core
-from probe import tt_lifecycle
+from probe import linked_pr, tt_lifecycle
 from conftest import mk
 from delivery import requirement
 from test_pr_delivery import HEAD, SPEC, observation, resubmit
@@ -163,15 +163,15 @@ def test_same_family_approval_of_sibling_does_not_count(client, world, monkeypat
     assert "같은 계열" in held(world, ok, own)
 
 
-def cycle(world, monkeypatch, *cards, branch="feature-x"):
+def cycle(world, monkeypatch, *cards, branch="feature-x", head=HEAD, listed=True, run=None):
     """run_once와 같은 순서(자동 연결·patch-id 준비 → 계획 → 실행)로 카드들을 한 주기 돌린다."""
     monkeypatch.setattr(core, "patch_ids_for",
                         lambda repo, base, shas: {(repo, s): "e" * 40 for s in shas})
     cards = [world.get(c) for c in cards]
-    ctx = {**snap(cards[0], [pr_join(cards[0], title=world.title, branch=branch, base="main")]),
-           "issues": cards}
+    prs = [pr_join(cards[0], title=world.title, branch=branch, base="main", head_sha=head)]
+    ctx = {**snap(cards[0], prs if listed else []), "issues": cards}
     core._prepare_delivery_context(ctx, requirement, core.gh_json)
-    for act in core.decide(ctx):
+    for act in core.decide(ctx)[:run]:
         core.execute("http://tt", act)
 
 
@@ -231,6 +231,47 @@ def test_auto_linked_sibling_without_approval_blocks_merge(client, world, monkey
     assert linked["id"] in world.holds(explicit)[0] and "판정 전" in world.holds(explicit)[0]
 
 
+def bundle_with_linked(client, world):
+    explicit, linked = card(client, "approve"), approve(client, submitted(client))
+    world.titled(linked, explicit)
+    return explicit, linked
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_linked_approval_is_not_reused_after_head_change(client, world, monkeypatch, order):
+    """자동 연결 카드가 옛 head에서 승인된 뒤 PR이 바뀌면 다시 제출할 때까지 기다린다."""
+    explicit, linked = bundle_with_linked(client, world)
+    cycle(world, monkeypatch, linked, head="c" * 40, run=0)  # 옛 head를 관측한 주기
+    cards = [explicit, linked]
+    cycle(world, monkeypatch, *(cards[i] for i in order))
+    assert not world.merges
+    assert "어느 커밋" in world.holds(explicit)[0] and linked["id"] in world.holds(explicit)[0]
+    # 현재 head에서 다시 제출해 승인받으면 풀린다
+    approve(client, resubmit(client, world.get(linked), SPEC))
+    cycle(world, monkeypatch, *cards)
+    assert [world.get(c)["state"] for c in cards] == ["done", "done"] and len(world.merges) == 1
+
+
+def test_linked_approval_without_a_pr_is_not_reused(client, world, monkeypatch):
+    """승인될 때 연결된 PR이 없었으면, 뒤에 생긴 PR의 승인이 아니다."""
+    explicit, linked = bundle_with_linked(client, world)
+    cycle(world, monkeypatch, linked, listed=False, run=0)
+    cycle(world, monkeypatch, explicit, linked)
+    assert not world.merges
+
+
+def restart(monkeypatch):
+    monkeypatch.setattr(linked_pr, "_SEEN", {})
+    monkeypatch.setattr(linked_pr, "STARTED", linked_pr.STARTED + 10 ** 6)
+
+
+def test_linked_approval_from_before_restart_waits(client, world, monkeypatch):
+    explicit, linked = bundle_with_linked(client, world)
+    restart(monkeypatch)
+    cycle(world, monkeypatch, explicit, linked)
+    assert not world.merges and "어느 커밋" in world.holds(explicit)[0]
+
+
 # --- 기준 5: 모두 승인되면 한 번만 병합하고 카드마다 완료 ---
 
 @pytest.mark.parametrize("first", [0, 1])
@@ -271,6 +312,38 @@ def test_finished_siblings_are_not_waited_for(client, world, state):
     world.titled(ok, other)
     assert world.turn(ok)["state"] == "done"
     assert len(world.merges) == 1
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("first", ["explicit", "linked"])
+def test_rest_of_bundle_finishes_with_receipt_in_a_later_cycle(
+        client, world, monkeypatch, first, restarted):
+    """병합 직후 주기가 끊겨 PR이 열린 목록에서 사라져도 카드마다 병합 기록이 남는다."""
+    explicit, linked = bundle_with_linked(client, world)
+    order = [explicit, linked] if first == "explicit" else [linked, explicit]
+    cycle(world, monkeypatch, *order, run=1)
+    assert world.get(order[0])["state"] == "done" and world.get(order[1])["state"] == "review"
+    if restarted:
+        restart(monkeypatch)
+    cycle(world, monkeypatch, order[1], listed=False)
+    for c in order:
+        got = world.get(c)
+        assert got["state"] == "done" and got["delivery_receipt"]["head_sha"] == HEAD
+    assert len(world.merges) == 1
+
+
+def test_merge_waits_when_the_linked_record_cannot_be_written(client, world, monkeypatch):
+    explicit, linked = bundle_with_linked(client, world)
+    api = world.api
+
+    def failing(url, path, method="GET", body=None):
+        if method == "POST" and "tt-bundle-merge" in ((body or {}).get("body") or ""):
+            raise urllib.error.HTTPError(path, 500, "x", {}, None)
+        return api(url, path, method, body)
+
+    monkeypatch.setattr(core, "api", failing)
+    cycle(world, monkeypatch, explicit, linked)
+    assert not world.merges
 
 
 # --- 기준 6: 조회 실패 ---
@@ -345,6 +418,81 @@ def test_review_list_is_read_to_the_last_page(client, world, monkeypatch):
 
     monkeypatch.setattr(core, "api", paged)
     held(world, ok, hidden)
+
+
+@pytest.mark.parametrize("state", ["review-other-pr", "todo"])
+def test_404_for_any_known_card_is_a_lookup_failure(client, world, state):
+    """제목의 카드가 TT 목록 어디에든 있으면 상세 404는 조회 실패다."""
+    ok = card(client, "approve")
+    other = mk(client, title="시작 전") if state == "todo" else card(client, "request-changes", OLD_PR)
+    world.titled(ok, other)
+    world.fail[f"/issues/{other['id']}"] = 404
+    assert world.turn(ok)["state"] == "review" and not world.merges
+
+
+def broken_responses(value):
+    """정상 응답 하나에서 만들 수 있는 불완전한 응답들 — (이름, 값)."""
+    yield "none", None
+    yield "empty-object", {}
+    if isinstance(value, dict):
+        for k in value:
+            yield f"without-{k}", {n: v for n, v in value.items() if n != k}
+    if isinstance(value, list) and value and isinstance(value[0], dict):
+        for k in value[0]:
+            yield f"rows-without-{k}", [{n: v for n, v in row.items() if n != k} for row in value]
+
+
+@pytest.mark.parametrize("found_by", ["title", "report"])
+def test_no_single_bad_response_opens_the_gate(client, world, monkeypatch, found_by):
+    """병합 판정이 읽는 모든 응답을 하나씩 망가뜨려도, 막아야 할 병합은 열리지 않는다.
+
+    판정에 새 조회가 생기면 이 시험이 자동으로 함께 망가뜨려 본다."""
+    ok = card(client, "approve")
+    bad = card(client, "request-changes", OLD_PR if found_by == "title" else SPEC)
+    world.titled(*([ok, bad] if found_by == "title" else [ok]))
+    api, gh = world.api, world.gh
+    act = next(a for a in core.decide({**snap(world.get(ok)),
+                                       "delivery_context": {ok["id"]: observation()}})
+               if a["action"] == "tt-deliver")
+
+    def run(at=None, change=None):
+        """n번째 조회만 바꿔 실행하고 [(조회, 응답)]을 돌려준다."""
+        log = []
+
+        def read(name, call):
+            value = call()
+            log.append((name, value))
+            return change(value) if len(log) - 1 == at else value
+
+        monkeypatch.setattr(core, "gh_json", lambda *a: read(" ".join(map(str, a[:2])), lambda: gh(*a)))
+        monkeypatch.setattr(core, "api", lambda url, path, method="GET", body=None: (
+            read(path, lambda: api(url, path)) if method == "GET" else api(url, path, method, body)))
+        core.execute("http://tt", act)
+        return log
+
+    def fail(error):
+        def change(_):
+            raise error
+        return change
+
+    reads = run()
+    assert not world.merges and world.holds(ok)
+    assert any(bad["id"] in name for name, _ in reads)
+    tried = 0
+    for n, (name, value) in enumerate(reads):
+        cases = [("404", fail(urllib.error.HTTPError(name, 404, "x", {}, None))),
+                 ("500", fail(urllib.error.HTTPError(name, 500, "x", {}, None)))]
+        cases += [(label, lambda _, v=v: v) for label, v in broken_responses(value)]
+        for label, change in cases:
+            run(n, change)
+            tried += 1
+            assert not world.merges, f"{name} {label}: 병합됨"
+    assert tried > 100
+    # 대조: 막던 카드가 끝나면 같은 액션으로 병합된다(시험이 늘 막힌 상태가 아님)
+    client.patch(f"/issues/{bad['id']}", json={"state": "cancelled"})
+    assert world.get(bad)["state"] == "cancelled"
+    run()
+    assert len(world.merges) == 1
 
 
 # --- 기준 7: 대기 코멘트 ---

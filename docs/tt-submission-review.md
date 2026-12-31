@@ -49,8 +49,12 @@ while describing a different commit in prose.
   `tt-bundle-hold` comment listing the waiting cards and their status, repeated
   only when that list changes. If a card is only mentioned for reference, remove
   its ID from the PR title. A failed lookup or an incomplete response never merges
-  and is retried next cycle; only an ID found in the title alone and unknown to TT
-  (404) is ignored. A new push still requires every card to resubmit, so one PR
+  and is retried next cycle; only a title ID that TT does not list anywhere
+  (404) is ignored. An automatically linked card has no head in its report, so its
+  approval counts only if the probe saw one unchanged PR head since the review began;
+  otherwise (head changed, or the probe restarted meanwhile) resubmit it with an
+  explicit `delivery`. Right before a shared merge the probe records the PR on such
+  cards (`tt-bundle-merge`) so they still get a receipt in a later cycle. A new push still requires every card to resubmit, so one PR
   per card stays the default.
 - Already-merged PRs can finish after the same identity/approval checks without
   a second merge. Failed or queued merges do not count as delivered.

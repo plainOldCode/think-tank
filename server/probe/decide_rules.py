@@ -257,7 +257,7 @@ def _decide_tt_lifecycle(ctx):
                                            delivery_context=(ctx.snap.get("delivery_context") or {}).get(i["id"]),
                                            linked=any(pr_card_id(p) == i["id"] for p in ctx.snap.get("prs") or []),
                                            discovered=(ctx.snap.get("discovered_delivery") or {}).get(i["id"]),
-                                           linked_deliveries=ctx.snap.get("discovered_delivery"),
+                                           linked_cards=ctx.snap.get("linked_cards"),
                                            patch_ids=ctx.snap.get("patch_ids"),
                                            rmap=ctx.rmap, fallback=ctx.fb,
                                            busy_elsewhere=elsewhere)
