@@ -9,6 +9,7 @@ import http.client
 import importlib.util as _ilu
 import json
 import os
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,10 @@ os.environ["TT_RUNNER_REGISTRY"] = reg
 _spec = _ilu.spec_from_file_location("tt_runner", os.path.join(_HERE, "tt-runner.py"))
 R = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(R)
+
+
+# 서버를 끌 때 기본 0.5초를 기다리지 않게 한다 — 까닭은 tests/conftest.py(ZGZ4)
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 
 class TestPureLogic(unittest.TestCase):
