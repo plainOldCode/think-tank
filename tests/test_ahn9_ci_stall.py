@@ -30,6 +30,14 @@ RUN, OK, BAD = ["SUCCESS", "IN_PROGRESS"], ["SUCCESS", "SUCCESS"], ["SUCCESS", "
 ENDED_BADLY = ["CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"]
 
 
+@pytest.fixture(autouse=True)
+def no_background_judging(monkeypatch):
+    """client가 띄우는 알림 워커를 끈다. 워커는 5초마다 정체를 판정하므로, age()와 cycle() 사이에
+    끼면 결과가 달라진다. 워커가 필요한 시험은 ProbeDown으로 켜고, 끼어드는 판정은 watch_once로
+    자리를 정해 부른다."""
+    monkeypatch.setenv("TT_NOTIFY_WORKER", "0")
+
+
 class World:
     """ci: 체크 상태 목록, None이면 체크 조회 실패. rollup=True면 gh pr checks가 실패해 rollup으로 읽는다."""
 
@@ -601,6 +609,28 @@ def test_returning_probe_does_not_alert_unexpired_or_replaced_records(client, wo
     world.age(6)
     world.cycle(RUN)
     assert world.alerts(issue) == []
+
+
+@pytest.mark.parametrize("ci", [RUN, None], ids=str)
+@pytest.mark.parametrize("at", ["before", "right-after", "later"])
+def test_watch_between_steps_does_not_use_the_previous_submission(client, world, ci, at):
+    """알림 워커의 판정이 재제출 앞뒤 어디에 끼어도, 앞 제출물의 기록으로 새 제출물을 판정하지 않는다."""
+    issue = card(client)
+    world.cycle(RUN)
+    world.cycle(ci)
+    world.age(40)
+    old = [SLOW] if ci else [NOT_ISSUED]
+    if at == "before":  # 이때는 앞 제출물이 현재 제출물이고 기한이 지났으므로 알리는 것이 맞다
+        watch_once(client)
+        assert world.alerts(issue) == old
+    resubmit(client, world.get(issue), commands="다시 만든 것")
+    if at == "right-after":
+        assert watch_once(client) is None
+    world.age(6)
+    if at == "later":
+        assert watch_once(client) is None
+    world.cycle(RUN)
+    assert world.alerts(issue) == (old if at == "before" else [])
 
 
 def test_returning_probe_judges_only_the_cards_whose_record_expired(client, world):

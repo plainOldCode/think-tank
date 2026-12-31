@@ -830,16 +830,19 @@ CI_RULES = ("review-not-issued", "ci-running-long")  # CI 기록(ci_states)으�
 
 
 def _recorded_waits(c, now, states=()):
-    """기록만으로 기한이 지난 것을 아는 카드 {id: 제출물} — 상한을 넘긴 '진행 중', 유예를 넘긴
-    조회 실패, 그리고 states의 상태로 유예를 넘긴 것."""
-    out = {}
+    """기록만으로 기한이 지난 것을 아는 카드 id들 — 상한을 넘긴 '진행 중', 유예를 넘긴
+    조회 실패, 그리고 states의 상태로 유예를 넘긴 것.
+
+    앞 제출물의 기록은 빼고 본다. 넣으면 새 제출물이 앞 제출물의 기한 때문에 판정된다."""
+    out = set()
     for r in c.execute("SELECT s.* FROM ci_states s JOIN issues i ON i.id=s.issue_id "
-                       "WHERE i.state='review' AND i.archived=0"):
+                       "WHERE i.state='review' AND i.archived=0").fetchall():
         dues = [_due(r["unknown_since"], "review-not-issued"),
                 _due(r["since"], "ci-running-long") if r["state"] == "pending" else None,
                 _due(r["since"], "review-not-issued") if r["state"] in states else None]
-        if any(d and d <= now for d in dues):
-            out[r["issue_id"]] = r["subject"]
+        if any(d and d <= now for d in dues) and r["subject"] == subject(dbmod.to_dict(
+                c.execute("SELECT * FROM issues WHERE id=?", (r["issue_id"],)).fetchone())):
+            out.add(r["issue_id"])
     return out
 
 
@@ -849,8 +852,7 @@ def observe(c, observed, now=None):
     기록하기 전에, 남아 있던 기록의 기한이 이미 지났는지부터 본다(AHN9). probe가 멈췄다 돌아온
     첫 관측이 옛 기록을 덮으면, 오래 기다린 사실이 알려지지 않은 채 사라진다."""
     now = now or datetime.now(timezone.utc)
-    waits = _recorded_waits(c, now, ("passed", "skipped", "failed"))
-    cards = {i for i, s in waits.items() if i in observed and observed[i]["subject"] == s}
+    cards = _recorded_waits(c, now, ("passed", "skipped", "failed")) & set(observed)
     late = sweep(c, now, CI_RULES, cards) if cards else {"detected": [], "resolved": []}
     record_ci(c, observed, now)
     out = sweep(c, now)
@@ -884,7 +886,7 @@ def watch(c, db_path, now=None):
     last = _last_sweep.setdefault(db_path, time.monotonic())
     only = cards = None
     if limit is None or time.monotonic() - last < limit:
-        only, cards = CI_RULES, set(_recorded_waits(c, now))
+        only, cards = CI_RULES, _recorded_waits(c, now)
         if not cards:
             return None  # 쓰기 잠금을 잡지 않는다
     try:
