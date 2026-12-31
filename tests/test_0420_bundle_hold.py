@@ -540,6 +540,7 @@ def test_card_submitted_during_the_check_is_never_missed(client, world, monkeypa
     """제목에 없는 카드가 확인하는 사이 이 PR로 제출돼도, 마지막 목록 조회 전이면 막는다."""
     api = world.api
     monkeypatch.setattr(core, "gh_exec", lambda *a: world.merges.append(a))
+    card(client, None, OLD_PR)  # 무관한 카드의 상세를 읽는 동안에도 새 제출이 들어올 수 있다
 
     def attempt(at=None, siblings=1):
         cards = [card(client, "approve") for _ in range(1 + siblings)]
@@ -565,7 +566,7 @@ def test_card_submitted_during_the_check_is_never_missed(client, world, monkeypa
         paths, merged = attempt(siblings=siblings)
         assert merged == 1
         last = max(i for i, p in enumerate(paths) if "state=review" in p)
-        assert last >= len(paths) - 3 - siblings
+        assert len(paths) - 1 - last == siblings + 1  # 그 뒤로는 묶인 카드와 시작 카드만 읽는다
         for at in range(last):
             assert attempt(at, siblings)[1] == 0, f"{at}번째 조회 전 제출: 병합됨"
 
@@ -581,28 +582,28 @@ def small_pages(world, size, before_page=lambda path: None):
 
 
 @pytest.mark.parametrize("same_second", [False, True])
-def test_shrinking_review_list_never_hides_a_card(client, world, monkeypatch, same_second):
+@pytest.mark.parametrize("size", [2, 3, 4])
+def test_shrinking_review_list_never_hides_a_card(client, world, monkeypatch, size, same_second):
     """앞쪽 카드가 review를 나가 쪽 경계가 당겨져도 반려 카드를 건너뛰지 않는다."""
-    bad, ok = card(client, "request-changes"), card(client, "approve")
-    others = [card(client, None, OLD_PR) for _ in range(4)]
+    ok, bad = card(client, "approve"), card(client, "request-changes")
+    others = [card(client, None, OLD_PR) for _ in range(size)]
     world.titled(ok)
-    with db.connect(client.app.state.db_path) as con:  # 목록 순서: others, bad, ok
+    with db.connect(client.app.state.db_path) as con:
         for i, c in enumerate([ok, bad, *others]):
             con.execute("UPDATE issues SET created_at=? WHERE id=?",
                         (f"2026-12-01T00:00:0{0 if same_second else i}+0900", c["id"]))
     listed = [c["id"] for c in client.get("/issues?state=review&limit=1000").json()]
-    left = iter([c for c in listed if c in {o["id"] for o in others}])
+    assert listed.index(bad["id"]) == size and listed[-1] == ok["id"]  # 반려 카드가 둘째 쪽 맨 앞
+    left = [listed[0]]
 
     def leave(path):
-        if "state=review" in path and "offset=0" not in path and (gone := next(left, None)):
-            client.patch(f"/issues/{gone}", json={"state": "cancelled"})
+        if "state=review" in path and "offset=0" not in path and left:
+            client.patch(f"/issues/{left.pop()}", json={"state": "cancelled"})
 
-    for size in (2, 3, 4):
-        monkeypatch.setattr(core, "api", small_pages(world, size, leave))
-        world.turn(ok)
-        assert not world.merges
+    monkeypatch.setattr(core, "api", small_pages(world, size, leave))
+    world.turn(ok)
+    assert not left and not world.merges
     # 목록이 가만히 있는 다음 주기에는 기다리는 카드를 적고, 승인되면 한 번 병합한다
-    monkeypatch.setattr(core, "api", small_pages(world, 2))
     assert world.turn(ok)["state"] == "review" and bad["id"] in world.holds(ok)[-1]
     approve(client, bad)
     assert world.turn(ok)["state"] == "done" and len(world.merges) == 1
