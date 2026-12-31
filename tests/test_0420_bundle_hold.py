@@ -2,10 +2,13 @@
 
 시험의 카드·PR 모양은 HiCARES 실측(#762·#763·#772·#783)을 따른다."""
 import copy
+from datetime import datetime
+from unittest.mock import patch
 import urllib.error
 
 import pytest
 
+import db
 import failure_rules
 import probe.core as core
 from probe import cards as probe_cards, tt_lifecycle
@@ -476,6 +479,66 @@ def test_no_single_bad_response_opens_the_gate(client, world, monkeypatch, found
     cache.clear()
     run()
     assert len(world.merges) == 1
+
+
+CHANGES = {
+    "resubmit": lambda c, w, x: resubmit(c, w.get(x), SPEC),
+    "reject": lambda c, w, x: approve(c, w.get(x), "request-changes"),
+    "archive": lambda c, w, x: c.patch(f"/issues/{x['id']}", json={"archived": True}),
+    "reopen": lambda c, w, x: c.patch(f"/issues/{x['id']}", json={"state": "todo"}),
+    "high-risk": lambda c, w, x: c.patch(f"/issues/{x['id']}", json={"labels": ["risk:security"]}),
+}
+
+
+@pytest.mark.parametrize("who,change", [
+    *(("start", k) for k in CHANGES), *(("sibling", k) for k in CHANGES if k != "high-risk")])
+def test_change_during_the_check_is_never_missed(client, world, monkeypatch, who, change):
+    """판정이 읽는 모든 시점에 카드를 바꿔 본다. 그 카드를 마지막으로 읽기 전의 변경은 놓치지 않는다."""
+    api = world.api
+    monkeypatch.setattr(core, "gh_exec", lambda *a: world.merges.append(a))  # 병합은 세기만 한다
+
+    def attempt(at=None):
+        """at번째 조회 직전에 카드를 바꾸고 (조회 경로, 바꾼 카드, 병합 횟수)를 돌려준다."""
+        cards = [card(client, "approve") for _ in range(3)]
+        world.titled(*cards)
+        # 형제는 먼저 읽히는 카드여야 뒤이은 조회 사이의 변경을 볼 수 있다
+        target = cards[0] if who == "start" else min(cards[1:], key=lambda c: c["id"])
+        act = next(a for a in core.decide({**snap(world.get(cards[0])), "delivery_context": {
+            cards[0]["id"]: observation()}}) if a["action"] == "tt-deliver")
+        paths, before = [], len(world.merges)
+
+        def changing(url, path, method="GET", body=None):
+            if method == "GET":
+                if len(paths) == at:
+                    CHANGES[change](client, world, target)
+                paths.append(path)
+            return api(url, path, method, body)
+
+        monkeypatch.setattr(core, "api", changing)
+        core.execute("http://tt", act)
+        for c in cards:  # 다음 시도에 섞이지 않게 정리한다
+            client.patch(f"/issues/{c['id']}", json={"state": "cancelled"})
+        return paths, f"/issues/{target['id']}", len(world.merges) - before
+
+    paths, mine, merged = attempt()
+    assert merged == 1  # 대조: 바뀌지 않으면 병합한다
+    last = max(i for i, p in enumerate(paths) if p == mine)
+    assert last >= len(paths) - 3  # 병합 직전에 다시 읽는다
+    for at in range(last + 1):
+        assert attempt(at)[2] == 0, f"{at}번째 조회 전 {who} {change}: 병합됨"
+
+
+@pytest.mark.parametrize("when", ["2026-12-31", "2027-12-31", "2031-01-01", "2040-01-01"])
+@pytest.mark.parametrize("title", ["{a}, {b}", "{a}_{b}", "{a}/{b}", "{a}·{b}", "[{a}][{b}]",
+                                   "{a}와 {b}를", "fix-{a}-{b}-x", "TT{a}{b}끝"])
+def test_every_issued_id_is_found_in_a_title(when, title):
+    """ID는 실제 발급 함수로 만든다 — 첫 글자는 시각에 따라 바뀐다."""
+    at = datetime.fromisoformat(when + "T00:00:00+00:00").timestamp()
+    with patch("db.time.time", return_value=at):
+        a, b = db.new_id(), db.new_id()
+    text = title.format(a=a, b=b)
+    assert probe_cards.title_card_ids(text) == [a, b]
+    assert probe_cards.title_card_ids(text.lower()) == [a, b]
 
 
 def test_gate_keeps_no_memory_between_cycles(client, world, monkeypatch):

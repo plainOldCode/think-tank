@@ -8,7 +8,7 @@ from review_subject import subject, verdict
 from verification import CompletionReport
 from delivery import requirement, readiness, TARGET_KEYS
 from . import providers
-from .cards import card_from_branch, title_card_ids
+from .cards import title_card_ids
 
 
 def eligible(issue):
@@ -426,7 +426,7 @@ def _bundle_cards(core, url, mine, target, observed):
     if not all(isinstance(observed.get(k), str) for k in ("title", "branch")):
         raise ValueError("PR 제목이나 브랜치를 읽지 못함 — 병합 보류")
     titled = set(title_card_ids(observed["title"])) - {mine}
-    branch = card_from_branch(observed["branch"])
+    branch = title_card_ids(observed["branch"])
     review = _card_rows(core, url, "state=review&")
     cards = []
     for other in sorted((titled | review.keys()) - {mine}):
@@ -440,7 +440,7 @@ def _bundle_cards(core, url, mine, target, observed):
             raise ValueError(f"{other} 카드가 읽는 사이 바뀜 — 병합 보류")
         spec = (issue["completion_report"] or {}).get("delivery") or {}
         if issue["state"] not in ("done", "cancelled") and (
-                other in titled or _same_pr(spec, target) or (other == branch and not spec)):
+                other in titled or _same_pr(spec, target) or (other in branch and not spec)):
             cards.append(issue)
     return cards
 
@@ -455,7 +455,15 @@ def _bundle_waiting(core, url, issue, target, observed):
     _checked(issue, issue["id"])
     waiting = [(c["id"], _bundle_status(core, c, target, observed)) for c in cards]
     waiting.append((issue["id"], _target_problem(issue, target, observed)))
-    return sorted((card, why) for card, why in waiting if why)
+    waiting = sorted((card, why) for card, why in waiting if why)
+    if not waiting:
+        # 차례로 읽는 사이 앞서 읽은 카드가 바뀔 수 있다. 병합하기 전에 한 번 더 본다.
+        for c in cards:
+            again = _checked(core.api(url, f"/issues/{c['id']}"), c["id"])
+            if again["review_subject"] != c["review_subject"] or \
+                    _bundle_status(core, again, target, observed):
+                raise ValueError(f"{c['id']} 카드가 확인하는 사이 바뀜 — 병합 보류")
+    return waiting
 
 
 def _note_bundle_hold(core, url, issue, waiting):
@@ -477,6 +485,28 @@ def _note_bundle_hold(core, url, issue, waiting):
                   "보고가 이 PR을 가리키는 카드는 제목에서 빼도 기다린다."})
 
 
+def _approved_now(core, url, act):
+    """지금 읽은 카드가 계획한 제출물 그대로 승인돼 있으면 그 카드, 아니면 None."""
+    fresh = _checked(core.api(url, f"/issues/{act['issue']}"), act["issue"])
+    if not eligible(fresh) or subject(fresh) != act["subject"] or verdict(fresh) != "approve" \
+            or _same_family_review(core, fresh):
+        return None
+    return fresh
+
+
+def _high_risk_hold(core, url, issue):
+    """FHH8 — 고위험 카드 probe 병합 휴면. 사람이 GitHub에서 직접 병합하면 다음 사이클의
+    MERGED 관측으로 완결된다."""
+    if not core.policy.is_high_risk(issue):
+        return False
+    key = marker(issue, "tt-high-risk-hold")
+    if not marked(issue, key):
+        core.api(url, f"/issues/{issue['id']}/comments", "POST", {
+            "author": "probe",
+            "body": f"{key} 고위험(risk:*) 라벨 — probe 자동병합 휴면, 사람 병합 승인 대기"})
+    return True
+
+
 def _exec_verify_or_deliver(core, url, act, cur):
     """tt-verify/tt-deliver — 승인 판정만 verify한다. tt-deliver는 병합을 먼저 한다."""
     iid = act["issue"]
@@ -492,21 +522,17 @@ def _exec_verify_or_deliver(core, url, act, cur):
         if readiness(target, observed, pids):
             return
         # Fresh TT approval before the external write, then provider head CAS.
-        fresh = core.api(url, f"/issues/{iid}")
-        if not eligible(fresh) or subject(fresh) != act["subject"] or verdict(fresh) != "approve":
+        fresh = _approved_now(core, url, act)
+        if fresh is None:
             return
         if observed["state"] == "OPEN":
-            if core.policy.is_high_risk(fresh):
-                # FHH8 — 고위험 카드 probe 병합 휴면. 사람이 GitHub에서 직접 병합하면
-                # 다음 사이클의 MERGED 관측으로 완결된다.
-                key = marker(fresh, "tt-high-risk-hold")
-                if not marked(fresh, key):
-                    core.api(url, f"/issues/{iid}/comments", "POST", {
-                        "author": "probe",
-                        "body": f"{key} 고위험(risk:*) 라벨 — probe 자동병합 휴면, "
-                                "사람 병합 승인 대기"})
+            if _high_risk_hold(core, url, fresh):
                 return
             waiting = _bundle_waiting(core, url, fresh, target, observed)
+            # 0420 — 묶음을 읽는 동안 이 카드가 바뀌었을 수 있다. 외부 쓰기 직전에 다시 본다.
+            fresh = _approved_now(core, url, act)
+            if fresh is None or _high_risk_hold(core, url, fresh):
+                return
             if waiting:
                 _note_bundle_hold(core, url, fresh, waiting)
                 return
