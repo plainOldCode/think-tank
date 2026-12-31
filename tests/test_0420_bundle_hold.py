@@ -4,6 +4,7 @@
 import copy
 from datetime import datetime
 from unittest.mock import patch
+import random
 import urllib.error
 
 import pytest
@@ -537,8 +538,50 @@ def test_every_issued_id_is_found_in_a_title(when, title):
     with patch("db.time.time", return_value=at):
         a, b = db.new_id(), db.new_id()
     text = title.format(a=a, b=b)
-    assert probe_cards.title_card_ids(text) == [a, b]
-    assert probe_cards.title_card_ids(text.lower()) == [a, b]
+    for found in (probe_cards.title_card_ids(text), probe_cards.title_card_ids(text.lower())):
+        assert [i for i in found if i in (a, b)] == [a, b]
+
+
+def test_an_id_is_found_whatever_surrounds_it():
+    """ID 앞뒤에 무엇이 붙어도 찾는다 — 모든 13글자 구간을 직접 확인한 결과와 같아야 한다."""
+    rng = random.Random(420)
+    around = db.ALPHABET + db.ALPHABET.lower() + "ILOU-----__/ .,()[]#가와를"
+
+    def is_id(s):
+        return s[8] == "-" and all(ch in db.ALPHABET for ch in s[:8] + s[9:])
+
+    for _ in range(3000):
+        iid = db.new_id()
+        text = "".join(rng.choices(around, k=rng.randrange(16))) + iid \
+            + "".join(rng.choices(around, k=rng.randrange(16)))
+        windows = [text[i:i + 13].upper() for i in range(len(text) - 12)]
+        found = probe_cards.title_card_ids(text)
+        assert iid in found and found == list(dict.fromkeys(filter(is_id, windows))), text
+
+
+GLUED = ["20261231-{b}", "2026-12-31-{b}", "{b}-20261231", "MB4S5SAC-0420-{b}", "ABCDEFGH-{b}-ABCD",
+         "20261231-{b}-1234-{b}", "v2{b}x", "a_{b}_b", "fix/20261231-{b}"]
+
+
+@pytest.mark.parametrize("glued", GLUED)
+@pytest.mark.parametrize("found_by", ["title-todo", "title-old-pr", "branch"])
+def test_card_glued_to_other_text_still_blocks(client, world, monkeypatch, glued, found_by):
+    """날짜나 다른 ID에 붙여 적은 카드도 제목과 브랜치 양쪽에서 병합을 막는다."""
+    ok = card(client, "approve")
+    if found_by == "branch":
+        bad = submitted(client)
+        world.titled(ok)
+        world.branch = glued.format(b=bad["id"])
+    else:
+        bad = mk(client, title="미제출") if found_by == "title-todo" else \
+            card(client, "request-changes", OLD_PR)
+        world.titled(ok, glued.format(b=bad["id"]))
+    got = world.turn(ok)
+    assert not world.merges and got["state"] == "review"
+    [hold] = world.holds(ok)
+    assert bad["id"] in hold
+    client.patch(f"/issues/{bad['id']}", json={"state": "cancelled"})  # 대조: 끝난 카드는 막지 않는다
+    assert world.turn(ok)["state"] == "done" and len(world.merges) == 1
 
 
 def test_gate_keeps_no_memory_between_cycles(client, world, monkeypatch):

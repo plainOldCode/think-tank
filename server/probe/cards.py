@@ -22,7 +22,8 @@ CARD_IN_ANY = re.compile(r"\bM[A-Z0-9]{6,9}-[A-Z0-9]{4}\b")
 
 # 서버가 발급하는 ID 형식(db.new_id: 문자표 8자리-4자리). 첫 글자는 시각에 따라 바뀌므로
 # (2027-12-31부터 N) 고정하지 않는다. 앞뒤에 무엇이 붙어도 찾는다 — 구분자를 정해 두면 놓치는 표기가 생긴다.
-_ISSUED_ID = re.compile(rf"[{ALPHABET}]{{8}}-[{ALPHABET}]{{4}}", re.I | re.A)
+# 전방 탐색으로 모든 시작 위치를 본다. 그냥 찾으면 '20261231-<ID>'의 앞부분이 ID를 먼저 소비한다.
+_ISSUED_ID = re.compile(rf"(?=([{ALPHABET}]{{8}}-[{ALPHABET}]{{4}}))", re.I | re.A)
 
 
 def title_card_ids(text):
