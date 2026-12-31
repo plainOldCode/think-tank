@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 import urllib.error
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -86,7 +87,6 @@ class World:
                 if not re.search(r"(^ts|_at|since|_expires)$", col):
                     continue
                 for rowid, v in con.execute(f"SELECT rowid, {col} FROM {table} WHERE {col}!=''").fetchall():
-                    from datetime import datetime, timedelta
                     t = datetime.fromisoformat(v) - timedelta(minutes=minutes)
                     con.execute(f"UPDATE {table} SET {col}=? WHERE rowid=?",
                                 (t.strftime("%Y-%m-%dT%H:%M:%S%z"), rowid))
@@ -629,9 +629,10 @@ def test_random_outages_never_lose_or_double_an_expired_wait(client, world, seed
     if rng.random() < 0.5:
         watch_once(client)
     world.cycle(OK)
-    dues = [(running + 5, NOT_ISSUED)] if gap else []
-    late = [r for due, r in sorted(dues + [(30, SLOW)]) if due <= running + gap]
-    assert world.alerts(issue) == late[:1], (running, gap)
+    now = running + gap
+    lookup, slow = gap >= 5, now >= 30
+    first = NOT_ISSUED if lookup and (not slow or running + 5 <= 31) else SLOW if slow else None
+    assert world.alerts(issue) == ([first] if first else []), (running, gap)
 
 
 def test_stopped_and_resumed_probe_alerts_once(client, world, monkeypatch):
@@ -794,6 +795,47 @@ def test_one_wait_is_not_alerted_by_both_rules(client, world):
     world.age(6)
     world.cycle(None)
     assert world.alerts(issue) == [NOT_ISSUED, SLOW]
+
+
+def shift_gap(client, seconds):
+    """조회 실패가 시작된 시각만 옮긴다 — 관측이 초 경계를 넘긴 경우를 우연에 맡기지 않는다."""
+    con = sqlite3.connect(client.app.state.db_path)
+    at, = con.execute("SELECT unknown_since FROM ci_states").fetchone()
+    at = datetime.fromisoformat(at) + timedelta(seconds=seconds)
+    con.execute("UPDATE ci_states SET unknown_since=?", (at.strftime("%Y-%m-%dT%H:%M:%S%z"),))
+    con.commit()
+    con.close()
+
+
+@pytest.mark.parametrize("late", [-40, 0, 1, 40])
+@pytest.mark.parametrize("watched", [False, True])
+def test_deadlines_within_a_probe_cycle_count_as_the_same_moment(client, world, late, watched):
+    issue = card(client)
+    world.cycle(RUN)
+    world.age(25)
+    world.cycle(None)
+    shift_gap(client, late)
+    world.age(6)
+    if watched:
+        watch_once(client)
+    world.cycle()
+    assert world.alerts(issue) == [NOT_ISSUED]
+
+
+def test_open_slow_alert_is_not_taken_over_by_a_near_deadline(client, world):
+    """상한이 먼저 차서 이미 알렸으면, 몇 초 뒤 조회 실패 유예가 차도 또 알리지 않는다."""
+    issue = card(client)
+    world.cycle(RUN)
+    world.age(25)
+    world.cycle(None)
+    shift_gap(client, 40)
+    world.age(5)
+    watch_once(client)
+    assert world.alerts(issue) == [SLOW]
+    world.age(1)
+    watch_once(client)
+    world.cycle()
+    assert world.alerts(issue) == [SLOW]
 
 
 def test_slow_alert_keeps_the_wait_when_lookup_fails_later(client, world):

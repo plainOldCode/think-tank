@@ -299,13 +299,18 @@ def _lookup_owns_wait(issue, ctx):
     ci-running-long. 하나의 대기에 둘이 겹치지 않게 두 규칙이 이 답을 함께 쓴다.
 
     기한(조회 실패 유예, 진행 상한)이 먼저 끝난 쪽이 맡는다. 판정이 늦어 둘 다 지난 뒤에 봐도
-    같다. 조회가 되살아났다 다시 끊겨도, 같은 진행 구간에서는 조회 실패를 한 번만 알리고
+    같다. 관측은 주기 단위라 1분 안의 선후는 알 수 없으므로 같은 때로 보고 조회 실패가 맡는다.
+    이미 열린 ci-running-long은 그대로 둔다. 조회가 되살아났다 다시 끊겨도, 같은 진행 구간에서는 조회 실패를 한 번만 알리고
     그 뒤는 ci-running-long의 상한에 맡긴다."""
     ci = _ci_record(issue, ctx)
     due = _due(ci["unknown_since"], "review-not-issued")
-    if not due or due > ctx["now"] or due > _due(ci["since"], "ci-running-long"):
+    if not due or due > ctx["now"] or \
+            due > _due(ci["since"], "ci-running-long") + timedelta(minutes=1):
         return False
-    told = ctx["stalls"].get(f"review-not-issued:{issue['id']}:{ci['subject'][-12:]}", ())
+    target = f"{issue['id']}:{ci['subject'][-12:]}"
+    if any(not s["resolved_at"] for s in ctx["stalls"].get(f"ci-running-long:{target}", ())):
+        return False
+    told = ctx["stalls"].get(f"review-not-issued:{target}", ())
     return any(not s["resolved_at"] for s in told) or not any(
         parse_ts(s["onset_at"]) >= parse_ts(ci["since"]) for s in told)
 
