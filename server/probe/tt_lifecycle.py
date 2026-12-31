@@ -416,8 +416,10 @@ def _checked(issue, iid):
     """판정에 쓸 수 있는 온전한 카드 상세만 돌려준다. 아니면 예외로 병합을 막는다.
 
     review_subject는 서버가 보고 전체로 계산한 해시다. 받은 내용으로 다시 계산해 맞춰 보면
-    보고 안쪽의 항목 하나만 빠져도 드러난다. 판정 코멘트는 해시 밖이라 따로 본다."""
+    보고 안쪽의 항목 하나만 빠져도 드러난다. 판정 코멘트와 라벨은 해시 밖이라 따로 본다."""
     whole = (issue["id"] == iid and issue["state"] and subject(issue) == issue["review_subject"]
+             and isinstance(issue["labels"], list)  # V1HQ — 못 읽은 라벨을 '고위험 아님'으로 보지 않는다
+             and all(isinstance(label, str) for label in issue["labels"])
              and {"archived", "reviewer", "completion_report"} <= issue.keys()
              and all(isinstance(c.get(k), str) for c in issue["comments"]
                      for k in ("author", "body", "ts")))
@@ -429,8 +431,8 @@ def _checked(issue, iid):
 def _bundle_view(core, url, act, target, observed):
     """MB4S5SAC-0420 — 병합 판정에 쓰는 카드를 모두 한 번씩 읽는다.
 
-    (시작 카드, {카드: (version, 막는 이유)})를 돌려준다. 시작 카드가 더는 승인 상태가 아니면
-    (None, {}). 묶인 카드는 PR 제목의 카드 ID, 보고가 이 PR을 가리키는 review 카드, 브랜치
+    (시작 카드, {카드: (version, 막는 이유, 고위험 여부)})를 돌려준다. 끝난 카드의 고위험 여부는
+    None이다. 시작 카드가 더는 승인 상태가 아니면 (None, {}). 묶인 카드는 PR 제목의 카드 ID, 보고가 이 PR을 가리키는 review 카드, 브랜치
     이름으로 자동 연결되는 review 카드다(#772는 보고가, 제목에서 빠진 카드는 제목이 놓친다).
     done·cancelled는 막지 않지만, 확인하는 사이 다시 열릴 수 있어 결과에는 남긴다.
 
@@ -456,33 +458,63 @@ def _bundle_view(core, url, act, target, observed):
         if other in titled or _same_pr(spec, target) or (other in branch and not spec):
             finished = issue["state"] in ("done", "cancelled")
             shared = shared or not finished
-            view[other] = (issue["version"],
-                           None if finished else _bundle_status(core, issue, target, observed))
+            view[other] = (issue["version"], None, None) if finished else (
+                issue["version"], _bundle_status(core, issue, target, observed),
+                core.policy.is_high_risk(issue))
     start = _approved_now(core, url, act)
     if start is None:
         return None, {}
     # 시작 카드도 같은 기준이다. 기다릴 다른 카드가 없으면 기존 단일 카드 규칙을 따른다.
-    view[mine] = (start["version"], _target_problem(start, target, observed) if shared else None)
+    view[mine] = (start["version"], _target_problem(start, target, observed) if shared else None,
+                  core.policy.is_high_risk(start))
     return start, view
 
 
-def _note_bundle_hold(core, url, issue, waiting):
-    """대기 코멘트 — 마지막으로 쓴 것과 카드·상태가 같으면 다시 쓰지 않는다."""
-    tag = hashlib.sha256(repr(waiting).encode()).hexdigest()[:12]
-    key = marker(issue, f"tt-bundle-hold-{tag}")
-    last = next((c["body"] for c in reversed(issue.get("comments") or [])
-                 if c.get("author") == "probe"
-                 and (c.get("body") or "").startswith("[tt-bundle-hold-")), "")
-    if last.startswith(key):
+def _note_hold(core, url, issue, kind, text):
+    """병합 대기 코멘트 — 마지막 대기 코멘트와 내용이 같으면 다시 쓰지 않는다.
+
+    두 종류를 함께 본다. 사람에게 병합을 요청한 뒤 카드가 반려되면, 전에 쓴 것과 같은 내용이라도
+    다시 알려야 마지막 코멘트가 지금 상태를 말한다."""
+    key = marker(issue, kind)
+    last = next((c["body"] for c in reversed(issue["comments"]) if c["author"] == "probe"
+                 and c["body"].startswith(("[tt-bundle-hold-", "[tt-high-risk-hold"))), "")
+    if not last.startswith(key):
+        core.api(url, f"/issues/{issue['id']}/comments", "POST",
+                 {"author": "probe", "body": f"{key} {text}"})
+
+
+def _tag(content):
+    return hashlib.sha256(repr(content).encode()).hexdigest()[:12]
+
+
+def _note_bundle_hold(core, url, issue, waiting, risky):
+    """승인되지 않은 카드를 기다린다. 고위험 카드가 있어도 아직 사람 병합을 요청하지 않는다."""
+    after = (f"모두 이 PR의 현재 커밋으로 승인되면 고위험(risk:*) 라벨 카드({', '.join(risky)})가 있어 "
+             "사람에게 병합을 요청한다. 그 전에는 병합하지 않는다. " if risky else
+             "모두 이 PR의 현재 커밋으로 승인되면 자동으로 병합한다. ")
+    _note_hold(core, url, issue, f"tt-bundle-hold-{_tag((waiting, risky) if risky else waiting)}",
+               "여러 카드가 묶인 PR이라, 아래 카드가 풀릴 때까지 병합을 기다린다.\n"
+               + "\n".join(f"- {card}: {why}" for card, why in waiting)
+               + f"\n\n{after}"
+                 "커밋이 다른 카드는 현재 커밋으로 다시 제출해 리뷰받는다. "
+                 "참고로만 적은 카드라면 PR 제목에서 그 ID를 빼면 기다리지 않는다. "
+                 "보고가 이 PR을 가리키는 카드는 제목에서 빼도 기다린다.")
+
+
+def _note_high_risk_hold(core, url, issue, cards, risky):
+    """FHH8·V1HQ — 함께 병합될 카드가 모두 승인됐고 그중 고위험 카드가 있어 사람의 병합을 기다린다.
+
+    사람이 GitHub에서 직접 병합하면 다음 사이클의 MERGED 관측으로 카드마다 완결된다."""
+    if cards == [issue["id"]]:  # 카드가 하나뿐인 PR은 전과 같은 안내
+        _note_hold(core, url, issue, "tt-high-risk-hold",
+                   "고위험(risk:*) 라벨 — probe 자동병합 휴면, 사람 병합 승인 대기")
         return
-    core.api(url, f"/issues/{issue['id']}/comments", "POST", {
-        "author": "probe",
-        "body": f"{key} 여러 카드가 묶인 PR이라, 아래 카드가 풀릴 때까지 병합을 기다린다.\n"
-                + "\n".join(f"- {card}: {why}" for card, why in waiting)
-                + "\n\n모두 이 PR의 현재 커밋으로 승인되면 자동으로 병합한다. "
-                  "커밋이 다른 카드는 현재 커밋으로 다시 제출해 리뷰받는다. "
-                  "참고로만 적은 카드라면 PR 제목에서 그 ID를 빼면 기다리지 않는다. "
-                  "보고가 이 PR을 가리키는 카드는 제목에서 빼도 기다린다."})
+    _note_hold(core, url, issue, f"tt-high-risk-hold-{_tag((cards, risky))}",
+               "고위험(risk:*) 라벨 카드가 묶인 PR — probe 자동병합 휴면, 사람 병합 승인 대기\n"
+               f"- 고위험 라벨: {', '.join(risky)}\n"
+               f"- 함께 병합되는 카드: {', '.join(cards)}\n\n"
+               "카드는 모두 이 PR의 현재 커밋으로 승인됐다. 사람이 GitHub에서 병합하면 카드마다 병합 "
+               "기록과 함께 done이 된다. 고위험 라벨을 떼면 자동으로 병합한다.")
 
 
 def _approved_now(core, url, act):
@@ -492,19 +524,6 @@ def _approved_now(core, url, act):
             or _same_family_review(core, fresh):
         return None
     return fresh
-
-
-def _high_risk_hold(core, url, issue):
-    """FHH8 — 고위험 카드 probe 병합 휴면. 사람이 GitHub에서 직접 병합하면 다음 사이클의
-    MERGED 관측으로 완결된다."""
-    if not core.policy.is_high_risk(issue):
-        return False
-    key = marker(issue, "tt-high-risk-hold")
-    if not marked(issue, key):
-        core.api(url, f"/issues/{issue['id']}/comments", "POST", {
-            "author": "probe",
-            "body": f"{key} 고위험(risk:*) 라벨 — probe 자동병합 휴면, 사람 병합 승인 대기"})
-    return True
 
 
 def _exec_verify_or_deliver(core, url, act, cur):
@@ -526,10 +545,9 @@ def _exec_verify_or_deliver(core, url, act, cur):
         if fresh is None:
             return
         if observed["state"] == "OPEN":
-            if _high_risk_hold(core, url, fresh):
-                return
             # 0420 — 차례로 읽는 동안 앞서 읽은 것이 바뀔 수 있다. PR과 카드를 모두 두 번 읽어
-            # 결과가 같을 때만 병합한다. 그러면 첫 번째를 다 읽은 순간에 조건이 모두 맞았다.
+            # 결과가 같을 때만 병합하거나 사람에게 병합을 요청한다. 그러면 첫 번째를 다 읽은
+            # 순간에 조건이 모두 맞았다.
             first = None
             for _ in range(2):
                 if first is not None:
@@ -537,15 +555,20 @@ def _exec_verify_or_deliver(core, url, act, cur):
                     if readiness(target, observed, pids) or observed["state"] != "OPEN":
                         return
                 fresh, view = _bundle_view(core, url, act, target, observed)
-                if fresh is None or _high_risk_hold(core, url, fresh):
+                if fresh is None:
                     return
-                waiting = sorted((card, why) for card, (_, why) in view.items() if why)
+                waiting = sorted((card, why) for card, (_, why, _) in view.items() if why)
+                risky = sorted(card for card, (_, _, high) in view.items() if high)
                 if waiting:
-                    _note_bundle_hold(core, url, fresh, waiting)
+                    _note_bundle_hold(core, url, fresh, waiting, risky)
                     return
                 if first is not None and view != first:
                     raise ValueError("확인하는 사이 묶인 카드가 바뀜 — 병합 보류")
                 first = view
+            if risky:
+                _note_high_risk_hold(core, url, fresh, sorted(
+                    card for card, (_, _, high) in view.items() if high is not None), risky)
+                return
             providers.merge_delivery(target, core.gh_exec, head=observed.get("head_sha"))
             observed = providers.inspect_delivery(target, core.gh_json)
         if observed.get("state") != "MERGED" or readiness(target, observed, pids):

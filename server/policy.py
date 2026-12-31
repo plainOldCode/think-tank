@@ -46,8 +46,9 @@ LABEL_SEMANTICS = {
     },
     "high_risk": {
         "prefix": ("risk:",),
-        "used_at": "decide() ⓪ 병합 게이트 + tt_lifecycle tt-deliver — "
-                   "v2.1 보고 강제 + probe 자동병합 휴면, 사람 병합 승인 대기(FHH8)",
+        "used_at": "tt_lifecycle tt-deliver — 자기 카드나 같은 PR에 묶인 카드(done·cancelled 제외) 중 "
+                   "하나라도 고위험이면 probe 자동병합 휴면. 묶인 카드가 모두 승인된 뒤 "
+                   "사람 병합 승인 대기(FHH8, V1HQ)",
     },
     # 선언 전용 — 기존 코드가 하드코딩으로 판정하는 어휘(연결 변경 없음, 문서화만).
     "auto": {"exact": ("auto",), "used_at": "policy.eligible() not_auto + no_verify 게이트(P8MN)"},

@@ -430,7 +430,7 @@ def broken_responses(value):
             yield f"{how}:{'.'.join(map(str, path))}", new
 
 
-@pytest.mark.parametrize("found_by", ["title", "report", "branch"])
+@pytest.mark.parametrize("found_by", ["title", "report", "branch", "high-risk"])
 def test_no_single_bad_response_opens_the_gate(client, world, monkeypatch, found_by):
     """병합 판정이 읽는 모든 응답을 하나씩 망가뜨려도, 막아야 할 병합은 열리지 않는다.
 
@@ -439,6 +439,9 @@ def test_no_single_bad_response_opens_the_gate(client, world, monkeypatch, found
     if found_by == "branch":
         bad = approve(client, submitted(client), "request-changes")
         world.branch = f"tt/{bad['id']}-x"
+    elif found_by == "high-risk":  # V1HQ — 승인된 고위험 카드. 라벨만 읽지 못해도 병합되면 안 된다
+        bad = card(client, "approve")
+        client.patch(f"/issues/{bad['id']}", json={"labels": ["risk:security"]})
     else:
         # 승인했다가 반려로 바꾼 카드 — 마지막 판정만 읽지 못해도 병합되면 안 된다
         bad = card(client, "approve", OLD_PR if found_by == "title" else SPEC)
@@ -505,6 +508,7 @@ CHANGES = {
     "start-archive": (patched("start", archived=True), "start"),
     "start-reopen": (patched("start", state="todo"), "start"),
     "start-high-risk": (patched("start", labels=["risk:security"]), "start"),
+    "sibling-high-risk": (patched("sibling", labels=["risk:security"]), "sibling"),
     "sibling-resubmit": (lambda c, w, x: resubmit(c, w.get(x["sibling"]), SPEC), "sibling"),
     "sibling-reject": (lambda c, w, x: approve(c, w.get(x["sibling"]), "request-changes"), "sibling"),
     "sibling-archive": (patched("sibling", archived=True), "sibling"),
@@ -787,14 +791,13 @@ def test_single_card_pr_merges_as_before(client, world):
     assert world.get(elsewhere)["state"] == "review"
 
 
-def test_high_risk_hold_comes_first(client, world):
+def test_waiting_cards_come_before_high_risk_hold(client, world):
+    """V1HQ — 승인 안 된 카드가 있으면 고위험 카드에도 사람 병합을 요청하지 않는다."""
     ok, bad = card(client, "approve"), card(client, "request-changes")
     client.patch(f"/issues/{ok['id']}", json={"labels": ["risk:security"]})
     world.titled(ok, bad)
-    got = world.turn(ok)
-    assert got["state"] == "review" and not world.merges
-    assert any("tt-high-risk-hold" in c["body"] for c in got["comments"])
-    assert not world.holds(ok)
+    held(world, ok, bad)
+    assert not any("tt-high-risk-hold" in c["body"] for c in world.get(ok)["comments"])
 
 
 def test_human_merge_still_finishes_approved_card(client, world):
