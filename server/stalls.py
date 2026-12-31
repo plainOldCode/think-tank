@@ -57,14 +57,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS stalls_open_key ON stalls(key) WHERE resolved_
 CREATE INDEX IF NOT EXISTS stalls_issue ON stalls(issue_id);
 -- AHN9: probe가 본 현재 제출물의 CI 상태. since는 그 상태가 시작된 때. 조회 실패는 상태를
 -- 바꾸지 않고 unknown_since에만 남긴다. state ''는 아직 한 번도 읽지 못한 것.
--- observed는 이 기록을 만든 관측이 시작된 때(probe의 epoch 초). 늦게 온 옛 관측을 거른다.
+-- observed는 이 카드에서 받은 관측의 순서(at) 가운데 가장 큰 값, past는 앞서 기록했던
+-- 제출물들(JSON). 둘로 늦게 온 옛 관측을 거른다.
 CREATE TABLE IF NOT EXISTS ci_states (
   issue_id TEXT PRIMARY KEY,
   subject TEXT NOT NULL,
   state TEXT NOT NULL,
   since TEXT NOT NULL,
   unknown_since TEXT,
-  observed REAL
+  observed REAL,
+  past TEXT NOT NULL DEFAULT '[]'
 );
 """
 
@@ -256,20 +258,26 @@ def record_ci(c, observed, now=None, at=None):
     도는 중에 한 번 실패했다고 오래 걸리는 CI를 세는 시계가 되돌아가면 안 된다.
 
     관측은 카드를 읽고 한참 뒤에 도착하고, 늦거나 거듭 올 수도 있다. 그래서 쓰기 직전에 대조해
-    현재 제출물의 관측만, 기록보다 먼저 시작한 것(at)이 아닐 때만 받는다. 관측을 버렸고 현재
-    제출물의 기록도 없는 카드 — CI를 아직 모르는 카드 — 의 id들을 돌려준다."""
+    현재 제출물의 관측만, 이미 받은 것보다 뒤의 것(at)일 때만 받는다. 순서는 이 카드에서
+    기록한 적 있는 제출물에만 따진다. 새 제출물의 첫 관측을 앞 제출물 때의 빨랐던 시계로 막으면
+    안 된다. at이 없는 관측은 순서를 모르므로
+    받되, 알고 있던 순서를 지우지 않는다. 관측을 버렸고 현재 제출물의 기록도 없는 카드 — CI를
+    아직 모르는 카드 — 의 id들을 돌려준다."""
     ts = fmt_ts(now or datetime.now(timezone.utc))
     unseen = set()
     for iid, o in observed.items():
         current = _current_subject(c, iid)
         row = c.execute("SELECT * FROM ci_states WHERE issue_id=?", (iid,)).fetchone()
         known = bool(row) and row["subject"] == current
-        # 담당자를 바꿨다 되돌리면 subject도 되돌아오므로, 순서는 기록의 제출물과 상관없이 본다
-        late = row and None not in (at, row["observed"]) and at < row["observed"]
+        last, past = (row["observed"], json.loads(row["past"])) if row else (None, [])
+        # 담당자를 바꿨다 되돌리면 subject도 되돌아온다 — 앞서 기록했던 제출물도 본 적 있는 것이다
+        late = (known or current in past) and None not in (at, last) and at <= last
         if late or o["subject"] != current:
             if not known:
                 unseen.add(iid)
             continue
+        if row and not known and row["subject"] not in past:
+            past.append(row["subject"])
         row = dict(row) if known else {"state": "", "since": ts, "unknown_since": None}
         if o["state"] == "unknown":
             row["unknown_since"] = row["unknown_since"] or ts
@@ -278,8 +286,9 @@ def record_ci(c, observed, now=None, at=None):
             if row["state"] != o["state"]:
                 row["state"], row["since"] = o["state"], ts
         c.execute("INSERT OR REPLACE INTO ci_states "
-                  "(issue_id, subject, state, since, unknown_since, observed) VALUES (?,?,?,?,?,?)",
-                  (iid, current, row["state"], row["since"], row["unknown_since"], at))
+                  "(issue_id, subject, state, since, unknown_since, observed, past) VALUES (?,?,?,?,?,?,?)",
+                  (iid, current, row["state"], row["since"], row["unknown_since"],
+                   max((t for t in (at, last) if t is not None), default=None), json.dumps(past)))
     return unseen
 
 
@@ -867,6 +876,11 @@ def _recorded_waits(c, now, states=()):
         if any(d and d <= now for d in dues) and r["subject"] == _current_subject(c, r["issue_id"]):
             out.add(r["issue_id"])
     return out
+
+
+def last_observed(c):
+    """지금까지 받은 관측 순서(at)의 최댓값. probe가 다음 관측의 at을 이보다 크게 정한다."""
+    return c.execute("SELECT MAX(observed) FROM ci_states").fetchone()[0]
 
 
 def observe(c, observed, now=None, at=None):

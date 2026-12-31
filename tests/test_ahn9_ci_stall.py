@@ -10,6 +10,7 @@ import time
 import urllib.error
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -36,6 +37,12 @@ def no_background_judging(monkeypatch):
     끼면 결과가 달라진다. 워커가 필요한 시험은 ProbeDown으로 켜고, 끼어드는 판정은 watch_once로
     자리를 정해 부른다."""
     monkeypatch.setenv("TT_NOTIFY_WORKER", "0")
+
+
+@pytest.fixture(autouse=True)
+def fresh_probe(monkeypatch):
+    """probe가 기억하는 관측 순서는 프로세스에 남는다 — 시험마다 새로 시작한다."""
+    monkeypatch.setattr(core, "_last_at", 0.0, raising=False)
 
 
 class World:
@@ -1184,23 +1191,158 @@ def test_undecided_card_is_still_judged_by_other_rules(client, world, sent):
     assert "stale-dispatch" in world.alerts(issue) and NOT_ISSUED not in world.alerts(issue)
 
 
+def set_clock(monkeypatch, offset):
+    """probe가 읽는 시계만 offset초 옮긴다."""
+    monkeypatch.setattr(core, "time", SimpleNamespace(time=lambda: time.time() + offset, strftime=time.strftime))
+
+
+def untimed(client, issue):
+    """기록된 상태 그대로를 at 없이 한 번 더 보낸다(probe가 아닌 호출자)."""
+    row = record(client, issue)
+    subject = client.get(f"/issues/{issue['id']}").json()["review_subject"]
+    if row and ci_rows(client)[0][1] == subject:
+        state = "unknown" if row[1] else row[0]
+        r = client.post("/stalls/sweep", json={"ci": {issue["id"]: {"subject": subject, "state": state}}})
+        assert r.status_code == 200
+
+
+def test_untimed_observation_keeps_the_known_order(client, world, sent):
+    """at 없는 관측이 끼어도 옛 통과 기록을 다시 받지 않고, 진행 시계도 지킨다(리뷰 22646)."""
+    issue = card(client)
+    world.cycle(OK)
+    world.cycle(RUN)
+    world.age(10)
+    untimed(client, issue)
+    rows = ci_rows(client)
+    client.post("/stalls/sweep", json=sent[0])
+    assert ci_rows(client) == rows
+    world.age(6)
+    world.cycle()
+    assert world.alerts(issue) == []
+    world.age(15)
+    world.cycle()
+    assert world.alerts(issue) == [SLOW]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("delivery,ci,rule", [({"mode": "report"}, RUN, NOT_ISSUED), (SPEC, OK, NOT_ISSUED),
+                                              (SPEC, RUN, SLOW)], ids=["no-pr", "passed", "running"])
+def test_fast_clock_of_the_previous_submission_does_not_silence(client, world, monkeypatch, delivery, ci, rule,
+                                                                restarted):
+    """앞 제출물을 볼 때 시계가 한 시간 빨랐다가 돌아왔다. 새 제출물의 정상 관측은 받는다(리뷰 22646)."""
+    monkeypatch.setenv("TT_PROBE_INTERVAL", "30")
+    issue = card(client)
+    set_clock(monkeypatch, 3600)
+    world.cycle(RUN)
+    issue = resubmit(client, world.get(issue), delivery)
+    set_clock(monkeypatch, 0)
+    if restarted:
+        core._last_at = 0.0
+    for minutes in (0, 6, 25, 5):
+        world.age(minutes)
+        world.cycle(ci)
+        watch_once(client)
+        assert ci_rows(client)[0][1] == issue["review_subject"]
+    assert world.alerts(issue) == [rule]
+
+
+def test_clock_going_back_does_not_drop_later_observations(client, world, monkeypatch):
+    """같은 제출물을 보는 중에 시계가 뒤로 갔다. 상태가 바뀐 것을 그 주기에 받는다."""
+    issue = card(client)
+    set_clock(monkeypatch, 3600)
+    world.cycle(RUN)
+    set_clock(monkeypatch, 0)
+    world.age(10)
+    world.cycle(OK)
+    assert record(client, issue) == ("passed", 0)
+    world.age(6)
+    world.cycle()
+    assert world.alerts(issue) == [NOT_ISSUED]
+
+
+def test_restarted_probe_learns_the_order_from_the_server(client, world, monkeypatch):
+    issue = card(client)
+    set_clock(monkeypatch, 3600)
+    world.cycle(RUN)
+    set_clock(monkeypatch, 0)
+    core._last_at = 0.0
+    world.cycle(OK)
+    world.cycle(OK)
+    assert record(client, issue) == ("passed", 0)
+
+
+def test_order_grows_even_when_the_answer_is_lost(client, world, sent, monkeypatch):
+    """서버는 받았지만 probe가 응답을 못 받았다. 시계가 뒤로 가도 다음 관측은 더 크다."""
+    issue = card(client)
+    set_clock(monkeypatch, 3600)
+    capture = core.api
+
+    def lost(url, path, *a):
+        out = capture(url, path, *a)
+        if path == "/stalls/sweep":
+            raise TimeoutError
+        return out
+    monkeypatch.setattr(core, "api", lost)
+    world.cycle(RUN)
+    monkeypatch.setattr(core, "api", capture)
+    set_clock(monkeypatch, 0)
+    world.cycle(OK)
+    assert sent[1]["at"] > sent[0]["at"] and record(client, issue) == ("passed", 0)
+
+
+def test_late_observation_is_ignored_after_a_fast_clock_and_a_return(client, world, sent, monkeypatch):
+    """A(시계가 빠름) → B(정상 시계) → 다시 A. A의 옛 관측은 버리고 새 관측은 받는다."""
+    issue = card(client)
+    owner = world.get(issue)["assignee"]
+    set_clock(monkeypatch, 3600)
+    world.cycle(OK)
+    set_clock(monkeypatch, 0)
+    client.patch(f"/issues/{issue['id']}", json={"assignee": "other"})
+    core._last_at = 0.0                         # 그사이 probe가 다시 시작해 정상 시계로 보낸다
+    world.cycle(RUN)
+    client.patch(f"/issues/{issue['id']}", json={"assignee": owner})
+    assert sent[0]["ci"][issue["id"]]["subject"] == world.get(issue)["review_subject"]
+    world.age(6)
+    rows = ci_rows(client)
+    client.post("/stalls/sweep", json=sent[0])
+    assert ci_rows(client) == rows and world.alerts(issue) == []
+    world.cycle(RUN)
+    assert record(client, issue) == ("pending", 0) and ci_rows(client)[0][1] == sent[0]["ci"][issue["id"]]["subject"]
+
+
+def test_infinite_order_does_not_block_later_observations(client, world):
+    issue = card(client)
+    body = '{"at": 1e999, "ci": {"%s": {"subject": "%s", "state": "pending"}}}' % (issue["id"], issue["review_subject"])
+    r = client.post("/stalls/sweep", content=body, headers={"content-type": "application/json"})
+    assert r.status_code == 200 and r.json()["at"] is None and record(client, issue) == ("pending", 0)
+    world.cycle(OK)
+    assert record(client, issue) == ("passed", 0)
+
+
 def test_observation_of_an_unknown_card_is_not_stored(client, world):
     body = {"ci": {"NOPE": {"subject": "TT#NOPE@a1/0", "state": "pending"}}}
     assert client.post("/stalls/sweep", json=body).status_code == 200 and ci_rows(client) == []
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_replaying_any_earlier_observation_changes_nothing(client, world, sent, seed):
-    """관측, 시간, 재제출, 담당자 변경을 무작위로 섞고, 그때까지 보낸 본문 아무것이나 다시 보낸다."""
+def test_replaying_any_earlier_observation_changes_nothing(client, world, sent, monkeypatch, seed):
+    """관측, 시간, 재제출, 담당자 변경, 시계 이동, probe 재시작, 시각 없는 중복 관측을 무작위로 섞고,
+    그때까지 보낸 본문 아무것이나 다시 보낸다."""
     rng = random.Random(seed)
     issue = card(client)
     for _ in range(25):
-        step = rng.choice(["cycle"] * 4 + ["resubmit", "assignee"])
+        step = rng.choice(["cycle"] * 4 + ["resubmit", "assignee", "clock", "restart", "untimed"])
         if step == "cycle":
             world.cycle(rng.choice([RUN, RUN, OK, None, ["CANCELLED"]]))
         elif step == "resubmit":
             resubmit(client, world.get(issue), commands=f"v{rng.random()}")
-        else:
+        elif step == "clock":
+            set_clock(monkeypatch, rng.choice([-3600, 0, 3600]))
+        elif step == "restart":
+            core._last_at = 0.0
+        elif step == "untimed" and sent:
+            untimed(client, issue)
+        elif step == "assignee":
             client.patch(f"/issues/{issue['id']}", json={"assignee": rng.choice(["worker", "other"])})
         world.age(rng.choice([0, 1, 4, 12]))
         if not sent:
