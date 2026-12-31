@@ -9,7 +9,9 @@ import failure_rules
 import probe.core as core
 from probe import tt_lifecycle
 from conftest import mk
+from delivery import requirement
 from test_pr_delivery import HEAD, SPEC, observation, resubmit
+from test_srjy import pr_join
 from test_tt_lifecycle import approve, snap, submitted
 
 OLD_PR = {**SPEC, "number": 99}
@@ -161,6 +163,74 @@ def test_same_family_approval_of_sibling_does_not_count(client, world, monkeypat
     assert "같은 계열" in held(world, ok, own)
 
 
+def cycle(world, monkeypatch, *cards, branch="feature-x"):
+    """run_once와 같은 순서(자동 연결·patch-id 준비 → 계획 → 실행)로 카드들을 한 주기 돌린다."""
+    monkeypatch.setattr(core, "patch_ids_for",
+                        lambda repo, base, shas: {(repo, s): "e" * 40 for s in shas})
+    cards = [world.get(c) for c in cards]
+    ctx = {**snap(cards[0], [pr_join(cards[0], title=world.title, branch=branch, base="main")]),
+           "issues": cards}
+    core._prepare_delivery_context(ctx, requirement, core.gh_json)
+    for act in core.decide(ctx):
+        core.execute("http://tt", act)
+
+
+@pytest.mark.parametrize("verdict", ["approve", "request-changes"])
+def test_archived_sibling_in_review_blocks_merge(client, world, verdict):
+    """보관은 완료가 아니다 — 목록 기본값(archived=no)에 가려도 찾는다."""
+    ok, hidden = card(client, "approve"), card(client, verdict)
+    client.patch(f"/issues/{hidden['id']}", json={"archived": True})
+    world.titled(ok)
+    assert "보관" in held(world, ok, hidden)
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_rebased_head_is_not_reused_in_a_bundle(client, world, monkeypatch, order):
+    """patch-id가 같아도 묶음에서는 모든 카드가 현재 head로 승인돼야 한다(실행 순서 무관)."""
+    cards = [card(client, "approve"), card(client, "approve", OLD_HEAD)]
+    world.titled(*cards)
+    cycle(world, monkeypatch, *(cards[i] for i in order))
+    assert not world.merges
+    for c in cards:
+        assert world.get(c)["state"] == "review"
+        assert cards[1]["id"] in world.holds(c)[0] and "cccccccc" in world.holds(c)[0]
+
+
+@pytest.mark.parametrize("other", [None, "done"])
+def test_rebased_single_card_still_merges(client, world, monkeypatch, other):
+    """기다릴 카드가 없으면 기존 patch-id 재사용을 유지한다."""
+    ok = card(client, "approve", OLD_HEAD)
+    finished = mk(client, title="취소한 카드")
+    client.patch(f"/issues/{finished['id']}", json={"state": "cancelled"})
+    world.titled(*([ok, finished] if other else [ok]))
+    cycle(world, monkeypatch, ok)
+    assert world.get(ok)["state"] == "done" and len(world.merges) == 1
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("in_title", [True, False])
+def test_auto_linked_sibling_uses_the_same_rule_in_any_order(
+        client, world, monkeypatch, order, in_title):
+    """보고에 delivery가 없어 자동 연결된 카드도 자기 차례와 같은 기준으로 본다."""
+    explicit, linked = card(client, "approve"), approve(client, submitted(client))
+    world.titled(*([linked, explicit] if in_title else [explicit]))
+    cycle(world, monkeypatch, *([explicit, linked][i] for i in order),
+          branch="feature-x" if in_title else f"tt/{linked['id']}-x")
+    assert len(world.merges) == 1
+    for c in (explicit, linked):
+        assert world.get(c)["state"] == "done" and not world.holds(c)
+
+
+@pytest.mark.parametrize("in_title", [True, False])
+def test_auto_linked_sibling_without_approval_blocks_merge(client, world, monkeypatch, in_title):
+    explicit, linked = card(client, "approve"), submitted(client)
+    world.titled(*([linked, explicit] if in_title else [explicit]))
+    cycle(world, monkeypatch, explicit, linked,
+          branch="feature-x" if in_title else f"tt/{linked['id']}-x")
+    assert not world.merges
+    assert linked["id"] in world.holds(explicit)[0] and "판정 전" in world.holds(explicit)[0]
+
+
 # --- 기준 5: 모두 승인되면 한 번만 병합하고 카드마다 완료 ---
 
 @pytest.mark.parametrize("first", [0, 1])
@@ -217,6 +287,43 @@ def test_lookup_failure_never_merges_and_is_retried(client, world, what, code):
     world.fail.clear()
     assert world.turn(ok)["state"] == "done"
     assert len(world.merges) == 1
+
+
+@pytest.mark.parametrize("in_title", [True, False])
+def test_404_for_a_listed_card_is_a_lookup_failure(client, world, in_title):
+    """목록에 있는 카드의 404는 없는 카드가 아니라 조회 실패다. 제목에 함께 있어도 같다."""
+    ok, other = card(client, "approve"), card(client, "request-changes")
+    world.titled(*([ok, other] if in_title else [ok]))
+    world.fail[f"/issues/{other['id']}"] = 404
+    assert world.turn(ok)["state"] == "review"
+    assert not world.merges and not world.holds(ok)
+
+
+@pytest.mark.parametrize("broken", [None, {}, {"detail": "x"}])
+def test_malformed_review_list_never_merges(client, world, monkeypatch, broken):
+    ok = card(client, "approve")
+    world.titled(ok)
+    api = world.api
+    monkeypatch.setattr(core, "api", lambda url, path, *a: broken
+                        if path.startswith("/issues?") else api(url, path, *a))
+    assert world.turn(ok)["state"] == "review" and not world.merges
+
+
+@pytest.mark.parametrize("broken", ["missing", None])
+def test_response_without_title_never_merges(client, world, monkeypatch, broken):
+    ok, todo = card(client, "approve"), mk(client, title="시작 전")
+    world.titled(ok, todo)
+
+    def gh(*args):
+        info = world.gh(*args)
+        if isinstance(info, dict):
+            info.pop("title")
+            if broken is None:
+                info["title"] = None
+        return info
+
+    monkeypatch.setattr(core, "gh_json", gh)
+    assert world.turn(ok)["state"] == "review" and not world.merges
 
 
 def test_unknown_title_id_is_ignored(client, world):

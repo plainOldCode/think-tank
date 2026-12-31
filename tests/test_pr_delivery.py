@@ -23,7 +23,7 @@ def resubmit(client, issue, delivery=None, commands=None):
 
 
 def observation(state="OPEN", **overrides):
-    return {**SPEC, "state": state, "isDraft": False, "checks": [{"state": "SUCCESS"}],
+    return {**SPEC, "title": "PR", "state": state, "isDraft": False, "checks": [{"state": "SUCCESS"}],
             "merge_commit": "b" * 40 if state == "MERGED" else None,
             "merged_at": "2026-10-13T04:00:00Z" if state == "MERGED" else None, **overrides}
 
@@ -116,7 +116,7 @@ def test_merge_is_head_guarded_and_receipt_is_persisted(client, monkeypatch):
     def query(*args):
         if args[:2] == ("pr", "checks"):
             return [{"state": "SUCCESS"}]
-        return {"state": "MERGED" if merged else "OPEN", "headRefOid": HEAD,
+        return {"title": "PR", "state": "MERGED" if merged else "OPEN", "headRefOid": HEAD,
                 "baseRefName": "main", "isDraft": False,
                 "mergeCommit": {"oid": "b" * 40} if merged else None,
                 "mergedAt": "2026-10-13T04:00:00Z" if merged else None}
@@ -203,7 +203,8 @@ def test_merge_error_or_unconfirmed_result_keeps_review(client, monkeypatch, fai
     def query(*args):
         if args[1] == "checks":
             return [{"state": "SUCCESS"}]
-        return {"state": "OPEN", "headRefOid": "c" * 40 if attempted and failure == "head-change" else HEAD,
+        return {"title": "PR", "state": "OPEN",
+                "headRefOid": "c" * 40 if attempted and failure == "head-change" else HEAD,
                 "baseRefName": "main", "isDraft": False, "mergeCommit": None, "mergedAt": None}
 
     def merge(*args):
@@ -258,7 +259,7 @@ def test_rejection_arriving_during_merge_prevents_done(client, monkeypatch):
     def query(*args):
         if args[1] == "checks":
             return [{"state": "SUCCESS"}]
-        return {"state": "MERGED" if merged else "OPEN", "headRefOid": HEAD,
+        return {"title": "PR", "state": "MERGED" if merged else "OPEN", "headRefOid": HEAD,
                 "baseRefName": "main", "isDraft": False,
                 "mergedAt": "2026-10-13T04:00:00Z" if merged else None,
                 "mergeCommit": {"oid": "b" * 40} if merged else None}

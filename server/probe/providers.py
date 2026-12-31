@@ -116,7 +116,7 @@ def inspect_delivery(spec, query):
             else:  # 이전 gh/mock 응답엔 rollup이 없다 — 기존 계약 유지(unknown)
                 checks = None
         return {**spec, "state": "MERGED" if info.get("mergedAt") else info.get("state", "UNKNOWN"),
-                "title": info.get("title") or "",
+                "title": info.get("title"),
                 "head_sha": info.get("headRefOid"), "base": info.get("baseRefName"),
                 "isDraft": info.get("isDraft", True), "checks": checks,
                 "merge_commit": (info.get("mergeCommit") or {}).get("oid"),
