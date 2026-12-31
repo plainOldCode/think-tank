@@ -1082,6 +1082,24 @@ def test_undecided_card_keeps_its_open_stall_and_others_are_judged(client, world
     assert world.stalls(issue)[0]["resolved_at"] and world.alerts(issue) == [NOT_ISSUED]
 
 
+def test_undecided_card_is_still_judged_by_other_rules(client, world, sent):
+    """CI를 모르는 카드도 CI와 상관없는 정체는 그 자리에서 판정한다."""
+    issue = card(client)
+    world.cycle(RUN)
+
+    def change():
+        con = sqlite3.connect(client.app.state.db_path)
+        con.execute("UPDATE issues SET execution_attempt=2, assignee='other' WHERE id=?", (issue["id"],))
+        con.execute("INSERT INTO dispatches (issue_id, agent, author, message, status, run_state, ts, attempt) "
+                    "VALUES (?,'old-runner','board','작업','ok','running','2026-12-02T10:00:00+0900',1)",
+                    (issue["id"],))
+        con.commit()
+        con.close()
+    sent.before = change
+    world.cycle()
+    assert "stale-dispatch" in world.alerts(issue) and NOT_ISSUED not in world.alerts(issue)
+
+
 def test_observation_of_an_unknown_card_is_not_stored(client, world):
     body = {"ci": {"NOPE": {"subject": "TT#NOPE@a1/0", "state": "pending"}}}
     assert client.post("/stalls/sweep", json=body).status_code == 200 and ci_rows(client) == []
