@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 
 import config
 import db as dbmod
+from delivery import ci_fail_noted
 from review_subject import principal, subject, verdict
 from verdicts import first_line_verdict, is_machine_author
 
@@ -53,6 +54,15 @@ CREATE TABLE IF NOT EXISTS stalls (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS stalls_open_key ON stalls(key) WHERE resolved_at IS NULL;
 CREATE INDEX IF NOT EXISTS stalls_issue ON stalls(issue_id);
+-- AHN9: probe가 본 현재 제출물의 CI 상태. since는 그 상태가 시작된 때. 조회 실패는 상태를
+-- 바꾸지 않고 unknown_since에만 남긴다. state ''는 아직 한 번도 읽지 못한 것.
+CREATE TABLE IF NOT EXISTS ci_states (
+  issue_id TEXT PRIMARY KEY,
+  subject TEXT NOT NULL,
+  state TEXT NOT NULL,
+  since TEXT NOT NULL,
+  unknown_since TEXT
+);
 """
 
 
@@ -231,23 +241,95 @@ def rule_reviewer_cleared(issue, ctx):
                     [_claim_cmd(issue["id"], who)])]
 
 
-def rule_review_not_issued(issue, ctx):
-    """제출 후 유예 안에 리뷰 발령(요청 마커)도 판정도 없음."""
+def record_ci(c, observed, now=None):
+    """AHN9 — probe가 이번 주기에 본 CI 상태를 기록한다. 같은 상태가 이어지면 시작 시각을 지킨다.
+
+    제출물(subject)이 바뀌면 새로 시작한다. 조회 실패(unknown)는 앞의 상태를 지우지 않는다 —
+    도는 중에 한 번 실패했다고 오래 걸리는 CI를 세는 시계가 되돌아가면 안 된다."""
+    ts = fmt_ts(now or datetime.now(timezone.utc))
+    for iid, o in observed.items():
+        row = c.execute("SELECT * FROM ci_states WHERE issue_id=?", (iid,)).fetchone()
+        row = dict(row) if row and row["subject"] == o["subject"] else {
+            "state": "", "since": ts, "unknown_since": None}
+        if o["state"] == "unknown":
+            row["unknown_since"] = row["unknown_since"] or ts
+        else:
+            row["unknown_since"] = None
+            if row["state"] != o["state"]:
+                row["state"], row["since"] = o["state"], ts
+        c.execute("INSERT OR REPLACE INTO ci_states (issue_id, subject, state, since, unknown_since) "
+                  "VALUES (?,?,?,?,?)",
+                  (iid, o["subject"], row["state"], row["since"], row["unknown_since"]))
+
+
+def _review_missing(issue, ctx):
+    """현재 제출물에 리뷰 발령도 판정도 없다."""
     if issue["state"] != "review" or not ctx["eligible"](issue):
-        return []
+        return False
     token = subject(issue)
     if not token or verdict(issue) or _verdict_comments(issue, token):
-        return []
+        return False
     if any(t == token for t, _, _ in _review_markers(issue)):
-        return []
+        return False
     # 8DEP: 같은 회차 재제출은 reviewer를 유지하므로 reviewer만으로는 '발령됨'이 아니다 —
     # 현재 제출물 마커(claim-review가 남김) 또는 그 리뷰어의 유효 lease가 있어야 한다.
     rv = issue.get("reviewer")
     exp = parse_ts(issue.get("lease_expires"))
     if rv and issue.get("lease_by") == rv and exp and exp > ctx["now"]:
+        return False
+    # 원인이 더 구체적인 reviewer-unreachable이 맡는다(같은 정체 중복 알림 방지)
+    return not rule_reviewer_unreachable(issue, ctx)
+
+
+def _ci_record(issue, ctx):
+    """현재 제출물의 CI 기록. 앞 제출물의 기록은 쓰지 않는다."""
+    row = ctx["ci"].get(issue["id"])
+    return row if row and row["subject"] == subject(issue) else None
+
+
+def _ci_wait(issue, ctx):
+    """review-not-issued를 언제부터 셀지 — (시작 시각, 진단에 붙일 CI 설명). 알리지 않을 때는 None."""
+    submitted, ci = _last_submit_ts(issue), _ci_record(issue, ctx)
+    state, gap = (ci["state"], ci["unknown_since"]) if ci else ("other", None)
+    if gap:
+        why = f" CI 조회 실패가 {gap}부터 이어지고 있다."
+        if state in ("", "other"):
+            return submitted, why
+        # CI가 끝났거나 실패가 알려지지 않은 채였으면 그때부터, 아니면 조회가 안 된 때부터
+        ended = state in ("passed", "skipped") or (state == "failed" and not ci_fail_noted(issue))
+        return (ci["since"] if ended else gap), why
+    if state == "pending":
+        return None  # 정상 대기. 오래 걸리면 ci-running-long이 알린다
+    if state == "failed":
+        if ci_fail_noted(issue):
+            return None  # 담당자에게 이미 나갔다
+        return ci["since"], f" CI 실패({ci['since']}부터)인데 [CI:fail] 알림이 나가지 않았다."
+    if state in ("passed", "skipped"):
+        done = "통과했다" if state == "passed" else "끝났지만 건너뛴 체크가 있어 보류됐다"
+        return ci["since"], f" CI는 {ci['since']}에 {done}."
+    return submitted, ""
+
+
+def rule_ci_running_long(issue, ctx):
+    """AHN9 — 리뷰를 기다리는 제출물의 CI가 계속 '진행 중'. probe가 멈춰 기록이 남은 경우도 잡는다."""
+    ci = _ci_record(issue, ctx)
+    if not ci or ci["state"] != "pending" or not _review_missing(issue, ctx):
         return []
-    if rule_reviewer_unreachable(issue, ctx):
-        return []  # 원인이 더 구체적인 reviewer-unreachable이 맡는다(같은 정체 중복 알림 방지)
+    spec = (issue.get("completion_report") or {}).get("delivery") or {}
+    return [Finding("ci-running-long", issue["id"], ci["subject"][-12:], ci["since"],
+                    f"CI가 {ci['since']}부터 계속 진행 중으로 기록돼 있어 리뷰가 나가지 않는다. "
+                    "CI가 밀렸거나 멈췄는지, probe가 멈춰 기록만 남았는지 확인한다.",
+                    [f"gh pr checks {spec['number']} --repo {spec['repo']}"
+                     if spec.get("mode") == "pr" else f"tt show {issue['id']}"])]
+
+
+def rule_review_not_issued(issue, ctx):
+    """제출 후 유예 안에 리뷰 발령(요청 마커)도 판정도 없음. CI를 기다린 시간은 세지 않는다(AHN9)."""
+    wait = _ci_wait(issue, ctx)
+    if not wait or not _review_missing(issue, ctx):
+        return []
+    onset, ci_note = wait
+    token = subject(issue)
     occ = _occupying(issue)
     if occ:
         busy = ", ".join(f"#{d['id']} {d['agent']} {d['run_state']} a{d.get('attempt')}"
@@ -265,11 +347,11 @@ def rule_review_not_issued(issue, ctx):
         cmds = ([_claim_cmd(issue["id"], cands[0]),
                  f'tt dispatch {issue["id"]} -A {cands[0]} "{REVIEW_PREFIX} 리뷰 요청 {token}"']
                 if cands else [f"tt agents"])
+    diag += ci_note
     note = _probe_note_since(issue, _last_submit_ts(issue))
     if note:
         diag += f" probe 최근 기록: {note}"
-    return [Finding("review-not-issued", issue["id"], token[-12:], _last_submit_ts(issue),
-                    diag, cmds)]
+    return [Finding("review-not-issued", issue["id"], token[-12:], onset, diag, cmds)]
 
 
 def rule_reviewer_unreachable(issue, ctx):
@@ -457,6 +539,9 @@ RULES = [
           "reviewer가 비어 직전 리뷰어 판정이 무시됨(8DEP 이후 같은 회차 재제출은 유지)", rule_reviewer_cleared),
     _rule("review-not-issued", "high", 5,
           "제출 후 리뷰 발령 없음", rule_review_not_issued),
+    # AHN9: 유예가 곧 상한이다. 2026-12-31 실측에서 끝까지 돈 PR CI는 가장 긴 것이 22.6분.
+    _rule("ci-running-long", "medium", 30,
+          "CI가 오래 걸려 리뷰가 나가지 않음", rule_ci_running_long),
     _rule("reviewer-unreachable", "high", 0,
           "리뷰어 hook 연속 전달 실패", rule_reviewer_unreachable),
     _rule("submission-not-reviewable", "medium", 15,
@@ -579,7 +664,8 @@ def evaluate(c, now=None):
     now = now or datetime.now(timezone.utc)
     issues, children, agents = _load(c)
     ctx = {"now": now, "children": children, "fallback": _fallback_factory(c, agents),
-           "eligible": _eligible}
+           "eligible": _eligible,
+           "ci": {r["issue_id"]: dict(r) for r in c.execute("SELECT * FROM ci_states")}}
     found = []
     for issue in issues:
         for rule in RULES:

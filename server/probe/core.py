@@ -508,6 +508,26 @@ def _prepare_delivery_context(snap: dict, _req, gh_json) -> dict:
     return snap
 
 
+def ci_observations(snap: dict, _req) -> dict:
+    """AHN9 — 이번 사이클에 본 CI 상태 {카드: {subject, state}}. 정체 판정(stalls)이 쓴다.
+
+    보류 코멘트는 같은 이유를 다시 쓰지 않아 현재 상태를 말해 주지 못하므로 사이클마다 보낸다.
+    review 카드를 모두 보낸다 — 더는 PR이 없으면 그 사실도 앞의 기록을 바꿔야 한다."""
+    from delivery import ci_state
+    from review_subject import subject
+    out = {}
+    for i in snap.get("issues") or []:
+        if i.get("state") != "review" or not subject(i):
+            continue
+        target = _req(i)
+        found = (snap.get("discovered_delivery") or {}).get(i["id"])
+        if found and not (i.get("completion_report") or {}).get("delivery"):
+            target = found
+        out[i["id"]] = {"subject": subject(i), "state": ci_state(
+            target, (snap.get("delivery_context") or {}).get(i["id"]), snap.get("patch_ids"))}
+    return out
+
+
 def run_once(url):
     """1회 스캔→판정→집행 — 서버 내장 스레드 전용(U6로 standalone 퇴역)."""
     snap = snapshot(url)
@@ -534,7 +554,7 @@ def run_once(url):
     for a in acts:
         print(time.strftime("%F %T"), a, flush=True)
         execute(url, a)
-    sweep_stalls(url)
+    sweep_stalls(url, ci_observations(snap, _req))
     redeliver_deferred(url)
     # 내장화 관측점: 서버 로그에서 사이클 생존을 확인 가능하게(빈 라운드도 1행)
     skips = snap.get("probe_skips") or {}
@@ -561,11 +581,11 @@ def redeliver_deferred(url):
     return out
 
 
-def sweep_stalls(url):
+def sweep_stalls(url, ci=None):
     """DKSH — 주기마다 정체 판정. 이번 사이클 집행 뒤에 돌려 probe가 방금 처리한 건은
     정체로 잡지 않는다. 실패해도 probe 사이클은 계속한다(관측 보조 경로)."""
     try:
-        out = api(url, "/stalls/sweep", "POST", {}) or {}
+        out = api(url, "/stalls/sweep", "POST", {"ci": ci or {}}) or {}
     except Exception as e:
         print(time.strftime("%F %T"), f"[probe] stall sweep 실패: {str(e)[:120]}", flush=True)
         return None

@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from review_subject import subject
+
 
 REPORT_MODES = frozenset({"report", "local"})
 
@@ -57,6 +59,48 @@ def requirement(issue, linked=False):
     return {"mode": "local"}
 
 
+# AHN9 — GitHub 체크 상태의 뜻. 표에 없는 값은 '진행 중'으로 짐작하지 않고 조회 실패로 본다.
+_CHECK_RUNNING = frozenset({"PENDING", "IN_PROGRESS", "QUEUED", "WAITING", "REQUESTED", "EXPECTED"})
+_CHECK_FAILED = frozenset({"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED",
+                           "STARTUP_FAILURE", "STALE"})
+_CHECK_SKIPPED = frozenset({"SKIPPED", "SKIPPING", "NEUTRAL"})
+# 통과가 아닌 CI 상태 → 보류 이유. 넷 다 리뷰와 병합을 보류한다.
+CI_HOLDS = {"pending": "CI 진행 중 — 완료 보류", "failed": "CI 실패 — 완료 보류",
+            "unknown": "CI 조회 실패 — 완료 보류", "skipped": "CI 건너뜀 — 완료 보류"}
+
+
+def _checks_state(checks):
+    """체크 목록 → passed 또는 CI_HOLDS의 키. 모두 SUCCESS(0개 포함)일 때만 passed."""
+    if checks is None:
+        return "unknown"
+    states = {c.get("state") for c in checks} - {"SUCCESS"}
+    if not states:
+        return "passed"
+    if states & _CHECK_FAILED:
+        return "failed"
+    if states & _CHECK_RUNNING:
+        return "pending"
+    return "skipped" if states <= _CHECK_SKIPPED else "unknown"
+
+
+def ci_state(spec, observed, patch_ids=None):
+    """정체 판정에 넘길 CI 상태. CI가 아닌 이유로 보류됐거나 PR이 없으면 'other'."""
+    if spec.get("mode") != "pr":
+        return "other"
+    if not observed or observed.get("state") == "UNKNOWN":
+        return "unknown"
+    reason = readiness(spec, observed, patch_ids)
+    return "passed" if reason is None else next(
+        (state for state, hold in CI_HOLDS.items() if hold == reason), "other")
+
+
+def ci_fail_noted(issue):
+    """현재 제출물의 CI 실패가 담당자에게 [CI:fail]로 실제로 나갔는지."""
+    return any(c.get("author") == "probe" and (c.get("body") or "").startswith("[CI:fail]")
+               and f"[tt-ci-fix {subject(issue)}]" in c["body"]
+               for c in issue.get("comments") or [])
+
+
 def readiness(spec, observed, patch_ids=None):
     """None = a matching open/merged target is ready for review/delivery.
 
@@ -85,9 +129,9 @@ def readiness(spec, observed, patch_ids=None):
         return "PR 미병합 폐기 — 반영 경로 확인 필요"
     if observed.get("isDraft"):
         return "draft PR — 반영 준비 대기"
-    checks = observed.get("checks")
-    if checks is None or any(c.get("state") != "SUCCESS" for c in checks):
-        return "CI 미통과/관측 불가 — 완료 보류"
+    ci = _checks_state(observed.get("checks"))
+    if ci != "passed":
+        return CI_HOLDS[ci]
     if observed["state"] == "MERGED":
         try:
             MergeReceipt.model_validate({k: observed.get(k) for k in
