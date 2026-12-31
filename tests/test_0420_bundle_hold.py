@@ -3,6 +3,7 @@
 시험의 카드·PR 모양은 HiCARES 실측(#762·#763·#772·#783)을 따른다."""
 import copy
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import patch
 import random
 import urllib.error
@@ -372,18 +373,24 @@ def test_unknown_title_id_is_ignored(client, world):
     assert "/issues/MZZZZZZZ-ZZZZ" in world.gets  # 실제로 조회해 404를 받았다
 
 
-def test_review_list_is_read_to_the_last_page(client, world, monkeypatch):
-    """서버의 쪽 크기가 작아도 뒤쪽 카드를 놓치지 않는다."""
+@pytest.mark.parametrize("size", [1, 2, 3])
+def test_review_list_is_read_to_the_last_page(client, world, monkeypatch, size):
+    """서버의 쪽 크기가 작아도 뒤쪽 카드를 놓치지 않는다. 한 장씩만 오면 병합하지 않는다."""
     hidden, ok = card(client), card(client, "approve")
+    for _ in range(3):
+        card(client, None, OLD_PR)
     world.titled(ok)
     api = world.api
 
     def paged(url, path, method="GET", body=None):
         out = api(url, path, method, body)
-        return out[:1] if method == "GET" and path.startswith("/issues?") else out
+        return out[:size] if method == "GET" and path.startswith("/issues?") else out
 
     monkeypatch.setattr(core, "api", paged)
-    held(world, ok, hidden)
+    if size == 1:
+        assert world.turn(ok)["state"] == "review" and not world.merges
+    else:
+        held(world, ok, hidden)
 
 
 @pytest.mark.parametrize("state", ["review-other-pr", "todo"])
@@ -527,6 +534,106 @@ def test_change_during_the_check_is_never_missed(client, world, monkeypatch, who
     assert last >= len(paths) - 3  # 병합 직전에 다시 읽는다
     for at in range(last + 1):
         assert attempt(at)[2] == 0, f"{at}번째 조회 전 {who} {change}: 병합됨"
+
+
+def test_card_submitted_during_the_check_is_never_missed(client, world, monkeypatch):
+    """제목에 없는 카드가 확인하는 사이 이 PR로 제출돼도, 마지막 목록 조회 전이면 막는다."""
+    api = world.api
+    monkeypatch.setattr(core, "gh_exec", lambda *a: world.merges.append(a))
+
+    def attempt(at=None, siblings=1):
+        cards = [card(client, "approve") for _ in range(1 + siblings)]
+        world.titled(*cards)
+        act = next(a for a in core.decide({**snap(world.get(cards[0])), "delivery_context": {
+            cards[0]["id"]: observation()}}) if a["action"] == "tt-deliver")
+        paths, before = [], len(world.merges)
+
+        def changing(url, path, method="GET", body=None):
+            if method == "GET":
+                if len(paths) == at:
+                    cards.append(card(client, "request-changes"))
+                paths.append(path)
+            return api(url, path, method, body)
+
+        monkeypatch.setattr(core, "api", changing)
+        core.execute("http://tt", act)
+        for c in cards:
+            client.patch(f"/issues/{c['id']}", json={"state": "cancelled"})
+        return paths, len(world.merges) - before
+
+    for siblings in (0, 1):  # 카드가 하나뿐이던 PR도 그 사이 묶음이 될 수 있다
+        paths, merged = attempt(siblings=siblings)
+        assert merged == 1
+        last = max(i for i, p in enumerate(paths) if "state=review" in p)
+        assert last >= len(paths) - 3 - siblings
+        for at in range(last):
+            assert attempt(at, siblings)[1] == 0, f"{at}번째 조회 전 제출: 병합됨"
+
+
+def small_pages(world, size, before_page=lambda path: None):
+    """실제 /issues를 작은 쪽으로 나눠 읽게 한다. 쪽마다 읽기 직전에 before_page를 부른다."""
+    def api(url, path, method="GET", body=None):
+        if path.startswith("/issues?"):
+            before_page(path)
+            path = path.replace("limit=1000", f"limit={size}")
+        return world.api(url, path, method, body)
+    return api
+
+
+@pytest.mark.parametrize("same_second", [False, True])
+def test_shrinking_review_list_never_hides_a_card(client, world, monkeypatch, same_second):
+    """앞쪽 카드가 review를 나가 쪽 경계가 당겨져도 반려 카드를 건너뛰지 않는다."""
+    bad, ok = card(client, "request-changes"), card(client, "approve")
+    others = [card(client, None, OLD_PR) for _ in range(4)]
+    world.titled(ok)
+    with db.connect(client.app.state.db_path) as con:  # 목록 순서: others, bad, ok
+        for i, c in enumerate([ok, bad, *others]):
+            con.execute("UPDATE issues SET created_at=? WHERE id=?",
+                        (f"2026-12-01T00:00:0{0 if same_second else i}+0900", c["id"]))
+    listed = [c["id"] for c in client.get("/issues?state=review&limit=1000").json()]
+    left = iter([c for c in listed if c in {o["id"] for o in others}])
+
+    def leave(path):
+        if "state=review" in path and "offset=0" not in path and (gone := next(left, None)):
+            client.patch(f"/issues/{gone}", json={"state": "cancelled"})
+
+    for size in (2, 3, 4):
+        monkeypatch.setattr(core, "api", small_pages(world, size, leave))
+        world.turn(ok)
+        assert not world.merges
+    # 목록이 가만히 있는 다음 주기에는 기다리는 카드를 적고, 승인되면 한 번 병합한다
+    monkeypatch.setattr(core, "api", small_pages(world, 2))
+    assert world.turn(ok)["state"] == "review" and bad["id"] in world.holds(ok)[-1]
+    approve(client, bad)
+    assert world.turn(ok)["state"] == "done" and len(world.merges) == 1
+
+
+def test_list_is_complete_or_refused_under_any_change():
+    """쪽 사이에 카드가 아무렇게나 드나들어도, 내내 있던 카드는 빠지지 않거나 읽기를 거부한다."""
+    rng = random.Random(420)
+    refused = complete = 0
+    for _ in range(4000):
+        rows = set(rng.sample(range(40), rng.randrange(1, 25)))
+        size, busy, always = rng.randrange(1, 8), rng.choice([0, 0.3, 0.8]), set(rows)
+
+        def api(url, path):
+            for _ in range(3):
+                if rng.random() < busy:
+                    rows.symmetric_difference_update({rng.randrange(40)})
+                    always.intersection_update(rows)
+            at = int(path.rsplit("=", 1)[1])
+            return [{"id": r, "review_subject": f"s{r}"}
+                    for r in sorted(rows, reverse=True)[at:at + size]]
+
+        try:
+            got = tt_lifecycle._card_rows(SimpleNamespace(api=api), "http://tt")
+        except ValueError:
+            assert busy or size == 1, "바뀌지 않은 목록을 거부함"
+            refused += 1
+        else:
+            assert always <= got.keys()
+            complete += 1
+    assert refused > 1000 and complete > 1000  # 두 경우를 모두 충분히 지나갔다
 
 
 @pytest.mark.parametrize("when", ["2026-12-31", "2027-12-31", "2031-01-01", "2040-01-01"])

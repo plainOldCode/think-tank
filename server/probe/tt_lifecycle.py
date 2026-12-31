@@ -389,16 +389,27 @@ def _bundle_status(core, issue, target, observed):
 
 
 def _card_rows(core, url, query=""):
-    """카드 ID → review_subject. 보관된 카드도 완료가 아니므로 포함한다(목록 기본값은 제외)."""
-    out, offset = {}, 0
+    """카드 ID → review_subject. 보관된 카드도 완료가 아니므로 포함한다(목록 기본값은 제외).
+
+    쪽을 넘기는 사이 앞쪽 카드가 목록에서 빠지면 뒤쪽 카드가 이미 읽은 자리로 당겨져 빠진다.
+    그래서 다음 쪽을 직전 쪽의 마지막 카드부터 겹쳐 읽는다. 그 카드가 제자리에 있으면 뒤의
+    카드는 모두 같은 응답에 들어 있다. 아니면 목록이 바뀐 것이므로 이번 주기는 보류한다."""
+    out, offset, last = {}, 0, None
     while True:
         page = core.api(url, f"/issues?{query}archived=all&limit=1000&offset={offset}")
         if not isinstance(page, list):
             raise ValueError("카드 목록 응답이 불완전함 — 병합 보류")
+        if last is not None and (not page or page[0]["id"] != last):
+            raise ValueError("카드 목록이 읽는 사이 바뀜 — 병합 보류")
+        out.update((row["id"], row["review_subject"]) for row in page)
         if not page:
             return out
-        offset += len(page)
-        out.update((row["id"], row["review_subject"]) for row in page)
+        if last is not None and len(page) == 1:  # 겹친 카드 말고는 남은 것이 없다
+            if len(out) == 1 and core.api(url, f"/issues?{query}archived=all&limit=1000&offset=1"):
+                raise ValueError("카드 목록을 한 장씩만 받아 끝을 알 수 없음 — 병합 보류")
+            return out
+        offset += len(page) - 1
+        last = page[-1]["id"]
 
 
 def _checked(issue, iid):
@@ -415,8 +426,8 @@ def _checked(issue, iid):
     return issue
 
 
-def _bundle_cards(core, url, mine, target, observed):
-    """같은 PR에 묶인 다른 카드 중 done·cancelled가 아닌 것.
+def _bundle_cards(core, url, mine, target, observed, review):
+    """같은 PR에 묶인 다른 카드 중 done·cancelled가 아닌 것. review는 review 카드의 _card_rows.
 
     PR 제목의 카드 ID, 보고가 이 PR을 가리키는 review 카드, 브랜치 이름으로 이 PR에 자동
     연결되는 review 카드를 합친다(#772는 보고가, 제목에서 빠진 카드는 제목이 놓친다).
@@ -427,7 +438,6 @@ def _bundle_cards(core, url, mine, target, observed):
         raise ValueError("PR 제목이나 브랜치를 읽지 못함 — 병합 보류")
     titled = set(title_card_ids(observed["title"])) - {mine}
     branch = title_card_ids(observed["branch"])
-    review = _card_rows(core, url, "state=review&")
     cards = []
     for other in sorted((titled | review.keys()) - {mine}):
         try:
@@ -449,15 +459,18 @@ def _bundle_waiting(core, url, issue, target, observed):
     """MB4S5SAC-0420 — 묶인 카드가 있을 때 병합을 막는 [(카드, 이유)].
 
     병합을 시작하는 카드도 같은 기준이다. 묶인 카드가 없으면 기존 단일 카드 규칙을 따른다."""
-    cards = _bundle_cards(core, url, issue["id"], target, observed)
-    if not cards:
-        return []
-    _checked(issue, issue["id"])
+    review = _card_rows(core, url, "state=review&")
+    cards = _bundle_cards(core, url, issue["id"], target, observed, review)
     waiting = [(c["id"], _bundle_status(core, c, target, observed)) for c in cards]
-    waiting.append((issue["id"], _target_problem(issue, target, observed)))
+    if cards:
+        _checked(issue, issue["id"])
+        waiting.append((issue["id"], _target_problem(issue, target, observed)))
     waiting = sorted((card, why) for card, why in waiting if why)
     if not waiting:
-        # 차례로 읽는 사이 앞서 읽은 카드가 바뀔 수 있다. 병합하기 전에 한 번 더 본다.
+        # 차례로 읽는 사이 새 카드가 제출되거나 앞서 읽은 카드가 바뀔 수 있다. 병합하기 전에
+        # 한 번 더 본다. review에서 빠진 카드는 여기서 막지 않는다(묶인 카드면 아래에서 걸린다).
+        if not _card_rows(core, url, "state=review&").items() <= review.items():
+            raise ValueError("확인하는 사이 새로 제출된 카드가 있음 — 병합 보류")
         for c in cards:
             again = _checked(core.api(url, f"/issues/{c['id']}"), c["id"])
             if again["review_subject"] != c["review_subject"] or \
