@@ -29,10 +29,12 @@ ISSUE_ID_RE = config.ISSUE_ID_RE
 # 리뷰 계약 (M42KC1XR-2DD1 R2): 리뷰 dispatch·claim-review는 구현 계약 대신 이것을 전달 —
 # 판정이 목적임을 명시해 에이전트가 구현을 시도하지 않게 한다.
 REVIEW_CONTRACT = {
-    "version": "review-v3",
+    "version": "review-v4",
     "role": "reviewer",
     "purpose": "구현이 아니라 판정이 목적 — TT 제출 보고와 산출물을 독립 검증한다. 코드를 고치지 않는다.",
     "instructions": "리뷰 방식: 변경 파일 통독 + 변경 심볼 grep으로 호출자 확인(공용 모듈은 필수). "
+                    "호출자에서 멈추지 말고 API 응답, DB 열, 같은 계산을 하는 다른 언어의 코드, "
+                    "여러 단계 뒤의 화면까지 본다. "
                     "판정 기준: 계약 준수·시크릿 노출·테스트 적절성·놓친 엣지. "
                     "시험 범위(FY4K): 보고 head와 일치하는 CI 성공을 전체 회귀 증거로 인정한다 — "
                     "독립 실행은 변경 관련 시험과 경계 재현에 쓰고, 전체 시험 재실행은 그 head의 CI가 "
@@ -41,6 +43,10 @@ REVIEW_CONTRACT = {
                     "첫 줄 'review: approve' 또는 'review: request-changes', 둘째 줄은 "
                     "GET /issues/ID의 review_subject(TT#ID@aN/hash)를 그대로 쓴다. "
                     "request-changes면 셋째 줄에 '사유: <분류,...>'를 쓴다 — 분류: head(보고·PR head 불일치) conflict(base 충돌) access(위치·접근 불가) evidence(증거·실행 기록) acceptance(완료 기준) security migration contract(문서·계약) test correctness(구현 결함) style. "
+                    "지적마다 실행한 명령, 실제 출력, 있어야 할 출력을 적는다. "
+                    "확인하지 않은 것은 의견으로 나누고 그것만으로 반려하지 않는다. "
+                    "충돌, head 불일치, 접근 불가, 필수 증거 누락, 사용자 확인 기록 누락은 "
+                    "확인한 명령과 결과를 적으면 반려할 수 있다. "
                     "현재 보고와 완료 기준 및 산출물 위치를 확인하고 접근 불가·미검증을 승인하지 않는다. "
                     "delivery.mode=pr이면 보고의 전체 head_sha와 PR 최신 head가 일치해야 승인한다. "
                     "head가 달라졌으면 수정 보고 재제출을 요구한다. PR 선택 작업은 승인 후 병합 확인이 종결 조건이다. "
