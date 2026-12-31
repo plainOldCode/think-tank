@@ -1,4 +1,5 @@
 """SCKM(MB4S5TQP-SCKM) — 구현·리뷰·수정 지시문에 시험과 누락을 잡는 다섯 문장.
+FEZW(MB671RX1-FEZW) — 확인은 그대로 다 하되, 저장소에 남길 시험은 싸고 겹치지 않게 쓰는 규칙.
 
 문구를 소스에서 찾지 않고, 에이전트가 실제로 받는 계약과 발령 메시지를 검사한다."""
 import json
@@ -38,10 +39,11 @@ def _submitted(client):
         return submitted(client)
 
 
-def _rule(text, name):
-    """계약에서 '**<이름> (SCKM).**' 문단 하나."""
-    assert f"**{name} (SCKM).**" in text, f"{name} 문단이 없다"
-    return " ".join(text.split(f"**{name} (SCKM).**", 1)[1].split("\n\n", 1)[0].split())
+def _rule(text, name, card="SCKM", end="\n\n"):
+    """계약에서 '**<이름> (<카드>).**' 문단 하나."""
+    head = f"**{name} ({card}).**"
+    assert head in text, f"{name} 문단이 없다"
+    return " ".join(text.split(head, 1)[1].split(end, 1)[0].split())
 
 
 # --- 기준 1: 구현 계약 ---
@@ -59,6 +61,28 @@ def test_새로_수령한_계약은_완료_기준마다_들어가는_길을_모�
     assert re.search(r"each acceptance item.*every (way|path)", rule), rule
     for case in ("missing value", "rejection", "failure", "reopening"):
         assert case in rule, case
+    assert re.search(r"Checking a way in does not mean keeping a test for it", rule), rule
+
+
+def test_새로_수령한_계약은_남길_시험을_싸고_겹치지_않게_쓰게_한다(client):
+    text = _claimed(client)["instructions"]
+    rule = _rule(text, "Tests you keep", "FEZW", end="\n\n**")
+    missing = [name for name, pattern in {
+        "1 가장 싼 층": r"cheapest layer that fails.*unit tests.*API tests.*real browser.*browser tests",
+        "1 층마다 되풀이하지 않는다": r"not repeat the same check in another layer",
+        "2 기존 시험에 더한다": r"existing test of the same screen or rule.*add the case there",
+        "2 카드마다 파일을 만들지 않는다": r"not create a test file per card.*differ only in input.*one table",
+        "3 준비를 함께 쓴다": r"[Rr]ead-only checks share.*change data stay isolated",
+        "4 남길 것만 남긴다": r"[Cc]heck everything.*can break again and that no existing test catches.*commands and results",
+        "4 고친 결함의 회귀 시험은 남긴다": r"[Aa]lways keep the regression test for a defect you fixed",
+        "5 작게 둔다": r"a fifth of its time limit.*every combination.*why",
+        "6 보고에 적는다": r"how many tests you added or changed.*layer.*added time.*why.*new",
+        "저장소 규칙을 따른다": r"repository has its own test rules.*follow them",
+        "합칠 때 대조표": r"not ask you to delete or merge existing tests.*where each old check now lives",
+    }.items() if not re.search(pattern, rule)]
+    assert not missing, (missing, rule)
+    # 결함을 잡는 규칙은 새 규칙과 함께 그대로 전달된다
+    assert re.search(r"run it unchanged before and after your fix", _rule(text, "Reviewer reproductions", "FM5K"))
 
 
 def test_두_api_문서의_내용이_같다():
@@ -126,7 +150,7 @@ def test_구현과_수정_발령은_카드에_고정된_구현_계약을_받는�
 
 
 def test_리뷰_계약은_호출자_너머까지_보고_지적마다_근거를_적게_한다(review_contract):
-    assert review_contract["version"] == "review-v4"
+    assert review_contract["version"] == "review-v5"
     text = review_contract["instructions"]
     for place in ("API 응답", "DB 열", "다른 언어의 코드", "여러 단계 뒤의 화면"):
         assert place in text, place
@@ -141,6 +165,10 @@ def test_리뷰_계약은_확인된_필수_조건_위반을_그대로_반려하�
         assert reason in rule, reason
     assert "확인한 명령과 결과를 적으면" in rule and "반려할 수 있다" in rule
     assert "접근 불가·미검증을 승인하지 않는다" in text  # 기존 규칙 유지
+    # FEZW: 겹치거나 비싼 시험도 보되 의견으로만 남긴다
+    assert "빠진 시험과 함께, 기존 시험과 겹치거나 더 싼 층으로 옮길 수 있는 시험도 본다" in text
+    assert "겹침이나 층 선택만으로는 반려하지 않고 의견으로 남긴다" in text
+    assert "저장소가 정한 시험 상한을 이유 없이 넘었을 때만 반려한다" in text
 
 
 # --- 기준 4: 수정 발령 ---
