@@ -261,10 +261,8 @@ def record_ci(c, observed, now=None, at=None):
     현재 제출물의 관측만, 이미 받은 것보다 뒤의 것(at)일 때만 받는다. 순서는 이 카드에서
     기록한 적 있는 제출물에만 따진다. 새 제출물의 첫 관측을 앞 제출물 때의 빨랐던 시계로 막으면
     안 된다. at이 없는 관측은 순서를 모르므로
-    받되, 알고 있던 순서를 지우지 않는다. 관측을 버렸고 현재 제출물의 기록도 없는 카드 — CI를
-    아직 모르는 카드 — 의 id들을 돌려준다."""
+    받되, 알고 있던 순서를 지우지 않는다."""
     ts = fmt_ts(now or datetime.now(timezone.utc))
-    unseen = set()
     for iid, o in observed.items():
         current = _current_subject(c, iid)
         row = c.execute("SELECT * FROM ci_states WHERE issue_id=?", (iid,)).fetchone()
@@ -273,8 +271,6 @@ def record_ci(c, observed, now=None, at=None):
         # 담당자를 바꿨다 되돌리면 subject도 되돌아온다 — 앞서 기록했던 제출물도 본 적 있는 것이다
         late = (known or current in past) and None not in (at, last) and at <= last
         if late or o["subject"] != current:
-            if not known:
-                unseen.add(iid)
             continue
         if row and not known and row["subject"] not in past:
             past.append(row["subject"])
@@ -289,7 +285,6 @@ def record_ci(c, observed, now=None, at=None):
                   "(issue_id, subject, state, since, unknown_since, observed, past) VALUES (?,?,?,?,?,?,?)",
                   (iid, current, row["state"], row["since"], row["unknown_since"],
                    max((t for t in (at, last) if t is not None), default=None), json.dumps(past)))
-    return unseen
 
 
 def _review_missing(issue, ctx):
@@ -878,20 +873,35 @@ def _recorded_waits(c, now, states=()):
     return out
 
 
+def _unseen(c):
+    """CI를 아직 모르는 카드 id들 — 현재 제출물의 관측이 한 번도 기록되지 않은 review 카드.
+
+    기록이 없는 것은 'PR 없음'이 아니라 '아직 모름'이다. 관측을 버린 카드뿐 아니라, probe가 카드
+    목록을 읽은 뒤 제출되어 관측에 아예 없는 카드도 있으므로 요청이 아니라 DB에서 찾는다."""
+    rows = c.execute("SELECT i.id, s.subject FROM issues i LEFT JOIN ci_states s ON s.issue_id=i.id "
+                     "WHERE i.state='review' AND i.archived=0").fetchall()
+    current = {r["id"]: _current_subject(c, r["id"]) for r in rows}
+    return {r["id"] for r in rows if current[r["id"]] and current[r["id"]] != r["subject"]}
+
+
 def last_observed(c):
     """지금까지 받은 관측 순서(at)의 최댓값. probe가 다음 관측의 at을 이보다 크게 정한다."""
     return c.execute("SELECT MAX(observed) FROM ci_states").fetchone()[0]
 
 
 def observe(c, observed, now=None, at=None):
-    """probe 한 주기의 관측을 기록하고 판정한다.
+    """probe 한 주기의 관측을 기록하고 판정한다. observed가 None이면 관측 없이 부른 판정이다 —
+    다음 관측이 온다고 볼 수 없으므로 미루지 않고 있는 기록으로 판정한다.
 
     기록하기 전에, 남아 있던 기록의 기한이 이미 지났는지부터 본다(AHN9). probe가 멈췄다 돌아온
     첫 관측이 옛 기록을 덮으면, 오래 기다린 사실이 알려지지 않은 채 사라진다."""
     now = now or datetime.now(timezone.utc)
+    if observed is None:
+        return sweep(c, now)
     cards = _recorded_waits(c, now, ("passed", "skipped", "failed")) & set(observed)
     late = sweep(c, now, CI_RULES, cards) if cards else {"detected": [], "resolved": []}
-    out = sweep(c, now, unseen=record_ci(c, observed, now, at))
+    record_ci(c, observed, now, at)
+    out = sweep(c, now, unseen=_unseen(c))
     return {"detected": late["detected"] + out["detected"],
             "resolved": late["resolved"] + out["resolved"], "open": out["open"]}
 

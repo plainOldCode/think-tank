@@ -32,6 +32,8 @@ class SweepIn(BaseModel):
                          "코멘트, 사라진 정체는 stall.resolved 이벤트. 같은 정체는 키로 중복 억제. "
                          "본문 ci(선택): probe가 이번 주기에 본 카드별 CI 상태 {카드: {subject, state}} — "
                          "상태가 시작된 시각을 기록해 review-not-issued·ci-running-long 판정에 쓴다(AHN9). "
+                         "ci를 보내면 현재 제출물의 기록이 아직 없는 review 카드는 ci에 없어도 두 규칙을 "
+                         "다음 관측까지 미룬다. 본문 없이 부르면 있는 기록으로 바로 판정한다. "
                          "현재 제출물의 관측만 받고, 이미 받은 것보다 at(관측을 시작한 때, epoch 초)이 크지 "
                          "않으면 버린다. at이 없으면 순서를 확인하지 않고 받는다. 응답의 at은 지금까지 받은 "
                          "가장 큰 값 — 시계가 뒤로 가도 다음 관측은 이보다 큰 값을 보낸다.")
@@ -41,7 +43,9 @@ def sweep(body: SweepIn | None = None, ctx: Ctx = Depends(get_ctx)):
         body = body or SweepIn()
         # 무한대를 순서로 남기면 그 뒤 관측을 모두 버리게 된다 — 순서 없는 관측으로 본다
         at = body.at if body.at is not None and math.isfinite(body.at) else None
-        out = stalls.observe(c, {k: v.model_dump() for k, v in body.ci.items()}, at=at)
+        # 본문이 비었으면 관측이 아니라 수동 판정이다. ci가 빈 {}인 것은 'review 카드가 없었다'는 관측이다
+        seen = {k: v.model_dump() for k, v in body.ci.items()} if body.model_fields_set else None
+        out = stalls.observe(c, seen, at=at)
         last = stalls.last_observed(c)
         stalls.swept(ctx.db_path)  # 커밋 전에 남긴다 — 잠금을 기다리던 알림 워커가 이 판정을 보게
     return {"detected": [f["key"] for f in out["detected"]],

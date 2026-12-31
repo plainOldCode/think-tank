@@ -1319,6 +1319,99 @@ def test_infinite_order_does_not_block_later_observations(client, world):
     assert record(client, issue) == ("passed", 0)
 
 
+CYCLE_CALLS = 8  # review 카드가 하나일 때 한 주기의 API 호출 수
+
+
+def submit_during_cycle(client, world, monkeypatch, at_call, submit):
+    """probe 한 주기의 at_call번째 API 호출 직전에 submit()을 부르고 6분을 흘린다. 그 호출의 경로를 준다."""
+    out, calls = {}, itertools.count()
+
+    def hook(url, path, method="GET", body=None):
+        if next(calls) == at_call:
+            out.update(card=submit(), path=path)
+            world.age(6)
+        return world.api(url, path, method, body)
+    monkeypatch.setattr(core, "api", hook)
+    world.cycle()
+    monkeypatch.setattr(core, "api", world.api)
+    return out
+
+
+@pytest.mark.parametrize("at_call", range(CYCLE_CALLS))
+@pytest.mark.parametrize("how", ["new", "resubmit"])
+def test_card_submitted_anywhere_in_a_cycle_waits_for_its_first_observation(client, world, monkeypatch, at_call, how):
+    """목록을 읽은 뒤 제출된 카드는 관측에 없다. CI가 도는 중이면 알리지 않는다(리뷰 22725)."""
+    first = card(client)
+    world.cycle(RUN)
+    got = submit_during_cycle(client, world, monkeypatch, at_call,
+                              lambda: card(client) if how == "new" else resubmit(client, world.get(first), commands="v2"))
+    issue = got["card"]
+    assert world.alerts(issue) == [], got["path"]
+    world.cycle()
+    assert world.alerts(issue) == [] and record(client, issue) == ("pending", 0)
+    world.age(31)
+    world.cycle()
+    assert world.alerts(issue) == [SLOW]
+
+
+def test_cycle_call_range_covers_the_whole_cycle(client, world, monkeypatch):
+    """위 시험이 마지막 호출까지 끼워 넣는지 — 호출 수가 바뀌면 CYCLE_CALLS를 맞춘다."""
+    card(client)
+    world.cycle(RUN)
+    paths = []
+    monkeypatch.setattr(core, "api", lambda url, path, *a: paths.append(path) or world.api(url, path, *a))
+    world.cycle()
+    assert "/stalls/sweep" in paths and len(paths) == CYCLE_CALLS
+
+
+@pytest.mark.parametrize("delivery,ci", [({"mode": "report"}, RUN), (SPEC, None)], ids=["no-pr", "lookup-failed"])
+def test_unlisted_card_is_told_at_its_first_observation(client, world, sent, delivery, ci):
+    """미루는 것은 첫 관측까지다. PR이 없거나 조회가 안 되면 제출 때부터 센 5분이 지났으므로 알린다."""
+    made = []
+    sent.before = lambda: (made.append(card(client, delivery)), world.age(6))
+    world.cycle(ci)                             # review 카드가 하나도 없던 주기 — ci가 빈 관측
+    assert sent[0]["ci"] == {} and world.alerts(made[0]) == []
+    world.cycle()
+    assert world.alerts(made[0]) == [NOT_ISSUED]
+
+
+def test_replayed_body_does_not_judge_a_card_it_never_saw(client, world, sent):
+    card(client)
+    world.cycle(RUN)
+    issue = card(client)
+    world.age(6)
+    assert client.post("/stalls/sweep", json=sent[0]).status_code == 200
+    assert world.alerts(issue) == []
+    world.cycle()
+    assert world.alerts(issue) == []
+
+
+@pytest.mark.parametrize("kw", [{}, {"json": {}}], ids=["no-body", "empty-body"])
+def test_manual_sweep_judges_a_card_without_a_record(client, world, kw):
+    issue = card(client)
+    world.age(6)
+    assert client.post("/stalls/sweep", **kw).status_code == 200
+    assert world.alerts(issue) == [NOT_ISSUED]
+
+
+def test_unlisted_card_is_still_judged_by_other_rules(client, world, sent):
+    made = []
+
+    def submit():
+        made.append(card(client))
+        con = sqlite3.connect(client.app.state.db_path)
+        con.execute("UPDATE issues SET execution_attempt=2 WHERE id=?", (made[0]["id"],))
+        con.execute("INSERT INTO dispatches (issue_id, agent, author, message, status, run_state, ts, attempt) "
+                    "VALUES (?,'old-runner','board','작업','ok','running','2026-12-02T10:00:00+0900',1)",
+                    (made[0]["id"],))
+        con.commit()
+        con.close()
+        world.age(6)
+    sent.before = submit
+    world.cycle()
+    assert "stale-dispatch" in world.alerts(made[0]) and NOT_ISSUED not in world.alerts(made[0])
+
+
 def test_observation_of_an_unknown_card_is_not_stored(client, world):
     body = {"ci": {"NOPE": {"subject": "TT#NOPE@a1/0", "state": "pending"}}}
     assert client.post("/stalls/sweep", json=body).status_code == 200 and ci_rows(client) == []
