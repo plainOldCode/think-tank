@@ -42,20 +42,19 @@ while describing a different commit in prose.
   unsupported provider and mismatched head/base keep review. Confirmed zero
   checks may use independent approval as in the legacy merge policy.
 - **Shared PR (MB4S5SAC-0420)**: before merging, the probe collects every card ID
-  in the PR title plus every review card (archived ones included) whose report or
-  automatic PR link selects the same PR. All of them except done/cancelled cards
-  must be approved for the PR's exact current head; the rebase patch-id reuse
-  applies only when no other card is open. Otherwise the approved card gets a
-  `tt-bundle-hold` comment listing the waiting cards and their status, repeated
-  only when that list changes. If a card is only mentioned for reference, remove
-  its ID from the PR title. A failed lookup or an incomplete response never merges
-  and is retried next cycle; only a title ID that TT does not list anywhere
-  (404) is ignored. An automatically linked card has no head in its report, so its
-  approval counts only if the probe saw one unchanged PR head since the review began;
-  otherwise (head changed, or the probe restarted meanwhile) resubmit it with an
-  explicit `delivery`. Right before a shared merge the probe records the PR on such
-  cards (`tt-bundle-merge`) so they still get a receipt in a later cycle. A new push still requires every card to resubmit, so one PR
-  per card stays the default.
+  in the PR title plus every review card (archived ones included) whose report
+  selects the same PR or that is linked to it by branch name. All of them except
+  done/cancelled cards, and the card that starts the merge, must be approved with a
+  `delivery` naming the PR's exact current head. Only that is part of the approved
+  `review_subject`; neither an automatic PR link nor the rebase patch-id reuse shows
+  that the current head was approved, so they apply only when no other card is open.
+  Otherwise the approved card gets a `tt-bundle-hold` comment listing the waiting
+  cards and their status, repeated only when that list changes. If a card is only
+  mentioned for reference, remove its ID from the PR title. The check uses only what
+  it reads at that moment and keeps no memory between cycles. A failed lookup or an
+  incomplete response never merges and is retried next cycle; only a title ID that TT
+  does not list anywhere (404) is ignored. A new push still requires every card to
+  resubmit, so one PR per card stays the default.
 - Already-merged PRs can finish after the same identity/approval checks without
   a second merge. Failed or queued merges do not count as delivered.
 - Legacy reports without delivery remain compatible only for unlinked report

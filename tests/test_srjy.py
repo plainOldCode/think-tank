@@ -159,7 +159,7 @@ def test_자동_연결_병합은_보고_delivery가_없어도_완료된다(clien
     """보고 delivery 없음 + 단일 PR 자동 연결 → 병합 → verify까지 done.
     이 E2E가 없으면 /verify 409("unexpected delivery receipt") 결함을 못 본다."""
     issue = approve(client, submitted(client))
-    obs_open = {**spec(issue), "title": "PR", "state": "OPEN", "isDraft": False,
+    obs_open = {**spec(issue), "title": "PR", "branch": "x", "state": "OPEN", "isDraft": False,
                 "checks": [{"state": "SUCCESS"}]}
     obs_merged = {**obs_open, "state": "MERGED", "merge_commit": "b" * 40,
                   "merged_at": "2026-10-17T00:00:00Z"}

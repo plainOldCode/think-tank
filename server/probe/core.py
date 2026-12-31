@@ -16,7 +16,6 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import linked_pr
 from .providers import inspect_delivery  # noqa: F401 — _prepare_delivery_context 모듈 스코프용
 from verdicts import classify_rejection as _classify_rejection, first_line_verdict  # 9WWK 단일 파서
 from verdicts import is_machine_author as _is_machine_author  # 71NK RC — 반려 집계 기계 author 제외
@@ -477,8 +476,17 @@ def _prepare_delivery_context(snap: dict, _req, gh_json) -> dict:
         iid = pr_card_id(p)
         if iid:
             joiners.setdefault(iid, []).append(p)
-    # 0420 — 자동 연결 대상은 linked_pr가 정하고, 승인 뒤 head가 바뀌었는지도 함께 본다.
-    linked_pr.observe(snap, joiners)
+    snap["discovered_delivery"] = {}
+    for i in snap.get("issues") or []:
+        if i.get("state") != "review" or (i.get("completion_report") or {}).get("delivery"):
+            continue
+        cand = joiners.get(i["id"]) or []
+        if len(cand) == 1 and cand[0].get("head_sha"):
+            p = cand[0]
+            snap["discovered_delivery"][i["id"]] = {
+                "mode": "pr", "provider": "github", "repo": p["repo"],
+                "number": p["number"], "head_sha": p["head_sha"], "base": p.get("base") or "",
+            }
     snap["delivery_context"] = {
         i["id"]: inspect_delivery(_req(i), gh_json)
         for i in snap.get("issues") or []

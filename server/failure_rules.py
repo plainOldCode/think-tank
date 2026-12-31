@@ -61,12 +61,12 @@ FAILURE_RULES = (
      "agg": "1(WS3C 실측)", "note": "§12 신규 행 — 2026-10-11 구현, 2026-10-20 P2 현행화"},
 
     {"code": "bundle_waiting",
-     "judgment": "승인된 카드의 PR을 병합하기 직전, PR 제목의 카드 ID 또는 산출물(delivery·자동 연결)로 같은 PR에 "
+     "judgment": "승인된 카드의 PR을 병합하기 직전, PR 제목의 카드 ID 또는 보고의 delivery·브랜치 자동 연결로 같은 PR에 "
                  "묶인 다른 카드(done·cancelled 제외) 중 이 PR의 현재 head로 승인되지 않은 것이 있음",
      "default": "병합하지 않고 [tt-bundle-hold-…]에 기다리는 카드·상태·푸는 방법 기록(내용이 바뀔 때만 "
                 "다시). 묶인 카드 조회 실패는 병합 없이 다음 사이클에 재확인, TT에 없는 제목 ID의 404만 무시",
      "handling": HANDLING_R, "wired": "server/probe/tt_lifecycle.py _bundle_waiting/_bundle_status/"
-                                      "_bundle_cards/_note_bundle_hold + linked_pr.py observe (TT MB4S5SAC-0420)",
+                                      "_bundle_cards/_target_problem/_note_bundle_hold (TT MB4S5SAC-0420)",
      "agg": "6(2026-12-29~31 HiCARES 병합)", "note": "카드 한 장에 PR 하나가 기본, 이 검사는 안전망"},
 
     {"code": "evidence_rejected",
