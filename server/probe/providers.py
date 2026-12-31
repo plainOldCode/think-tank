@@ -104,7 +104,7 @@ def inspect_delivery(spec, query):
         return unknown
     try:
         info = query("pr", "view", spec["number"], "--repo", spec["repo"], "--json",
-                     "state,headRefOid,baseRefName,isDraft,mergedAt,mergeCommit,statusCheckRollup") or {}
+                     "state,title,headRefName,headRefOid,baseRefName,isDraft,mergedAt,mergeCommit,statusCheckRollup") or {}
         try:
             checks = query("pr", "checks", spec["number"], "--repo", spec["repo"],
                            "--json", "name,state")
@@ -116,6 +116,7 @@ def inspect_delivery(spec, query):
             else:  # 이전 gh/mock 응답엔 rollup이 없다 — 기존 계약 유지(unknown)
                 checks = None
         return {**spec, "state": "MERGED" if info.get("mergedAt") else info.get("state", "UNKNOWN"),
+                "title": info.get("title"), "branch": info.get("headRefName"),
                 "head_sha": info.get("headRefOid"), "base": info.get("baseRefName"),
                 "isDraft": info.get("isDraft", True), "checks": checks,
                 "merge_commit": (info.get("mergeCommit") or {}).get("oid"),

@@ -123,7 +123,7 @@ def test_리베이스된_PR_병합은_현재_head로_가드된다(client, monkey
     issue = approve(client, resubmit(client, submitted(client), SPEC))
     obs_open = observation(head_sha=H2)
     obs_merged = observation(state="MERGED", head_sha=H2)
-    seq = iter([obs_open, obs_merged])
+    seq = iter([obs_open, obs_open, obs_merged])  # 병합 전에 두 번 읽는다(0420)
     monkeypatch.setattr(providers, "inspect_delivery",
                         lambda s, q: dict(next(seq, obs_merged)))
     monkeypatch.setattr(core, "patch_id_for", lambda repo, base, sha: PID)
@@ -159,11 +159,11 @@ def test_자동_연결_병합은_보고_delivery가_없어도_완료된다(clien
     """보고 delivery 없음 + 단일 PR 자동 연결 → 병합 → verify까지 done.
     이 E2E가 없으면 /verify 409("unexpected delivery receipt") 결함을 못 본다."""
     issue = approve(client, submitted(client))
-    obs_open = {**spec(issue), "state": "OPEN", "isDraft": False,
+    obs_open = {**spec(issue), "title": "PR", "branch": "x", "state": "OPEN", "isDraft": False,
                 "checks": [{"state": "SUCCESS"}]}
     obs_merged = {**obs_open, "state": "MERGED", "merge_commit": "b" * 40,
                   "merged_at": "2026-10-17T00:00:00Z"}
-    seq = iter([obs_open, obs_merged])
+    seq = iter([obs_open, obs_open, obs_merged])  # 병합 전에 두 번 읽는다(0420)
     monkeypatch.setattr(providers, "inspect_delivery",
                         lambda s, q: dict(next(seq, obs_merged)))
     monkeypatch.setattr(providers, "merge_delivery", lambda s, run, head=None: None)

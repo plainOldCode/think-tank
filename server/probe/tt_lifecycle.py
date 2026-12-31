@@ -2,11 +2,13 @@
 from datetime import datetime
 import hashlib
 import re
+import urllib.error
 
 from review_subject import subject, verdict
 from verification import CompletionReport
 from delivery import requirement, readiness, TARGET_KEYS
 from . import providers
+from .cards import title_card_ids
 
 
 def eligible(issue):
@@ -194,6 +196,12 @@ def _kept_reviewer(core, issue, agents, busy, now):
     return name
 
 
+def _same_family_review(core, issue):
+    reviewer = issue.get("reviewer")
+    return bool(reviewer and core._impl_family(issue.get("assignee"))
+                and core.agent_family(reviewer) == core._impl_family(issue.get("assignee")))
+
+
 def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
          discovered=None, patch_ids=None, rmap=None, fallback=None, busy_elsewhere=None):
     """No gh dependency. Only the stored submission and its TT verdict authorize done."""
@@ -229,9 +237,7 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
             return []
         return [{**common, "action": "tt-delivery-note", "marker": key, "reason": delivery_problem}]
     # Same-family exclusion also applies to manually claimed TT reviews.
-    reviewer = issue.get("reviewer")
-    if reviewer and core._impl_family(issue.get("assignee")) and \
-            core.agent_family(reviewer) == core._impl_family(issue.get("assignee")):
+    if _same_family_review(core, issue):
         return []
     if decision == "approve":
         return [{**common, "action": "tt-deliver" if target["mode"] == "pr" else "tt-verify",
@@ -335,6 +341,172 @@ def _exec_review_stalled(core, url, act, cur):
         })
 
 
+def _same_pr(spec, target):
+    """repo는 대소문자를 가리지 않는다 — GitHub에서 같은 저장소다."""
+    return (spec.get("mode") == "pr" and spec.get("provider") == target["provider"]
+            and spec.get("number") == target["number"]
+            and (spec.get("repo") or "").lower() == target["repo"].lower())
+
+
+NO_TARGET = "보고에 PR과 커밋이 적혀 있지 않음(delivery를 적어 다시 제출)"
+
+
+def _target_problem(issue, target, observed):
+    """카드의 승인이 이 PR의 현재 head에 대한 것이면 None.
+
+    보고의 delivery만 근거로 쓴다 — review_subject에 들어 있어 승인과 함께 고정된다. 자동
+    연결(SRJY)은 승인이 어느 head에 대한 것인지 남지 않고, rebase의 patch-id 재사용은 현재
+    head의 승인이 아니므로 묶음에서는 둘 다 인정하지 않는다."""
+    spec = (issue.get("completion_report") or {}).get("delivery") or {}
+    if spec.get("mode") != "pr":
+        return NO_TARGET if not spec else "보고가 PR이 아닌 산출물을 가리킴"
+    if not _same_pr(spec, target):
+        return f"보고가 다른 PR을 가리킴({spec['repo']} {spec['number']}번)"
+    if spec["head_sha"] != observed.get("head_sha") or spec["base"] != observed.get("base"):
+        return f"보고의 커밋이나 base가 PR과 다름({spec['head_sha'][:8]})"
+    return None
+
+
+def _bundle_status(core, issue, target, observed):
+    """함께 묶인 카드가 이 PR의 현재 head로 승인됐으면 None, 아니면 기다리는 이유."""
+    if issue["archived"]:
+        return f"완료되지 않은 채 보관됨({issue['state']})"
+    if issue["state"] != "review":
+        return f"제출 전 또는 중단({issue['state']})"
+    if not eligible(issue):
+        return "유효한 완료 보고 없음"
+    decision = verdict(issue)
+    if decision == "request-changes":
+        return "반려"
+    problem = _target_problem(issue, target, observed)
+    if problem:
+        return problem
+    if decision != "approve":
+        return "판정 전"
+    if _same_family_review(core, issue):
+        return "승인한 리뷰어가 구현자와 같은 계열"
+    return None
+
+
+def _card_rows(core, url, query=""):
+    """카드 ID → review_subject. 보관된 카드도 완료가 아니므로 포함한다(목록 기본값은 제외).
+
+    쪽을 넘기는 사이 앞쪽 카드가 목록에서 빠지면 뒤쪽 카드가 이미 읽은 자리로 당겨져 빠진다.
+    그래서 다음 쪽을 직전 쪽의 마지막 카드부터 겹쳐 읽는다. 그 카드가 제자리에 있으면 뒤의
+    카드는 모두 같은 응답에 들어 있다. 아니면 목록이 바뀐 것이므로 이번 주기는 보류한다."""
+    out, offset, last = {}, 0, None
+    while True:
+        page = core.api(url, f"/issues?{query}archived=all&limit=1000&offset={offset}")
+        if not isinstance(page, list):
+            raise ValueError("카드 목록 응답이 불완전함 — 병합 보류")
+        if last is not None and (not page or page[0]["id"] != last):
+            raise ValueError("카드 목록이 읽는 사이 바뀜 — 병합 보류")
+        out.update((row["id"], row["review_subject"]) for row in page)
+        if not page:
+            return out
+        if last is not None and len(page) == 1:  # 겹친 카드 말고는 남은 것이 없다
+            if len(out) == 1 and core.api(url, f"/issues?{query}archived=all&limit=1000&offset=1"):
+                raise ValueError("카드 목록을 한 장씩만 받아 끝을 알 수 없음 — 병합 보류")
+            return out
+        offset += len(page) - 1
+        last = page[-1]["id"]
+
+
+def _checked(issue, iid):
+    """판정에 쓸 수 있는 온전한 카드 상세만 돌려준다. 아니면 예외로 병합을 막는다.
+
+    review_subject는 서버가 보고 전체로 계산한 해시다. 받은 내용으로 다시 계산해 맞춰 보면
+    보고 안쪽의 항목 하나만 빠져도 드러난다. 판정 코멘트는 해시 밖이라 따로 본다."""
+    whole = (issue["id"] == iid and issue["state"] and subject(issue) == issue["review_subject"]
+             and {"archived", "reviewer", "completion_report"} <= issue.keys()
+             and all(isinstance(c.get(k), str) for c in issue["comments"]
+                     for k in ("author", "body", "ts")))
+    if not whole:
+        raise ValueError(f"{iid} 카드 응답이 불완전함 — 병합 보류")
+    return issue
+
+
+def _bundle_view(core, url, act, target, observed):
+    """MB4S5SAC-0420 — 병합 판정에 쓰는 카드를 모두 한 번씩 읽는다.
+
+    (시작 카드, {카드: (version, 막는 이유)})를 돌려준다. 시작 카드가 더는 승인 상태가 아니면
+    (None, {}). 묶인 카드는 PR 제목의 카드 ID, 보고가 이 PR을 가리키는 review 카드, 브랜치
+    이름으로 자동 연결되는 review 카드다(#772는 보고가, 제목에서 빠진 카드는 제목이 놓친다).
+    done·cancelled는 막지 않지만, 확인하는 사이 다시 열릴 수 있어 결과에는 남긴다.
+
+    TT 어디에도 없는 제목 ID(404)만 무시한다. 그 밖의 조회 실패나 불완전한 응답은 예외로
+    올려 이번 주기의 병합을 막는다."""
+    if not all(isinstance(observed.get(k), str) for k in ("title", "branch")):
+        raise ValueError("PR 제목이나 브랜치를 읽지 못함 — 병합 보류")
+    mine = act["issue"]
+    titled = set(title_card_ids(observed["title"]))
+    branch = title_card_ids(observed["branch"])
+    review = _card_rows(core, url, "state=review&")
+    view, shared = {}, False
+    for other in sorted((titled | review.keys()) - {mine}):
+        try:
+            issue = _checked(core.api(url, f"/issues/{other}"), other)
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and other not in review and other not in _card_rows(core, url):
+                continue
+            raise
+        if other in review and issue["review_subject"] != review[other]:
+            raise ValueError(f"{other} 카드가 읽는 사이 바뀜 — 병합 보류")
+        spec = (issue["completion_report"] or {}).get("delivery") or {}
+        if other in titled or _same_pr(spec, target) or (other in branch and not spec):
+            finished = issue["state"] in ("done", "cancelled")
+            shared = shared or not finished
+            view[other] = (issue["version"],
+                           None if finished else _bundle_status(core, issue, target, observed))
+    start = _approved_now(core, url, act)
+    if start is None:
+        return None, {}
+    # 시작 카드도 같은 기준이다. 기다릴 다른 카드가 없으면 기존 단일 카드 규칙을 따른다.
+    view[mine] = (start["version"], _target_problem(start, target, observed) if shared else None)
+    return start, view
+
+
+def _note_bundle_hold(core, url, issue, waiting):
+    """대기 코멘트 — 마지막으로 쓴 것과 카드·상태가 같으면 다시 쓰지 않는다."""
+    tag = hashlib.sha256(repr(waiting).encode()).hexdigest()[:12]
+    key = marker(issue, f"tt-bundle-hold-{tag}")
+    last = next((c["body"] for c in reversed(issue.get("comments") or [])
+                 if c.get("author") == "probe"
+                 and (c.get("body") or "").startswith("[tt-bundle-hold-")), "")
+    if last.startswith(key):
+        return
+    core.api(url, f"/issues/{issue['id']}/comments", "POST", {
+        "author": "probe",
+        "body": f"{key} 여러 카드가 묶인 PR이라, 아래 카드가 풀릴 때까지 병합을 기다린다.\n"
+                + "\n".join(f"- {card}: {why}" for card, why in waiting)
+                + "\n\n모두 이 PR의 현재 커밋으로 승인되면 자동으로 병합한다. "
+                  "커밋이 다른 카드는 현재 커밋으로 다시 제출해 리뷰받는다. "
+                  "참고로만 적은 카드라면 PR 제목에서 그 ID를 빼면 기다리지 않는다. "
+                  "보고가 이 PR을 가리키는 카드는 제목에서 빼도 기다린다."})
+
+
+def _approved_now(core, url, act):
+    """지금 읽은 카드가 계획한 제출물 그대로 승인돼 있으면 그 카드, 아니면 None."""
+    fresh = _checked(core.api(url, f"/issues/{act['issue']}"), act["issue"])
+    if not eligible(fresh) or subject(fresh) != act["subject"] or verdict(fresh) != "approve" \
+            or _same_family_review(core, fresh):
+        return None
+    return fresh
+
+
+def _high_risk_hold(core, url, issue):
+    """FHH8 — 고위험 카드 probe 병합 휴면. 사람이 GitHub에서 직접 병합하면 다음 사이클의
+    MERGED 관측으로 완결된다."""
+    if not core.policy.is_high_risk(issue):
+        return False
+    key = marker(issue, "tt-high-risk-hold")
+    if not marked(issue, key):
+        core.api(url, f"/issues/{issue['id']}/comments", "POST", {
+            "author": "probe",
+            "body": f"{key} 고위험(risk:*) 라벨 — probe 자동병합 휴면, 사람 병합 승인 대기"})
+    return True
+
+
 def _exec_verify_or_deliver(core, url, act, cur):
     """tt-verify/tt-deliver — 승인 판정만 verify한다. tt-deliver는 병합을 먼저 한다."""
     iid = act["issue"]
@@ -350,20 +522,30 @@ def _exec_verify_or_deliver(core, url, act, cur):
         if readiness(target, observed, pids):
             return
         # Fresh TT approval before the external write, then provider head CAS.
-        fresh = core.api(url, f"/issues/{iid}")
-        if not eligible(fresh) or subject(fresh) != act["subject"] or verdict(fresh) != "approve":
+        fresh = _approved_now(core, url, act)
+        if fresh is None:
             return
         if observed["state"] == "OPEN":
-            if core.policy.is_high_risk(fresh):
-                # FHH8 — 고위험 카드 probe 병합 휴면. 사람이 GitHub에서 직접 병합하면
-                # 다음 사이클의 MERGED 관측으로 완결된다.
-                key = marker(fresh, "tt-high-risk-hold")
-                if not marked(fresh, key):
-                    core.api(url, f"/issues/{iid}/comments", "POST", {
-                        "author": "probe",
-                        "body": f"{key} 고위험(risk:*) 라벨 — probe 자동병합 휴면, "
-                                "사람 병합 승인 대기"})
+            if _high_risk_hold(core, url, fresh):
                 return
+            # 0420 — 차례로 읽는 동안 앞서 읽은 것이 바뀔 수 있다. PR과 카드를 모두 두 번 읽어
+            # 결과가 같을 때만 병합한다. 그러면 첫 번째를 다 읽은 순간에 조건이 모두 맞았다.
+            first = None
+            for _ in range(2):
+                if first is not None:
+                    observed = providers.inspect_delivery(target, core.gh_json)
+                    if readiness(target, observed, pids) or observed["state"] != "OPEN":
+                        return
+                fresh, view = _bundle_view(core, url, act, target, observed)
+                if fresh is None or _high_risk_hold(core, url, fresh):
+                    return
+                waiting = sorted((card, why) for card, (_, why) in view.items() if why)
+                if waiting:
+                    _note_bundle_hold(core, url, fresh, waiting)
+                    return
+                if first is not None and view != first:
+                    raise ValueError("확인하는 사이 묶인 카드가 바뀜 — 병합 보류")
+                first = view
             providers.merge_delivery(target, core.gh_exec, head=observed.get("head_sha"))
             observed = providers.inspect_delivery(target, core.gh_json)
         if observed.get("state") != "MERGED" or readiness(target, observed, pids):

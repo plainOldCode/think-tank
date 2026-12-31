@@ -15,7 +15,7 @@
   kind·정규화 규칙 변경 시 상승. 그래프 소비자는 `graph_compatible()`로 확인,
   불일치면 그래프를 쓰지 않고 규칙 기본 경로(fail-to-rules).
 - `server/failure_rules.py` `RULE_VERSION` — 규칙표 행 추가/수정·wired 연결
-  변경 시 상승. 현재 `gf-r1`(2026-10-19 초기 버전).
+  변경 시 상승. 현재 `gf-r2`(2026-12-31 bundle_waiting 추가).
 - 판단 로그(judge.py)의 `schema_version`·`rule_version`은 위 두 상수에서
   상속 — 로그만으로 결정 시점의 스키마/규칙을 재구성한다.
 

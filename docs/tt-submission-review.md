@@ -41,6 +41,23 @@ while describing a different commit in prose.
   re-read confirmed merge → verify. Pending/failed/unknown CI, draft/closed PR,
   unsupported provider and mismatched head/base keep review. Confirmed zero
   checks may use independent approval as in the legacy merge policy.
+- **Shared PR (MB4S5SAC-0420)**: before merging, the probe collects every card ID
+  in the PR title plus every review card (archived ones included) whose report
+  selects the same PR or that is linked to it by branch name. All of them except
+  done/cancelled cards, and the card that starts the merge, must be approved with a
+  `delivery` naming the PR's exact current head. Only that is part of the approved
+  `review_subject`; neither an automatic PR link nor the rebase patch-id reuse shows
+  that the current head was approved, so they apply only when no other card is open.
+  Otherwise the approved card gets a `tt-bundle-hold` comment listing the waiting
+  cards and their status, repeated only when that list changes. If a card is only
+  mentioned for reference, remove its ID from the PR title. The check uses only what
+  it reads at that moment and keeps no memory between cycles. It reads the PR, the review
+  list and every bundled card (done/cancelled ones included, they can be reopened) twice
+  and merges only if both reads agree. List pages
+  overlap by one card, so a list that changes while it is read is refused, not cut short. A failed lookup or an
+  incomplete response never merges and is retried next cycle; only a title ID that TT
+  does not list anywhere (404) is ignored. A new push still requires every card to
+  resubmit, so one PR per card stays the default.
 - Already-merged PRs can finish after the same identity/approval checks without
   a second merge. Failed or queued merges do not count as delivered.
 - Legacy reports without delivery remain compatible only for unlinked report

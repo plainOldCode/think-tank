@@ -105,7 +105,8 @@ def list_issues(state: str | None = None, parent: str | None = None, label: str 
     if q:
         sql += " AND (title LIKE ? OR body LIKE ?)"
         args += [f"%{q}%", f"%{q}%"]
-    sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+    # 같은 초에 생긴 카드의 순서도 고정한다 — 쪽을 나눠 읽을 때 빠지거나 겹치지 않게(0420)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
     args.append(max(0, min(limit, 1000)))
     args.append(max(0, offset))
     with ctx.con() as c:

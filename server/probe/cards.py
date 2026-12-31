@@ -5,6 +5,7 @@ repo 마커 파싱(card_repo)·브랜치/제목 카드 ID 조인(pr_card_id)·PR
 import os
 import re
 
+from db import ALPHABET
 from .http import gh_exec, gh_json
 
 
@@ -17,6 +18,19 @@ def ci_passed(pr):
 
 
 CARD_IN_ANY = re.compile(r"\bM[A-Z0-9]{6,9}-[A-Z0-9]{4}\b")
+
+
+# 서버가 발급하는 ID 형식(db.new_id: 문자표 8자리-4자리). 첫 글자는 시각에 따라 바뀌므로
+# (2027-12-31부터 N) 고정하지 않는다. 앞뒤에 무엇이 붙어도 찾는다 — 구분자를 정해 두면 놓치는 표기가 생긴다.
+# 전방 탐색으로 모든 시작 위치를 본다. 그냥 찾으면 '20261231-<ID>'의 앞부분이 ID를 먼저 소비한다.
+_ISSUED_ID = re.compile(rf"(?=([{ALPHABET}]{{8}}-[{ALPHABET}]{{4}}))", re.I | re.A)
+
+
+def title_card_ids(text):
+    """PR 제목(또는 브랜치)에 있는 모든 카드 ID — 등장 순, 중복 제거(MB4S5SAC-0420).
+
+    병합을 막는 검사용이라 넓게 찾는다. 우연히 같은 모양인 글자는 TT에 없는 ID로 걸러진다."""
+    return list(dict.fromkeys(m.upper() for m in _ISSUED_ID.findall(text or "")))
 
 
 def card_from_branch(branch):
