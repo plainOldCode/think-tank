@@ -39,50 +39,66 @@ def _submitted(client):
         return submitted(client)
 
 
-def _rule(text, name, card="SCKM", end="\n\n"):
-    """계약에서 '**<이름> (<카드>).**' 문단 하나."""
-    head = f"**{name} ({card}).**"
-    assert head in text, f"{name} 문단이 없다"
-    return " ".join(text.split(head, 1)[1].split(end, 1)[0].split())
-
-
 # --- 기준 1: 구현 계약 ---
 
-def test_새로_수령한_계약은_시험이_결함을_잡는지_확인하게_한다(client):
-    rule = _rule(_claimed(client)["instructions"], "Tests that can fail")
-    assert re.search(r"break one key condition .*on purpose.*tests fail.*restore", rule), rule
-    assert "not evidence" in rule
-    assert re.search(r"expected value.*same way the implementation", rule), rule
-    assert re.search(r"[Oo]nly the related tests", rule)  # 전체 시험을 다시 돌리게 하지 않는다
+# 문단 전체를 대조한다. 조각만 보면 more than을 less than으로 바꾸거나 Never를 빼도 통과한다(#23079).
+RULES = {
+    "Test scope (FY4K)": (
+        "During a round run the tests that exercise what you changed (the changed modules' tests, "
+        "the new regression tests with their red run, and the contract/doc parity tests) — those "
+        "executed blocks are the behavioral evidence above. Do not re-run the whole suite on "
+        "every resubmission: the full regression is carried by the CI run on the **same head** "
+        '(`pytest -n auto` on every code PR). Cite it as an evidence block, e.g. `{"command": "CI '
+        'run <run-id> tests @<head sha8>", "exit_code": 0, "output_snippet": "<N> passed"}`. Run '
+        "the full suite yourself only when CI is unavailable for that head or you changed shared "
+        "fixtures/test infrastructure."
+    ),
+    "Tests that can fail (SCKM)": (
+        "Before submitting, break one key condition you changed on purpose, confirm that its tests "
+        "fail, then restore it. A test that still passes is not evidence. Run only the related tests "
+        "for this. Never compute an expected value the same way the implementation does."
+    ),
+    "Every way in (SCKM)": (
+        "For each acceptance item, list every way to reach it and check each one, including missing "
+        "values, rejection, failure and reopening. Checking a way in does not mean keeping a test for "
+        "it; the next rule decides that."
+    ),
+    "Tests you keep (FEZW)": (
+        "Check everything, but keep in the repository only tests for what can break again and that no "
+        "existing test catches; report the other checks as commands and results. Always keep the "
+        "regression test for a defect you fixed. 1. Write each test in the cheapest layer that fails "
+        "when the defect appears: calculations and wording in unit tests, permissions and API "
+        "responses in API tests, and only what needs a real browser (layout, focus, navigation) in "
+        "browser tests. Do not repeat the same check in another layer. 2. First look for an existing "
+        "test of the same screen or rule and add the case there. Do not create a test file per card. "
+        "Put cases that differ only in input in one table. 3. Read-only checks share login, open "
+        "page, app and database setup. Tests that change data stay isolated. 4. Split a test that "
+        "takes more than a fifth of its time limit when run alone. If it runs every combination, say "
+        "why. 5. Report how many tests you added or changed, their layer, the added time, and why "
+        "each new test or file was needed. If the repository has its own test rules, follow them. "
+        "This does not ask you to delete or merge existing tests; if you do, report where each old "
+        "check now lives."
+    ),
+    "Reviewer reproductions (FM5K)": (
+        "When a request-changes verdict includes a reproduction (command, test or input), run it "
+        "unchanged before and after your fix and put both results in evidence blocks. Changing its "
+        "conditions (timing, batching, input values) does not count as a rerun. If you cannot run it, "
+        "state why and what you verified instead in `limitations`."
+    ),
+    "Destructive or revert scripts (FM5K)": (
+        "A script that deletes or reverts data must be tested to confirm that it refuses and changes "
+        "nothing in each of these cases: 1. a value it loaded was edited after the load; 2. a new "
+        "reference or attachment now points at a row it loaded; 3. scripts that depend on each other "
+        "are applied or reverted in the wrong order; 4. it was never applied, and existing data "
+        "happens to use the same identifiers. If a case cannot occur for the script, say why in "
+        "`limitations`."
+    ),
+}
 
 
-def test_새로_수령한_계약은_완료_기준마다_들어가는_길을_모두_확인하게_한다(client):
-    rule = _rule(_claimed(client)["instructions"], "Every way in")
-    assert re.search(r"each acceptance item.*every (way|path)", rule), rule
-    for case in ("missing value", "rejection", "failure", "reopening"):
-        assert case in rule, case
-    assert re.search(r"Checking a way in does not mean keeping a test for it", rule), rule
-
-
-def test_새로_수령한_계약은_남길_시험을_싸고_겹치지_않게_쓰게_한다(client):
-    text = _claimed(client)["instructions"]
-    rule = _rule(text, "Tests you keep", "FEZW", end="\n\n**")
-    missing = [name for name, pattern in {
-        "1 가장 싼 층": r"cheapest layer that fails.*unit tests.*API tests.*real browser.*browser tests",
-        "1 층마다 되풀이하지 않는다": r"not repeat the same check in another layer",
-        "2 기존 시험에 더한다": r"existing test of the same screen or rule.*add the case there",
-        "2 카드마다 파일을 만들지 않는다": r"not create a test file per card.*differ only in input.*one table",
-        "3 준비를 함께 쓴다": r"[Rr]ead-only checks share.*change data stay isolated",
-        "4 남길 것만 남긴다": r"[Cc]heck everything.*can break again and that no existing test catches.*commands and results",
-        "4 고친 결함의 회귀 시험은 남긴다": r"[Aa]lways keep the regression test for a defect you fixed",
-        "5 작게 둔다": r"a fifth of its time limit.*every combination.*why",
-        "6 보고에 적는다": r"how many tests you added or changed.*layer.*added time.*why.*new",
-        "저장소 규칙을 따른다": r"repository has its own test rules.*follow them",
-        "합칠 때 대조표": r"not ask you to delete or merge existing tests.*where each old check now lives",
-    }.items() if not re.search(pattern, rule)]
-    assert not missing, (missing, rule)
-    # 결함을 잡는 규칙은 새 규칙과 함께 그대로 전달된다
-    assert re.search(r"run it unchanged before and after your fix", _rule(text, "Reviewer reproductions", "FM5K"))
+def test_새로_수령한_계약은_시험_규칙_문단을_그대로_담는다(client):
+    text = " ".join(_claimed(client)["instructions"].split())
+    assert [name for name, rule in RULES.items() if f"**{name}.** {rule}" not in text] == []
 
 
 def test_두_api_문서의_내용이_같다():
@@ -152,23 +168,25 @@ def test_구현과_수정_발령은_카드에_고정된_구현_계약을_받는�
 def test_리뷰_계약은_호출자_너머까지_보고_지적마다_근거를_적게_한다(review_contract):
     assert review_contract["version"] == "review-v5"
     text = review_contract["instructions"]
-    for place in ("API 응답", "DB 열", "다른 언어의 코드", "여러 단계 뒤의 화면"):
-        assert place in text, place
-    assert re.search(r"지적마다 실행한 명령, 실제 출력, 있어야 할 출력을 적는다", text)
-    assert re.search(r"확인하지 않은 것은 의견으로 나누고 그것만으로 반려하지 않는다", text)
+    for rule in ("호출자에서 멈추지 말고 API 응답, DB 열, 같은 계산을 하는 다른 언어의 코드, "
+                 "여러 단계 뒤의 화면까지 본다. ",
+                 "시험 범위(FY4K): 보고 head와 일치하는 CI 성공을 전체 회귀 증거로 인정한다 — "
+                 "독립 실행은 변경 관련 시험과 경계 재현에 쓰고, 전체 시험 재실행은 그 head의 CI가 "
+                 "없거나 실패·불일치일 때만 한다. ",
+                 "지적마다 실행한 명령, 실제 출력, 있어야 할 출력을 적는다. ",
+                 "확인하지 않은 것은 의견으로 나누고 그것만으로 반려하지 않는다. ",
+                 # FEZW: 겹치거나 비싼 시험도 보되 의견으로만 남긴다
+                 "빠진 시험과 함께, 기존 시험과 겹치거나 더 싼 층으로 옮길 수 있는 시험도 본다. "
+                 "겹침이나 층 선택만으로는 반려하지 않고 의견으로 남긴다. "
+                 "저장소가 정한 시험 상한을 이유 없이 넘었을 때만 반려한다. "):
+        assert rule in text, rule
 
 
 def test_리뷰_계약은_확인된_필수_조건_위반을_그대로_반려하게_한다(review_contract):
     text = review_contract["instructions"]
-    rule = next(s for s in text.split(". ") if "사용자 확인 기록 누락" in s)
-    for reason in ("충돌", "head 불일치", "필수 증거 누락", "접근 불가"):
-        assert reason in rule, reason
-    assert "확인한 명령과 결과를 적으면" in rule and "반려할 수 있다" in rule
+    assert ("충돌, head 불일치, 접근 불가, 필수 증거 누락, 사용자 확인 기록 누락은 "
+            "확인한 명령과 결과를 적으면 반려할 수 있다. ") in text
     assert "접근 불가·미검증을 승인하지 않는다" in text  # 기존 규칙 유지
-    # FEZW: 겹치거나 비싼 시험도 보되 의견으로만 남긴다
-    assert "빠진 시험과 함께, 기존 시험과 겹치거나 더 싼 층으로 옮길 수 있는 시험도 본다" in text
-    assert "겹침이나 층 선택만으로는 반려하지 않고 의견으로 남긴다" in text
-    assert "저장소가 정한 시험 상한을 이유 없이 넘었을 때만 반려한다" in text
 
 
 # --- 기준 4: 수정 발령 ---
