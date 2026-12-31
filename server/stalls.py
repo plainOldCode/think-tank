@@ -57,12 +57,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS stalls_open_key ON stalls(key) WHERE resolved_
 CREATE INDEX IF NOT EXISTS stalls_issue ON stalls(issue_id);
 -- AHN9: probe가 본 현재 제출물의 CI 상태. since는 그 상태가 시작된 때. 조회 실패는 상태를
 -- 바꾸지 않고 unknown_since에만 남긴다. state ''는 아직 한 번도 읽지 못한 것.
+-- observed는 이 기록을 만든 관측이 시작된 때(probe의 epoch 초). 늦게 온 옛 관측을 거른다.
 CREATE TABLE IF NOT EXISTS ci_states (
   issue_id TEXT PRIMARY KEY,
   subject TEXT NOT NULL,
   state TEXT NOT NULL,
   since TEXT NOT NULL,
-  unknown_since TEXT
+  unknown_since TEXT,
+  observed REAL
 );
 """
 
@@ -242,25 +244,43 @@ def rule_reviewer_cleared(issue, ctx):
                     [_claim_cmd(issue["id"], who)])]
 
 
-def record_ci(c, observed, now=None):
+def _current_subject(c, issue_id):
+    row = c.execute("SELECT * FROM issues WHERE id=?", (issue_id,)).fetchone()
+    return subject(dbmod.to_dict(row)) if row else None
+
+
+def record_ci(c, observed, now=None, at=None):
     """AHN9 — probe가 이번 주기에 본 CI 상태를 기록한다. 같은 상태가 이어지면 시작 시각을 지킨다.
 
     제출물(subject)이 바뀌면 새로 시작한다. 조회 실패(unknown)는 앞의 상태를 지우지 않는다 —
-    도는 중에 한 번 실패했다고 오래 걸리는 CI를 세는 시계가 되돌아가면 안 된다."""
+    도는 중에 한 번 실패했다고 오래 걸리는 CI를 세는 시계가 되돌아가면 안 된다.
+
+    관측은 카드를 읽고 한참 뒤에 도착하고, 늦거나 거듭 올 수도 있다. 그래서 쓰기 직전에 대조해
+    현재 제출물의 관측만, 기록보다 먼저 시작한 것(at)이 아닐 때만 받는다. 관측을 버렸고 현재
+    제출물의 기록도 없는 카드 — CI를 아직 모르는 카드 — 의 id들을 돌려준다."""
     ts = fmt_ts(now or datetime.now(timezone.utc))
+    unseen = set()
     for iid, o in observed.items():
+        current = _current_subject(c, iid)
         row = c.execute("SELECT * FROM ci_states WHERE issue_id=?", (iid,)).fetchone()
-        row = dict(row) if row and row["subject"] == o["subject"] else {
-            "state": "", "since": ts, "unknown_since": None}
+        known = bool(row) and row["subject"] == current
+        # 담당자를 바꿨다 되돌리면 subject도 되돌아오므로, 순서는 기록의 제출물과 상관없이 본다
+        late = row and None not in (at, row["observed"]) and at < row["observed"]
+        if late or o["subject"] != current:
+            if not known:
+                unseen.add(iid)
+            continue
+        row = dict(row) if known else {"state": "", "since": ts, "unknown_since": None}
         if o["state"] == "unknown":
             row["unknown_since"] = row["unknown_since"] or ts
         else:
             row["unknown_since"] = None
             if row["state"] != o["state"]:
                 row["state"], row["since"] = o["state"], ts
-        c.execute("INSERT OR REPLACE INTO ci_states (issue_id, subject, state, since, unknown_since) "
-                  "VALUES (?,?,?,?,?)",
-                  (iid, o["subject"], row["state"], row["since"], row["unknown_since"]))
+        c.execute("INSERT OR REPLACE INTO ci_states "
+                  "(issue_id, subject, state, since, unknown_since, observed) VALUES (?,?,?,?,?,?)",
+                  (iid, current, row["state"], row["since"], row["unknown_since"], at))
+    return unseen
 
 
 def _review_missing(issue, ctx):
@@ -778,19 +798,23 @@ def _needs_renotify(c, row, now):
     return True
 
 
-def sweep(c, now=None, only=None, cards=None):
+def sweep(c, now=None, only=None, cards=None, unseen=()):
     """판정 → stalls 테이블 동기화. 새 정체 = 행 추가 + stall.detected 이벤트(notify 대상)
     + 카드 코멘트, 사라진 정체 = resolved_at + stall.resolved 이벤트. 같은 키의 열린
     정체는 갱신만 한다(중복 억제). 호출부가 트랜잭션·커밋을 책임진다.
-    only·cards를 주면 그 규칙과 카드만 판정하고 나머지 열린 정체는 건드리지 않는다."""
+    only·cards를 주면 그 규칙과 카드만 판정하고 나머지 열린 정체는 건드리지 않는다.
+    unseen의 카드는 CI를 아직 모르므로 CI_RULES를 이번에는 판정하지 않는다(다음 관측에 맡긴다)."""
     from service import log_event, record_comment
     now = now or datetime.now(timezone.utc)
     ts = fmt_ts(now)
-    found = {f["key"]: f for f in evaluate(c, now, only, cards)}
+    def waits(rule, issue_id):
+        return issue_id in unseen and rule in CI_RULES
+    found = {f["key"]: f for f in evaluate(c, now, only, cards) if not waits(f["rule"], f["issue_id"])}
     open_rows = {r["key"]: dict(r) for r in
                  c.execute("SELECT * FROM stalls WHERE resolved_at IS NULL")
                  if (not only or r["rule"] in only)
-                 and (cards is None or r["issue_id"] in cards)}
+                 and (cards is None or r["issue_id"] in cards)
+                 and not waits(r["rule"], r["issue_id"])}
     detected, resolved = [], []
     for key, f in found.items():
         if key in open_rows:
@@ -840,13 +864,12 @@ def _recorded_waits(c, now, states=()):
         dues = [_due(r["unknown_since"], "review-not-issued"),
                 _due(r["since"], "ci-running-long") if r["state"] == "pending" else None,
                 _due(r["since"], "review-not-issued") if r["state"] in states else None]
-        if any(d and d <= now for d in dues) and r["subject"] == subject(dbmod.to_dict(
-                c.execute("SELECT * FROM issues WHERE id=?", (r["issue_id"],)).fetchone())):
+        if any(d and d <= now for d in dues) and r["subject"] == _current_subject(c, r["issue_id"]):
             out.add(r["issue_id"])
     return out
 
 
-def observe(c, observed, now=None):
+def observe(c, observed, now=None, at=None):
     """probe 한 주기의 관측을 기록하고 판정한다.
 
     기록하기 전에, 남아 있던 기록의 기한이 이미 지났는지부터 본다(AHN9). probe가 멈췄다 돌아온
@@ -854,8 +877,7 @@ def observe(c, observed, now=None):
     now = now or datetime.now(timezone.utc)
     cards = _recorded_waits(c, now, ("passed", "skipped", "failed")) & set(observed)
     late = sweep(c, now, CI_RULES, cards) if cards else {"detected": [], "resolved": []}
-    record_ci(c, observed, now)
-    out = sweep(c, now)
+    out = sweep(c, now, unseen=record_ci(c, observed, now, at))
     return {"detected": late["detected"] + out["detected"],
             "resolved": late["resolved"] + out["resolved"], "open": out["open"]}
 

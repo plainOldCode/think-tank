@@ -21,6 +21,7 @@ class CiObservation(BaseModel):
 
 class SweepIn(BaseModel):
     ci: dict[str, CiObservation] = {}
+    at: float | None = None  # 이 관측을 시작한 때(epoch 초)
 
 
 @router.post("/stalls/sweep", summary="Evaluate stall rules now (probe calls this every cycle)",
@@ -28,11 +29,13 @@ class SweepIn(BaseModel):
                          "stall.detected 이벤트(notify_hook 에이전트 즉시 웹훅, kind=stall)와 카드 "
                          "코멘트, 사라진 정체는 stall.resolved 이벤트. 같은 정체는 키로 중복 억제. "
                          "본문 ci(선택): probe가 이번 주기에 본 카드별 CI 상태 {카드: {subject, state}} — "
-                         "상태가 시작된 시각을 기록해 review-not-issued·ci-running-long 판정에 쓴다(AHN9).")
+                         "상태가 시작된 시각을 기록해 review-not-issued·ci-running-long 판정에 쓴다(AHN9). "
+                         "현재 제출물의 관측만 받고, at(관측을 시작한 때, epoch 초)이 기록보다 앞서면 버린다.")
 def sweep(body: SweepIn | None = None, ctx: Ctx = Depends(get_ctx)):
     with ctx.con() as c:
         c.execute("BEGIN IMMEDIATE")
-        out = stalls.observe(c, {k: v.model_dump() for k, v in body.ci.items()} if body else {})
+        body = body or SweepIn()
+        out = stalls.observe(c, {k: v.model_dump() for k, v in body.ci.items()}, at=body.at)
     stalls.swept(ctx.db_path)
     return {"detected": [f["key"] for f in out["detected"]],
             "resolved": [r["key"] for r in out["resolved"]], "open": out["open"]}

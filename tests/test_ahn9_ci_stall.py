@@ -977,6 +977,139 @@ def test_old_record_does_not_silence_a_new_submission(client, world):
     assert world.alerts(issue) == [NOT_ISSUED]
 
 
+# --- 관측은 늦거나 거듭 올 수 있다(리뷰 22550) ---
+
+@pytest.fixture
+def sent(world, monkeypatch):
+    """probe가 보낸 /stalls/sweep 본문들. before에 함수를 넣으면 보내기 직전에 한 번 부른다."""
+    class Sent(list):
+        before = None
+    out, api = Sent(), world.api
+
+    def capture(url, path, method="GET", body=None):
+        if path == "/stalls/sweep":
+            out.append(body)
+            hook, out.before = out.before, None
+            if hook:
+                hook()
+        return api(url, path, method, body)
+    monkeypatch.setattr(core, "api", capture)
+    return out
+
+
+def ci_rows(client):
+    con = sqlite3.connect(client.app.state.db_path)
+    try:
+        return con.execute("SELECT * FROM ci_states ORDER BY issue_id").fetchall()
+    finally:
+        con.close()
+
+
+def test_late_observation_of_the_previous_submission_is_ignored(client, world, sent):
+    issue = card(client)
+    world.cycle(RUN)
+    resubmit(client, world.get(issue), commands="v2")
+    world.cycle()
+    world.age(10)
+    rows = ci_rows(client)
+    r = client.post("/stalls/sweep", json=sent[0])
+    assert r.status_code == 200 and r.json()["detected"] == [] and ci_rows(client) == rows
+    world.cycle()
+    world.age(21)
+    world.cycle()
+    assert world.alerts(issue) == [SLOW]
+
+
+@pytest.mark.parametrize("old,new", [(RUN, OK), (OK, RUN), (None, RUN), (RUN, None)], ids=str)
+def test_late_observation_of_the_same_submission_is_ignored(client, world, sent, old, new):
+    card(client)
+    world.cycle(old)
+    world.cycle(new)
+    rows = ci_rows(client)
+    assert client.post("/stalls/sweep", json=sent[0]).status_code == 200
+    assert ci_rows(client) == rows
+
+
+@pytest.mark.parametrize("change", ["assignee", "acceptance", "resubmit"])
+def test_card_changed_between_observation_and_delivery(client, world, sent, change):
+    """관측한 뒤 보내기 전에 제출물이 바뀌었다. 새 제출물의 CI는 아직 모르므로 다음 관측까지 미룬다."""
+    issue = card(client)
+    world.cycle(RUN)
+    world.age(10)
+
+    def edit():
+        if change == "resubmit":
+            resubmit(client, world.get(issue), commands="v2")
+        else:
+            body = {change: {"assignee": "other", "acceptance": "완료 기준: 바뀜"}[change]}
+            assert client.patch(f"/issues/{issue['id']}", json=body).status_code == 200
+    sent.before = edit
+    world.cycle()
+    assert world.alerts(issue) == [] and sent[-1]["ci"][issue["id"]]["subject"] != world.get(issue)["review_subject"]
+    world.cycle()
+    assert world.alerts(issue) == [] and record(client, issue) == ("pending", 0)
+    world.age(31)
+    world.cycle()
+    assert world.alerts(issue) == [SLOW]
+
+
+def test_late_observation_is_ignored_when_the_subject_comes_back(client, world, sent):
+    """담당자를 바꿨다 되돌리면 옛 관측의 제출물이 다시 현재 것이 된다. 그래도 옛 관측이다."""
+    issue = card(client)
+    owner = world.get(issue)["assignee"]
+    world.cycle(OK)
+    for name in ("other", owner):
+        client.patch(f"/issues/{issue['id']}", json={"assignee": name})
+        if name != owner:
+            world.cycle(RUN)
+    rows = ci_rows(client)
+    assert sent[0]["ci"][issue["id"]]["subject"] == world.get(issue)["review_subject"]
+    world.age(6)
+    client.post("/stalls/sweep", json=sent[0])
+    assert ci_rows(client)[0][:3] == rows[0][:3] and world.alerts(issue) == []
+
+
+def test_undecided_card_keeps_its_open_stall_and_others_are_judged(client, world, sent):
+    issue, other = card(client), card(client)
+    world.cycle(OK)
+    world.age(6)
+    world.cycle()
+    assert world.alerts(issue) == world.alerts(other) == [NOT_ISSUED]
+    sent.before = lambda: client.patch(f"/issues/{issue['id']}", json={"assignee": "other"})
+    world.cycle(RUN)
+    assert not world.stalls(issue)[0]["resolved_at"] and world.stalls(other)[0]["resolved_at"]
+    world.cycle()
+    assert world.stalls(issue)[0]["resolved_at"] and world.alerts(issue) == [NOT_ISSUED]
+
+
+def test_observation_of_an_unknown_card_is_not_stored(client, world):
+    body = {"ci": {"NOPE": {"subject": "TT#NOPE@a1/0", "state": "pending"}}}
+    assert client.post("/stalls/sweep", json=body).status_code == 200 and ci_rows(client) == []
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_replaying_any_earlier_observation_changes_nothing(client, world, sent, seed):
+    """관측, 시간, 재제출, 담당자 변경을 무작위로 섞고, 그때까지 보낸 본문 아무것이나 다시 보낸다."""
+    rng = random.Random(seed)
+    issue = card(client)
+    for _ in range(25):
+        step = rng.choice(["cycle"] * 4 + ["resubmit", "assignee"])
+        if step == "cycle":
+            world.cycle(rng.choice([RUN, RUN, OK, None, ["CANCELLED"]]))
+        elif step == "resubmit":
+            resubmit(client, world.get(issue), commands=f"v{rng.random()}")
+        else:
+            client.patch(f"/issues/{issue['id']}", json={"assignee": rng.choice(["worker", "other"])})
+        world.age(rng.choice([0, 1, 4, 12]))
+        if not sent:
+            continue
+        world.sweep()
+        rows, alerts = ci_rows(client), world.alerts(issue)
+        for body in rng.sample(list(sent), min(3, len(sent))):
+            assert client.post("/stalls/sweep", json=body).status_code == 200
+            assert ci_rows(client) == rows and world.alerts(issue) == alerts, (seed, step)
+
+
 # --- 기준 7: 보류는 그대로, 이유만 나뉜다 ---
 
 HOLDS = [(RUN, "CI 진행 중"), (BAD, "CI 실패"), (None, "CI 조회 실패"), (["SUCCESS", "SKIPPED"], "CI 건너뜀"),
