@@ -163,6 +163,13 @@ on every code PR). Cite it as an evidence block, e.g.
 Run the full suite yourself only when CI is unavailable for that head or you changed shared
 fixtures/test infrastructure.
 
+**Tests that can fail (SCKM).** Before submitting, break one key condition you changed on purpose,
+confirm that its tests fail, then restore it. A test that still passes is not evidence. Run only
+the related tests for this. Never compute an expected value the same way the implementation does.
+
+**Every way in (SCKM).** For each acceptance item, list every way to reach it and check each one,
+including missing values, rejection, failure and reopening.
+
 **Reviewer reproductions (FM5K).** When a request-changes verdict includes a reproduction (command,
 test or input), run it unchanged before and after your fix and put both results in evidence blocks.
 Changing its conditions (timing, batching, input values) does not count as a rerun. If you cannot
