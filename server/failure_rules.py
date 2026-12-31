@@ -65,8 +65,8 @@ FAILURE_RULES = (
                  "묶인 다른 카드(done·cancelled 제외) 중 이 PR의 현재 head로 승인되지 않은 것이 있음",
      "default": "병합하지 않고 [tt-bundle-hold-…]에 기다리는 카드·상태·푸는 방법 기록(내용이 바뀔 때만 "
                 "다시). 묶인 카드 조회 실패는 병합 없이 다음 사이클에 재확인, TT에 없는 제목 ID의 404만 무시",
-     "handling": HANDLING_R, "wired": "server/probe/tt_lifecycle.py _bundle_waiting/_bundle_status/"
-                                      "_bundle_cards/_target_problem/_note_bundle_hold (TT MB4S5SAC-0420)",
+     "handling": HANDLING_R, "wired": "server/probe/tt_lifecycle.py _bundle_view/_bundle_status/"
+                                      "_target_problem/_note_bundle_hold (TT MB4S5SAC-0420)",
      "agg": "6(2026-12-29~31 HiCARES 병합)", "note": "카드 한 장에 PR 하나가 기본, 이 검사는 안전망"},
 
     {"code": "evidence_rejected",

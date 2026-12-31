@@ -51,8 +51,9 @@ while describing a different commit in prose.
   Otherwise the approved card gets a `tt-bundle-hold` comment listing the waiting
   cards and their status, repeated only when that list changes. If a card is only
   mentioned for reference, remove its ID from the PR title. The check uses only what
-  it reads at that moment and keeps no memory between cycles; right before merging it
-  reads the review list, the bundled cards and then the starting card again. List pages
+  it reads at that moment and keeps no memory between cycles. It reads the PR, the review
+  list and every bundled card (done/cancelled ones included, they can be reopened) twice
+  and merges only if both reads agree. List pages
   overlap by one card, so a list that changes while it is read is refused, not cut short. A failed lookup or an
   incomplete response never merges and is retried next cycle; only a title ID that TT
   does not list anywhere (404) is ignored. A new push still requires every card to

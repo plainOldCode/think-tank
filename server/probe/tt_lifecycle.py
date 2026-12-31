@@ -426,19 +426,23 @@ def _checked(issue, iid):
     return issue
 
 
-def _bundle_cards(core, url, mine, target, observed, review):
-    """같은 PR에 묶인 다른 카드 중 done·cancelled가 아닌 것. review는 review 카드의 _card_rows.
+def _bundle_view(core, url, act, target, observed):
+    """MB4S5SAC-0420 — 병합 판정에 쓰는 카드를 모두 한 번씩 읽는다.
 
-    PR 제목의 카드 ID, 보고가 이 PR을 가리키는 review 카드, 브랜치 이름으로 이 PR에 자동
-    연결되는 review 카드를 합친다(#772는 보고가, 제목에서 빠진 카드는 제목이 놓친다).
-    매번 지금 읽은 응답만으로 정하고 앞선 주기의 기억은 쓰지 않는다. TT 어디에도 없는
-    제목 ID(404)만 무시하고, 그 밖의 조회 실패나 불완전한 응답은 예외로 올려 이번 주기의
-    병합을 막는다."""
+    (시작 카드, {카드: (version, 막는 이유)})를 돌려준다. 시작 카드가 더는 승인 상태가 아니면
+    (None, {}). 묶인 카드는 PR 제목의 카드 ID, 보고가 이 PR을 가리키는 review 카드, 브랜치
+    이름으로 자동 연결되는 review 카드다(#772는 보고가, 제목에서 빠진 카드는 제목이 놓친다).
+    done·cancelled는 막지 않지만, 확인하는 사이 다시 열릴 수 있어 결과에는 남긴다.
+
+    TT 어디에도 없는 제목 ID(404)만 무시한다. 그 밖의 조회 실패나 불완전한 응답은 예외로
+    올려 이번 주기의 병합을 막는다."""
     if not all(isinstance(observed.get(k), str) for k in ("title", "branch")):
         raise ValueError("PR 제목이나 브랜치를 읽지 못함 — 병합 보류")
-    titled = set(title_card_ids(observed["title"])) - {mine}
+    mine = act["issue"]
+    titled = set(title_card_ids(observed["title"]))
     branch = title_card_ids(observed["branch"])
-    cards = []
+    review = _card_rows(core, url, "state=review&")
+    view, shared = {}, False
     for other in sorted((titled | review.keys()) - {mine}):
         try:
             issue = _checked(core.api(url, f"/issues/{other}"), other)
@@ -449,34 +453,17 @@ def _bundle_cards(core, url, mine, target, observed, review):
         if other in review and issue["review_subject"] != review[other]:
             raise ValueError(f"{other} 카드가 읽는 사이 바뀜 — 병합 보류")
         spec = (issue["completion_report"] or {}).get("delivery") or {}
-        if issue["state"] not in ("done", "cancelled") and (
-                other in titled or _same_pr(spec, target) or (other in branch and not spec)):
-            cards.append(issue)
-    return cards
-
-
-def _bundle_waiting(core, url, issue, target, observed):
-    """MB4S5SAC-0420 — 묶인 카드가 있을 때 병합을 막는 [(카드, 이유)].
-
-    병합을 시작하는 카드도 같은 기준이다. 묶인 카드가 없으면 기존 단일 카드 규칙을 따른다."""
-    review = _card_rows(core, url, "state=review&")
-    cards = _bundle_cards(core, url, issue["id"], target, observed, review)
-    waiting = [(c["id"], _bundle_status(core, c, target, observed)) for c in cards]
-    if cards:
-        _checked(issue, issue["id"])
-        waiting.append((issue["id"], _target_problem(issue, target, observed)))
-    waiting = sorted((card, why) for card, why in waiting if why)
-    if not waiting:
-        # 차례로 읽는 사이 새 카드가 제출되거나 앞서 읽은 카드가 바뀔 수 있다. 병합하기 전에
-        # 한 번 더 본다. review에서 빠진 카드는 여기서 막지 않는다(묶인 카드면 아래에서 걸린다).
-        if not _card_rows(core, url, "state=review&").items() <= review.items():
-            raise ValueError("확인하는 사이 새로 제출된 카드가 있음 — 병합 보류")
-        for c in cards:
-            again = _checked(core.api(url, f"/issues/{c['id']}"), c["id"])
-            if again["review_subject"] != c["review_subject"] or \
-                    _bundle_status(core, again, target, observed):
-                raise ValueError(f"{c['id']} 카드가 확인하는 사이 바뀜 — 병합 보류")
-    return waiting
+        if other in titled or _same_pr(spec, target) or (other in branch and not spec):
+            finished = issue["state"] in ("done", "cancelled")
+            shared = shared or not finished
+            view[other] = (issue["version"],
+                           None if finished else _bundle_status(core, issue, target, observed))
+    start = _approved_now(core, url, act)
+    if start is None:
+        return None, {}
+    # 시작 카드도 같은 기준이다. 기다릴 다른 카드가 없으면 기존 단일 카드 규칙을 따른다.
+    view[mine] = (start["version"], _target_problem(start, target, observed) if shared else None)
+    return start, view
 
 
 def _note_bundle_hold(core, url, issue, waiting):
@@ -541,14 +528,24 @@ def _exec_verify_or_deliver(core, url, act, cur):
         if observed["state"] == "OPEN":
             if _high_risk_hold(core, url, fresh):
                 return
-            waiting = _bundle_waiting(core, url, fresh, target, observed)
-            # 0420 — 묶음을 읽는 동안 이 카드가 바뀌었을 수 있다. 외부 쓰기 직전에 다시 본다.
-            fresh = _approved_now(core, url, act)
-            if fresh is None or _high_risk_hold(core, url, fresh):
-                return
-            if waiting:
-                _note_bundle_hold(core, url, fresh, waiting)
-                return
+            # 0420 — 차례로 읽는 동안 앞서 읽은 것이 바뀔 수 있다. PR과 카드를 모두 두 번 읽어
+            # 결과가 같을 때만 병합한다. 그러면 첫 번째를 다 읽은 순간에 조건이 모두 맞았다.
+            first = None
+            for _ in range(2):
+                if first is not None:
+                    observed = providers.inspect_delivery(target, core.gh_json)
+                    if readiness(target, observed, pids) or observed["state"] != "OPEN":
+                        return
+                fresh, view = _bundle_view(core, url, act, target, observed)
+                if fresh is None or _high_risk_hold(core, url, fresh):
+                    return
+                waiting = sorted((card, why) for card, (_, why) in view.items() if why)
+                if waiting:
+                    _note_bundle_hold(core, url, fresh, waiting)
+                    return
+                if first is not None and view != first:
+                    raise ValueError("확인하는 사이 묶인 카드가 바뀜 — 병합 보류")
+                first = view
             providers.merge_delivery(target, core.gh_exec, head=observed.get("head_sha"))
             observed = providers.inspect_delivery(target, core.gh_json)
         if observed.get("state") != "MERGED" or readiness(target, observed, pids):

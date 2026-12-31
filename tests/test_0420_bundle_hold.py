@@ -6,6 +6,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 import random
+import sqlite3
 import urllib.error
 
 import pytest
@@ -31,6 +32,7 @@ class World:
     def __init__(self, client, monkeypatch):
         self.client, self.merges, self.fail = client, [], {}
         self.title, self.branch, self.merged, self.gets = "", "feature-x", False, []
+        self.head, self.ci = HEAD, "SUCCESS"
         monkeypatch.setattr(core, "gh_json", self.gh)
         monkeypatch.setattr(core, "gh_exec", self.merge)
         monkeypatch.setattr(core, "api", self.api)
@@ -41,8 +43,8 @@ class World:
 
     def gh(self, *args):
         if args[:2] == ("pr", "checks"):
-            return [{"name": "ci", "state": "SUCCESS"}]
-        info = {"state": "MERGED" if self.merged else "OPEN", "headRefOid": HEAD,
+            return [{"name": "ci", "state": self.ci}]
+        info = {"state": "MERGED" if self.merged else "OPEN", "headRefOid": self.head,
                 "baseRefName": "main", "isDraft": False, "title": self.title,
                 "headRefName": self.branch,
                 "mergeCommit": {"oid": "b" * 40} if self.merged else None,
@@ -489,86 +491,125 @@ def test_no_single_bad_response_opens_the_gate(client, world, monkeypatch, found
     assert len(world.merges) == 1
 
 
+def patched(name, **body):
+    def change(client, world, cards):
+        r = client.patch(f"/issues/{cards[name]['id']}", json=body)
+        assert r.status_code == 200, r.text
+    return change
+
+
+# 판정이 끝나기 전에 일어날 수 있는 변경 — (바꾸는 일, 마지막으로 읽는 곳). 읽는 곳은 카드 이름이나 조회 이름이다.
 CHANGES = {
-    "resubmit": lambda c, w, x: resubmit(c, w.get(x), SPEC),
-    "reject": lambda c, w, x: approve(c, w.get(x), "request-changes"),
-    "archive": lambda c, w, x: c.patch(f"/issues/{x['id']}", json={"archived": True}),
-    "reopen": lambda c, w, x: c.patch(f"/issues/{x['id']}", json={"state": "todo"}),
-    "high-risk": lambda c, w, x: c.patch(f"/issues/{x['id']}", json={"labels": ["risk:security"]}),
+    "start-resubmit": (lambda c, w, x: resubmit(c, w.get(x["start"]), SPEC), "start"),
+    "start-reject": (lambda c, w, x: approve(c, w.get(x["start"]), "request-changes"), "start"),
+    "start-archive": (patched("start", archived=True), "start"),
+    "start-reopen": (patched("start", state="todo"), "start"),
+    "start-high-risk": (patched("start", labels=["risk:security"]), "start"),
+    "sibling-resubmit": (lambda c, w, x: resubmit(c, w.get(x["sibling"]), SPEC), "sibling"),
+    "sibling-reject": (lambda c, w, x: approve(c, w.get(x["sibling"]), "request-changes"), "sibling"),
+    "sibling-archive": (patched("sibling", archived=True), "sibling"),
+    "sibling-reopen": (patched("sibling", state="todo"), "sibling"),
+    "cancelled-reopen": (patched("cancelled", state="todo"), "cancelled"),
+    "done-reopen": (patched("done", state="todo"), "done"),
+    "new-card": (lambda c, w, x: card(c, "request-changes"), "review-list"),
+    "retitled": (lambda c, w, x: w.titled(*x.values()), "pr-view"),
+    "branch": (lambda c, w, x: setattr(w, "branch", f"tt/{x['linked']['id']}-x"), "pr-view"),
+    "push": (lambda c, w, x: setattr(w, "head", OLD_HEAD["head_sha"]), "pr-view"),
+    "human-merge": (lambda c, w, x: setattr(w, "merged", True), "pr-view"),
+    "ci-red": (lambda c, w, x: setattr(w, "ci", "FAILURE"), "pr-checks"),
 }
 
 
-@pytest.mark.parametrize("who,change", [
-    *(("start", k) for k in CHANGES), *(("sibling", k) for k in CHANGES if k != "high-risk")])
-def test_change_during_the_check_is_never_missed(client, world, monkeypatch, who, change):
-    """판정이 읽는 모든 시점에 카드를 바꿔 본다. 그 카드를 마지막으로 읽기 전의 변경은 놓치지 않는다."""
-    api = world.api
-    monkeypatch.setattr(core, "gh_exec", lambda *a: world.merges.append(a))  # 병합은 세기만 한다
+@pytest.mark.parametrize("change", CHANGES)
+def test_change_during_the_check_is_never_missed(client, world, monkeypatch, change):
+    """판정이 읽는 모든 시점에 PR과 카드를 바꿔 본다. 마지막으로 읽기 전의 변경은 놓치지 않는다."""
+    cards = {"start": card(client, "approve"), "sibling": card(client, "approve"),
+             "cancelled": mk(client, title="취소"), "done": mk(client, title="끝남")}
+    world.titled(*cards.values())
+    cards |= {"linked": submitted(client), "untitled": mk(client, title="제목에 없음")}
+    path = client.app.state.db_path
+    with db.connect(path) as con:
+        for name in ("cancelled", "done"):
+            con.execute("UPDATE issues SET state=? WHERE id=?", (name, cards[name]["id"]))
+    act = next(a for a in core.decide({**snap(world.get(cards["start"])), "delivery_context": {
+        cards["start"]["id"]: observation()}}) if a["action"] == "tt-deliver")
+    pr = dict(title=world.title, branch=world.branch, head=world.head, ci=world.ci, merged=False)
+    saved = sqlite3.connect(":memory:")
+    with db.connect(path) as con:
+        con.backup(saved)
+    names = {f"/issues/{c['id']}": name for name, c in cards.items()}
+    api, gh, (apply, last_read) = world.api, world.gh, CHANGES[change]
 
     def attempt(at=None):
-        """at번째 조회 직전에 카드를 바꾸고 (조회 경로, 바꾼 카드, 병합 횟수)를 돌려준다."""
-        cards = [card(client, "approve") for _ in range(3)]
-        world.titled(*cards)
-        # 형제는 먼저 읽히는 카드여야 뒤이은 조회 사이의 변경을 볼 수 있다
-        target = cards[0] if who == "start" else min(cards[1:], key=lambda c: c["id"])
-        act = next(a for a in core.decide({**snap(world.get(cards[0])), "delivery_context": {
-            cards[0]["id"]: observation()}}) if a["action"] == "tt-deliver")
-        paths, before = [], len(world.merges)
+        """처음 상태로 되돌리고 at번째 조회 직전에 바꾼 뒤 (읽은 순서, 병합 횟수)를 돌려준다."""
+        with db.connect(path) as con:
+            saved.backup(con)
+        vars(world).update(pr, merges=[])
+        reads = []
 
-        def changing(url, path, method="GET", body=None):
+        def read(name):
+            if len(reads) == at:
+                apply(client, world, cards)
+            reads.append(name)
+
+        def tt(url, p, method="GET", body=None):
             if method == "GET":
-                if len(paths) == at:
-                    CHANGES[change](client, world, target)
-                paths.append(path)
-            return api(url, path, method, body)
+                read(names.get(p, "review-list" if "state=review" in p else p))
+            return api(url, p, method, body)
 
-        monkeypatch.setattr(core, "api", changing)
+        def github(*args):
+            read("-".join(args[:2]))
+            return gh(*args)
+
+        def merge(*args):  # 병합은 세기만 한다. 병합 뒤의 조회는 판정이 아니므로 뺀다
+            world.merges.append(list(reads))
+
+        monkeypatch.setattr(core, "api", tt)
+        monkeypatch.setattr(core, "gh_json", github)
+        monkeypatch.setattr(core, "gh_exec", merge)
         core.execute("http://tt", act)
-        for c in cards:  # 다음 시도에 섞이지 않게 정리한다
-            client.patch(f"/issues/{c['id']}", json={"state": "cancelled"})
-        return paths, f"/issues/{target['id']}", len(world.merges) - before
+        return world.merges[0] if world.merges else reads, len(world.merges)
 
-    paths, mine, merged = attempt()
+    reads, merged = attempt()
     assert merged == 1  # 대조: 바뀌지 않으면 병합한다
-    last = max(i for i, p in enumerate(paths) if p == mine)
-    assert last >= len(paths) - 3  # 병합 직전에 다시 읽는다
+    once = {r for r in reads if reads.count(r) < 2}
+    assert not once, f"한 번만 읽고 병합함: {once}"
+    second = len(reads) - 1 - reads[::-1].index("pr-view")  # 두 번째로 읽기 시작한 때
+    assert set(reads[:second]) == set(reads[second:]) and reads[-1] == "start"
+    last = len(reads) - 1 - reads[::-1].index(last_read)
     for at in range(last + 1):
-        assert attempt(at)[2] == 0, f"{at}번째 조회 전 {who} {change}: 병합됨"
+        assert attempt(at)[1] == 0, f"{at}번째 조회({reads[at]}) 전 {change}: 병합됨"
 
 
-def test_card_submitted_during_the_check_is_never_missed(client, world, monkeypatch):
-    """제목에 없는 카드가 확인하는 사이 이 PR로 제출돼도, 마지막 목록 조회 전이면 막는다."""
-    api = world.api
-    monkeypatch.setattr(core, "gh_exec", lambda *a: world.merges.append(a))
-    card(client, None, OLD_PR)  # 무관한 카드의 상세를 읽는 동안에도 새 제출이 들어올 수 있다
+@pytest.mark.parametrize("final", ["cancelled", "approve"])
+def test_reopened_title_card_waits_then_merges_once(client, world, monkeypatch, final):
+    """취소된 제목 카드를 읽은 직후 다시 열면 기다리고, 끝나거나 승인되면 한 번 병합한다."""
+    ok, other = card(client, "approve"), mk(client, title="배포")
+    client.patch(f"/issues/{other['id']}", json={"state": "cancelled"})
+    world.titled(ok, other)
+    api, reopened = world.api, []
 
-    def attempt(at=None, siblings=1):
-        cards = [card(client, "approve") for _ in range(1 + siblings)]
-        world.titled(*cards)
-        act = next(a for a in core.decide({**snap(world.get(cards[0])), "delivery_context": {
-            cards[0]["id"]: observation()}}) if a["action"] == "tt-deliver")
-        paths, before = [], len(world.merges)
+    def reopen_after_first_read(url, path, method="GET", body=None):
+        out = api(url, path, method, body)
+        if method == "GET" and path == f"/issues/{other['id']}" and not reopened:
+            assert out["state"] == "cancelled"
+            reopened.append(client.patch(path, json={"state": "todo"}).status_code)
+        return out
 
-        def changing(url, path, method="GET", body=None):
-            if method == "GET":
-                if len(paths) == at:
-                    cards.append(card(client, "request-changes"))
-                paths.append(path)
-            return api(url, path, method, body)
-
-        monkeypatch.setattr(core, "api", changing)
-        core.execute("http://tt", act)
-        for c in cards:
-            client.patch(f"/issues/{c['id']}", json={"state": "cancelled"})
-        return paths, len(world.merges) - before
-
-    for siblings in (0, 1):  # 카드가 하나뿐이던 PR도 그 사이 묶음이 될 수 있다
-        paths, merged = attempt(siblings=siblings)
-        assert merged == 1
-        last = max(i for i, p in enumerate(paths) if "state=review" in p)
-        assert len(paths) - 1 - last == siblings + 1  # 그 뒤로는 묶인 카드와 시작 카드만 읽는다
-        for at in range(last):
-            assert attempt(at, siblings)[1] == 0, f"{at}번째 조회 전 제출: 병합됨"
+    monkeypatch.setattr(core, "api", reopen_after_first_read)
+    for _ in range(2):
+        assert world.turn(ok)["state"] == "review" and not world.merges
+    [hold] = world.holds(ok)
+    assert reopened == [200] and f"{other['id']}: 제출 전" in hold
+    if final == "cancelled":
+        client.patch(f"/issues/{other['id']}", json={"state": "cancelled"})
+    else:
+        with patch("test_tt_lifecycle.mk", lambda *a, **k: other):  # 그 카드를 수령해 제출한다
+            approve(client, resubmit(client, submitted(client), SPEC))
+        assert world.get(other)["state"] == "review"
+    assert world.turn(ok)["state"] == "done" and len(world.merges) == 1
+    if final == "approve":
+        assert world.turn(other)["state"] == "done" and len(world.merges) == 1
 
 
 def small_pages(world, size, before_page=lambda path: None):
@@ -773,4 +814,4 @@ def test_docs_describe_bundle_hold():
     for name in ("gate-failure-rules.md", "tt-submission-review.md"):
         assert "tt-bundle-hold" in (docs / name).read_text(), name
     row = failure_rules.get("bundle_waiting")
-    assert row and row["handling"] == "R" and "_bundle_waiting" in row["wired"]
+    assert row and row["handling"] == "R" and "_bundle_view" in row["wired"]
