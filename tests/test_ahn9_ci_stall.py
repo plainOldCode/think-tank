@@ -2,6 +2,7 @@
 
 probe 한 주기(run_once: 관측 → 판정 → 실행 → 정체 판정)를 실제 서버 API로 돌리고 gh만 흉내 낸다.
 시간은 서버에 남은 시각을 뒤로 밀어(age) 흘려보낸다."""
+import itertools
 import random
 import re
 import sqlite3
@@ -17,7 +18,7 @@ import probe.cards as cards
 import probe.core as core
 import stalls
 from app import create_app
-from delivery import readiness
+from delivery import ci_state, readiness
 from probe.providers import inspect_delivery
 from test_dksh_stalls import _hook_agent
 from test_pr_delivery import HEAD, SPEC, observation, resubmit
@@ -247,6 +248,98 @@ def test_auto_linked_pr_is_treated_the_same(client, world, monkeypatch):
     world.age(6)
     world.cycle()
     assert world.alerts(issue) == [NOT_ISSUED]
+
+
+# --- 기준 1·4: 끝난 체크와 도는 체크가 섞였을 때(리뷰 22442) ---
+
+CHECKS = {"pending": ["IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED", "EXPECTED"],
+          "failed": ["FAILURE", *ENDED_BADLY], "unknown": ["모르는값"],
+          "skipped": ["SKIPPED", "SKIPPING", "NEUTRAL"], "passed": ["SUCCESS"]}
+
+
+@pytest.mark.parametrize("rollup", [False, True])
+def test_every_mix_of_checks_is_running_until_the_last_one_ends(world, rollup):
+    """체크 상태 1~3개의 모든 조합. 하나라도 돌면 '진행 중'이고, 모두 성공일 때만 보류가 없다."""
+    world.rollup = rollup
+    kind = {s: k for k, states in CHECKS.items() for s in states}
+    for n in (1, 2, 3):
+        for states in itertools.combinations_with_replacement(kind, n):
+            world.ci = list(states)
+            seen = inspect_delivery(SPEC, world.gh)
+            kinds = {kind[s] for s in states}
+            assert ci_state(SPEC, seen) == next(k for k in CHECKS if k in kinds), states
+            assert (readiness(SPEC, seen) is None) == (kinds == {"passed"}), states
+            if "failed" in kinds:  # 보류 사유는 전과 같이 실패가 먼저다
+                assert readiness(SPEC, seen) == "CI 실패 — 완료 보류", states
+
+
+@pytest.mark.parametrize("rollup", [False, True])
+@pytest.mark.parametrize("ended", ["CANCELLED", "TIMED_OUT", "SKIPPED", "FAILURE", "FAILURE-noted"])
+def test_ci_is_running_while_any_check_runs(client, world, monkeypatch, ended, rollup):
+    if ended == "FAILURE":
+        monkeypatch.setenv("TT_CI_FIX_AGENT", "")
+    noted, ended, world.rollup = ended == "FAILURE-noted", ended.split("-")[0], rollup
+    issue = card(client)
+    world.cycle(RUN)
+    world.age(10)
+    world.cycle([ended, "IN_PROGRESS"])
+    assert len(world.probe_notes(issue, "[CI:fail]")) == noted  # 실패를 알리는 시점은 그대로
+    world.age(6)
+    world.cycle()
+    assert world.alerts(issue) == []
+    world.age(15)
+    world.cycle()
+    world.cycle()
+    assert world.alerts(issue) == [SLOW]
+    # 마지막 체크가 끝난 때부터 다시 5분을 센다. [CI:fail]이 나갔으면 알리지 않는다
+    world.cycle([ended, "SUCCESS"])
+    world.age(4)
+    world.cycle()
+    assert world.alerts(issue) == [SLOW] and world.stalls(issue, SLOW)[0]["resolved_at"]
+    world.age(2)
+    world.cycle()
+    assert world.alerts(issue) == ([SLOW] if noted else [SLOW, NOT_ISSUED])
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_random_ci_timelines_follow_the_criteria(client, world, seed):
+    """1분마다 관측하는 무작위 CI 흐름에서, 원래 체크 목록만으로 완료 기준을 다시 계산해 비교한다."""
+    rng = random.Random(seed)
+    issue = card(client)
+    kind = {s: k for k, states in CHECKS.items() for s in states}
+    ends = ["SUCCESS", "SUCCESS", "SKIPPED", "CANCELLED", "TIMED_OUT"]
+    checks, left, blind, kind_now, since, gap = [], 0, 0, None, 0, None
+    for t in range(60):
+        if left == 0:  # 다음 구간: 도는 구간은 길게, 끝난 구간은 짧게
+            running = kind_now != "pending" or rng.random() < 0.3
+            checks = [rng.choice(ends) for _ in range(2)] + (["IN_PROGRESS"] if running else [])
+            left = rng.choice([8, 20, 40]) if running else rng.choice([3, 8])
+        left -= 1
+        if blind == 0 and rng.random() < 0.08:
+            blind = rng.choice([1, 3, 7])
+        world.rollup = rng.random() < 0.5
+        world.cycle(None if blind else checks)
+        if blind:
+            blind -= 1
+            gap = t if gap is None else gap
+        else:
+            now_kind = next(k for k in CHECKS if k in {kind[s] for s in checks})
+            if now_kind != kind_now:
+                kind_now, since, told = now_kind, t, len(world.alerts(issue))
+            gap = None
+        opened = [s["rule"] for s in client.get("/stalls").json()["items"]]
+        where = (seed, t, checks, kind_now, since, gap, opened)
+        assert len(opened) <= 1, where
+        if kind_now == "pending":
+            if gap is None:
+                assert opened == ([SLOW] if t - since >= 30 else []), where
+            elif t - gap < 5:
+                assert NOT_ISSUED not in opened, where
+            if t - since >= 30 or (gap is not None and t - gap >= 5):
+                assert len(world.alerts(issue)) > told, where  # 기한이 지난 대기는 꼭 알렸다
+        elif kind_now:
+            assert opened == ([NOT_ISSUED] if t - since >= 5 else []), where
+        world.age(1)
 
 
 # --- 기준 2: CI가 끝난 뒤 ---

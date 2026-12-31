@@ -84,7 +84,10 @@ def _checks_state(checks):
 
 
 def ci_state(spec, observed, patch_ids=None):
-    """정체 판정에 넘길 CI 상태. CI가 아닌 이유로 보류됐거나 PR이 없으면 'other'."""
+    """정체 판정에 넘길 CI 상태. CI가 아닌 이유로 보류됐거나 PR이 없으면 'other'.
+
+    보류 사유는 막힌 까닭 하나만 고른다. 한 체크가 실패·취소됐어도 다른 체크가 돌고 있으면
+    사유는 'CI 실패'지만 CI는 아직 도는 중이다. 그래서 진행 여부는 체크 목록에서 직접 본다."""
     if spec.get("mode") != "pr":
         return "other"
     if not observed or observed.get("state") == "UNKNOWN":
@@ -93,6 +96,9 @@ def ci_state(spec, observed, patch_ids=None):
             (patch_ids or {}).get((spec.get("repo"), o.get("head_sha"))) for o in (spec, observed)):
         return "unknown"  # head가 바뀌었는데 같은 변경인지 비교할 patch-id를 못 읽었다
     reason = readiness(spec, observed, patch_ids)
+    if reason in CI_HOLDS.values() and any(
+            c.get("state") in _CHECK_RUNNING for c in observed.get("checks") or []):
+        return "pending"
     return "passed" if reason is None else next(
         (state for state, hold in CI_HOLDS.items() if hold == reason), "other")
 
