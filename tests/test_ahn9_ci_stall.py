@@ -83,7 +83,17 @@ class World:
         r = self.client.request(method, path, json=body)
         if r.status_code >= 400:
             raise urllib.error.HTTPError(path, r.status_code, r.text, {}, None)
+        if path == "/stalls/sweep":
+            self.check_open(r.json())
         return r.json()
+
+    def check_open(self, answer):
+        """판정 직후에는 응답·GET /stalls의 열린 수가 같고, 열린 CI 정체는 모두 현재 제출물의 것이다."""
+        now = self.client.get("/stalls").json()
+        assert answer["open"] == now["metrics"]["open"] == len(now["items"])
+        for s in now["items"]:
+            if s["rule"] in (NOT_ISSUED, SLOW):
+                assert s["key"].endswith(":" + self.get({"id": s["issue_id"]})["review_subject"][-12:]), s["key"]
 
     def cycle(self, ci="same"):
         if ci != "same":
@@ -1160,7 +1170,8 @@ def test_late_observation_is_ignored_when_the_subject_comes_back(client, world, 
     assert ci_rows(client)[0][:3] == rows[0][:3] and world.alerts(issue) == []
 
 
-def test_undecided_card_keeps_its_open_stall_and_others_are_judged(client, world, sent):
+def test_undecided_card_closes_the_stall_of_its_old_subject_and_others_are_judged(client, world, sent):
+    """담당자를 바꾸면 제출물이 달라진다. 앞 제출물의 정체는 새 관측을 기다리지 않고 해소한다(리뷰 22759)."""
     issue, other = card(client), card(client)
     world.cycle(OK)
     world.age(6)
@@ -1168,9 +1179,68 @@ def test_undecided_card_keeps_its_open_stall_and_others_are_judged(client, world
     assert world.alerts(issue) == world.alerts(other) == [NOT_ISSUED]
     sent.before = lambda: client.patch(f"/issues/{issue['id']}", json={"assignee": "other"})
     world.cycle(RUN)
-    assert not world.stalls(issue)[0]["resolved_at"] and world.stalls(other)[0]["resolved_at"]
+    assert world.stalls(issue)[0]["resolved_at"] and world.stalls(other)[0]["resolved_at"]
     world.cycle()
     assert world.stalls(issue)[0]["resolved_at"] and world.alerts(issue) == [NOT_ISSUED]
+
+
+@pytest.mark.parametrize("body", ["stale", "empty"])
+def test_undecided_card_keeps_the_open_stall_of_its_current_subject(client, world, sent, body):
+    """현재 제출물의 정체는 관측 없이 해소하지 않는다. 다음 관측이 정한다."""
+    issue = card(client)
+    world.cycle(RUN)
+    resubmit(client, world.get(issue), commands="v2")
+    world.age(6)
+    world.sweep()                               # 관측 없는 수동 판정이 새 제출물의 정체를 열었다
+    assert world.alerts(issue) == [NOT_ISSUED]
+    r = client.post("/stalls/sweep", json={"stale": sent[0], "empty": {"ci": {}}}[body])
+    assert r.json()["resolved"] == [] and not world.stalls(issue)[0]["resolved_at"]
+    world.check_open(r.json())
+    world.cycle()
+    assert world.stalls(issue)[0]["resolved_at"]
+
+
+@pytest.mark.parametrize("body", ["old-body", "empty-ci", "cycle"])
+@pytest.mark.parametrize("change", ["pr", "report", "assignee", "acceptance"])
+@pytest.mark.parametrize("ci,minutes,rule", [(RUN, 31, SLOW), (OK, 6, NOT_ISSUED), (None, 6, NOT_ISSUED)],
+                         ids=["running", "passed", "lookup-failed"])
+def test_stall_of_the_previous_submission_is_closed_before_the_first_observation(client, world, sent, ci, minutes,
+                                                                                 rule, change, body):
+    """앞 제출물의 정체와 권장 명령이 새 제출물에 남지 않는다(리뷰 22759)."""
+    issue = card(client)
+    path = f"/issues/{issue['id']}"
+    world.cycle(ci)
+    world.age(minutes)
+    world.cycle()
+    assert [s["rule"] for s in client.get("/stalls").json()["items"]] == [rule]
+
+    def edit():
+        if change == "pr":
+            resubmit(client, world.get(issue), dict(SPEC, number=125), commands="v2")
+        elif change == "report":
+            resubmit(client, world.get(issue), commands="v2")
+        else:
+            client.patch(path, json={"assignee": {"assignee": "other"},
+                                     "acceptance": {"acceptance": "완료 기준: 바뀜"}}[change])
+    if body == "cycle":
+        sent.before = edit
+        world.cycle(RUN)
+    else:
+        edit()
+        for _ in range(2):                      # 거듭 와도 한 번만 해소한다
+            r = client.post("/stalls/sweep", json={"old-body": sent[0], "empty-ci": {"ci": {}}}[body])
+            world.check_open(r.json())
+    assert client.get("/stalls").json()["items"] == [] and client.get(path + "/why-blocked").status_code == 409
+    kinds = [e["kind"] for e in client.get("/events?limit=1000").json()["events"]
+             if e["entity_id"] == issue["id"] and e["kind"].startswith("stall.")]
+    assert kinds == ["stall.detected", "stall.resolved"]
+    world.cycle(RUN)
+    assert world.alerts(issue) == [rule] and record(client, issue) == ("pending", 0)
+    world.age(31)
+    world.cycle()
+    assert world.alerts(issue) == [rule, SLOW]
+    if change == "pr":
+        assert "gh pr checks 125 --repo example/project" in client.get(path + "/why-blocked").json()["next_commands"]
 
 
 def test_undecided_card_is_still_judged_by_other_rules(client, world, sent):
@@ -1443,7 +1513,9 @@ def test_replaying_any_earlier_observation_changes_nothing(client, world, sent, 
         world.sweep()
         rows, alerts = ci_rows(client), world.alerts(issue)
         for body in rng.sample(list(sent), min(3, len(sent))):
-            assert client.post("/stalls/sweep", json=body).status_code == 200
+            r = client.post("/stalls/sweep", json=body)
+            assert r.status_code == 200
+            world.check_open(r.json())
             assert ci_rows(client) == rows and world.alerts(issue) == alerts, (seed, step)
 
 

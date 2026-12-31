@@ -802,23 +802,24 @@ def _needs_renotify(c, row, now):
     return True
 
 
-def sweep(c, now=None, only=None, cards=None, unseen=()):
+def sweep(c, now=None, only=None, cards=None, unseen=None):
     """판정 → stalls 테이블 동기화. 새 정체 = 행 추가 + stall.detected 이벤트(notify 대상)
     + 카드 코멘트, 사라진 정체 = resolved_at + stall.resolved 이벤트. 같은 키의 열린
     정체는 갱신만 한다(중복 억제). 호출부가 트랜잭션·커밋을 책임진다.
     only·cards를 주면 그 규칙과 카드만 판정하고 나머지 열린 정체는 건드리지 않는다.
-    unseen의 카드는 CI를 아직 모르므로 CI_RULES를 이번에는 판정하지 않는다(다음 관측에 맡긴다)."""
+    unseen {카드: 현재 제출물}은 CI를 아직 모르는 카드다. 그 제출물의 CI_RULES는 이번에 판정하지
+    않는다(다음 관측에 맡긴다). 앞 제출물의 열린 정체는 이미 끝난 일이므로 미루지 않고 해소한다.
+    open은 이번에 찾은 수가 아니라 실제로 열려 있는 정체의 수다."""
     from service import log_event, record_comment
     now = now or datetime.now(timezone.utc)
     ts = fmt_ts(now)
-    def waits(rule, issue_id):
-        return issue_id in unseen and rule in CI_RULES
-    found = {f["key"]: f for f in evaluate(c, now, only, cards) if not waits(f["rule"], f["issue_id"])}
+    waiting = {f"{rule}:{iid}:{current[-12:]}" for iid, current in (unseen or {}).items() for rule in CI_RULES}
+    found = {f["key"]: f for f in evaluate(c, now, only, cards) if f["key"] not in waiting}
     open_rows = {r["key"]: dict(r) for r in
                  c.execute("SELECT * FROM stalls WHERE resolved_at IS NULL")
                  if (not only or r["rule"] in only)
                  and (cards is None or r["issue_id"] in cards)
-                 and not waits(r["rule"], r["issue_id"])}
+                 and r["key"] not in waiting}
     detected, resolved = [], []
     for key, f in found.items():
         if key in open_rows:
@@ -851,7 +852,8 @@ def sweep(c, now=None, only=None, cards=None, unseen=()):
         log_event(c, "stall.resolved", "issue", row["issue_id"],
                   {"stall_id": row["id"], "key": key, "rule": row["rule"]})
         resolved.append({**row, "resolved_at": ts})
-    return {"detected": detected, "resolved": resolved, "open": len(found)}
+    left = c.execute("SELECT COUNT(*) FROM stalls WHERE resolved_at IS NULL").fetchone()[0]
+    return {"detected": detected, "resolved": resolved, "open": left}
 
 
 CI_RULES = ("review-not-issued", "ci-running-long")  # CI 기록(ci_states)으로 판정하는 규칙
@@ -874,14 +876,14 @@ def _recorded_waits(c, now, states=()):
 
 
 def _unseen(c):
-    """CI를 아직 모르는 카드 id들 — 현재 제출물의 관측이 한 번도 기록되지 않은 review 카드.
+    """CI를 아직 모르는 카드들 {id: 현재 제출물} — 현재 제출물의 관측이 한 번도 기록되지 않은 review 카드.
 
     기록이 없는 것은 'PR 없음'이 아니라 '아직 모름'이다. 관측을 버린 카드뿐 아니라, probe가 카드
     목록을 읽은 뒤 제출되어 관측에 아예 없는 카드도 있으므로 요청이 아니라 DB에서 찾는다."""
     rows = c.execute("SELECT i.id, s.subject FROM issues i LEFT JOIN ci_states s ON s.issue_id=i.id "
                      "WHERE i.state='review' AND i.archived=0").fetchall()
     current = {r["id"]: _current_subject(c, r["id"]) for r in rows}
-    return {r["id"] for r in rows if current[r["id"]] and current[r["id"]] != r["subject"]}
+    return {r["id"]: current[r["id"]] for r in rows if current[r["id"]] and current[r["id"]] != r["subject"]}
 
 
 def last_observed(c):
