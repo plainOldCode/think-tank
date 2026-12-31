@@ -900,26 +900,36 @@ def _probe_overdue_s():
     return max(300.0, 10.0 * interval) if interval > 0 else None
 
 
+def _watch_scope(c, db_path, now):
+    """watch가 지금 판정할 범위 (규칙들, 카드들). None은 전부. 판정할 것이 없으면 None."""
+    limit = _probe_overdue_s()
+    if limit is not None and time.monotonic() - _last_sweep.setdefault(db_path, time.monotonic()) >= limit:
+        return None, None
+    cards = _recorded_waits(c, now)
+    return (CI_RULES, cards) if cards else None
+
+
 def watch(c, db_path, now=None):
     """기한이 지난 '진행 중'과 조회 실패는 바로, 나머지는 probe가 멈췄을 때만 판정한다.
-    사이클이 도는 중에 전체를 판정하면 probe가 곧 처리할 일을 정체로 잡기 때문이다."""
-    now = now or datetime.now(timezone.utc)
-    limit = _probe_overdue_s()
-    last = _last_sweep.setdefault(db_path, time.monotonic())
-    only = cards = None
-    if limit is None or time.monotonic() - last < limit:
-        only, cards = CI_RULES, _recorded_waits(c, now)
-        if not cards:
-            return None  # 쓰기 잠금을 잡지 않는다
+    사이클이 도는 중에 전체를 판정하면 probe가 곧 처리할 일을 정체로 잡기 때문이다.
+
+    먼저 잠금 없이 보고 할 일이 없으면 그만둔다. 그때 고른 범위는 쓰지 않는다 — 잠금을 기다리는
+    사이 카드가 바뀌거나 probe가 돌아올 수 있으므로, 잠금을 얻은 뒤 시각부터 다시 정한다."""
+    if not _watch_scope(c, db_path, now or datetime.now(timezone.utc)):
+        return None  # 쓰기 잠금을 잡지 않는다
+    out = None
     try:
         c.execute("BEGIN IMMEDIATE")
-        out = sweep(c, now, only, cards)
+        now = now or datetime.now(timezone.utc)
+        scope = _watch_scope(c, db_path, now)
+        if scope:
+            out = sweep(c, now, *scope)
+            if scope[0] is None:  # 멈춘 동안에는 1분마다 다시 본다
+                _last_sweep[db_path] = time.monotonic() - _probe_overdue_s() + 60
         c.commit()
     except Exception:
         c.rollback()
         raise
-    if only is None:  # 멈춘 동안에는 1분마다 다시 본다
-        _last_sweep[db_path] = time.monotonic() - limit + 60
     return out
 
 

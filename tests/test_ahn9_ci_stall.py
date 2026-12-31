@@ -689,8 +689,10 @@ def test_other_rules_are_also_judged_when_the_probe_stops(client, world, monkeyp
         stalls._last_sweep[path] -= 299
         assert stalls.watch(con, path) is None and world.alerts(issue) == []
         stalls._last_sweep[path] -= 2
-        stalls.watch(con, path)
-        stalls.watch(con, path)
+        assert stalls.watch(con, path) is not None
+        assert stalls.watch(con, path) is None  # 멈춘 동안에도 전체 판정은 1분에 한 번이다
+        stalls._last_sweep[path] -= 61
+        assert stalls.watch(con, path) is not None
         assert world.alerts(issue) == [NOT_ISSUED]
         # probe를 쓰지 않는 서버는 전과 같이 스스로 판정하지 않는다
         other = card(client, {"mode": "report"})
@@ -701,6 +703,88 @@ def test_other_rules_are_also_judged_when_the_probe_stops(client, world, monkeyp
         assert world.alerts(other) == []
     finally:
         con.close()
+
+
+def watch_with(client, change, at):
+    """watch가 잠금을 얻기 전에 실행하는 SQL 가운데 at번째 직전에, 다른 연결로 change를 끝낸다.
+    (판정 결과, 끼워 넣었는지)를 돌려준다. 잠금을 얻은 뒤에는 다른 연결이 쓸 수 없다."""
+    con, seen = db.connect(client.app.state.db_path), []
+
+    def trace(sql):
+        if len(seen) == at:
+            con.set_trace_callback(None)
+            change()
+        seen.append(sql)
+        if sql.startswith("BEGIN"):
+            con.set_trace_callback(None)
+    con.set_trace_callback(trace)
+    try:
+        return stalls.watch(con, client.app.state.db_path), len(seen) > at
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("change", ["assignee", "acceptance", "resubmit", "passed", "reviewed"])
+@pytest.mark.parametrize("ci", [RUN, None], ids=str)
+def test_change_before_the_lock_is_judged_as_it_is_now(client, world, change, ci):
+    """알림 워커가 판정할 카드를 고르는 중에 카드나 CI 기록이 바뀌면, 바뀐 것으로 판정한다(리뷰 22597)."""
+    def apply(issue):
+        if change == "resubmit":
+            resubmit(client, world.get(issue), commands="v2")
+        elif change == "passed":  # probe가 먼저 판정했다 — 지난 대기는 그쪽이 한 번 알린다
+            world.cycle(OK)
+        elif change == "reviewed":
+            client.post(f"/issues/{issue['id']}/claim-review", json={"agent": "codex"})
+        else:
+            client.patch(f"/issues/{issue['id']}",
+                         json={change: {"assignee": "other", "acceptance": "완료 기준: 바뀜"}[change]})
+    if change == "reviewed":
+        _hook_agent(client, "codex")
+    at, injected = 0, True
+    while injected:
+        issue = card(client)
+        world.ci = RUN
+        world.cycle()
+        world.cycle(ci)
+        world.age(31)
+        _, injected = watch_with(client, lambda: apply(issue), at)
+        if injected:
+            assert world.alerts(issue) == ([] if change != "passed" else [SLOW if ci else NOT_ISSUED]), at
+        client.patch(f"/issues/{issue['id']}", json={"state": "cancelled"})
+        at += 1
+    assert at >= 3  # 잠금 전 SQL이 적어도 둘(카드 고르기, BEGIN)은 있었다
+
+
+def test_probe_coming_back_before_the_lock_stops_the_takeover(client, world, monkeypatch):
+    """probe가 멈춘 줄 알고 전체를 판정하려는 순간 probe가 돌아왔으면, 이어받지 않는다."""
+    monkeypatch.setenv("TT_PROBE_INTERVAL", "30")
+    issue, path = card(client), client.app.state.db_path
+    world.cycle(RUN)
+    world.age(10)
+    stalls._last_sweep[path] = time.monotonic() - 1000
+
+    def back():
+        world.cycle(RUN)
+        client.patch(f"/issues/{issue['id']}", json={"assignee": "other"})
+    out, injected = watch_with(client, back, 0)
+    assert injected and out is None and world.alerts(issue) == []
+
+
+def test_probe_sweep_is_marked_before_it_commits(client, world, monkeypatch):
+    """probe의 판정이 커밋되면 곧바로 잠금을 얻는 워커가 있으므로, 표시는 커밋 전에 남아야 한다."""
+    locked = []
+
+    def swept(path):
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            locked.append(path)
+        finally:
+            other.close()
+    monkeypatch.setattr(stalls, "swept", swept)
+    world.cycle()
+    assert locked == [client.app.state.db_path]
 
 
 def test_probe_sweep_tells_the_server_it_is_alive(client, world):

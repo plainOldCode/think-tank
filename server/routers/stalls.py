@@ -36,7 +36,7 @@ def sweep(body: SweepIn | None = None, ctx: Ctx = Depends(get_ctx)):
         c.execute("BEGIN IMMEDIATE")
         body = body or SweepIn()
         out = stalls.observe(c, {k: v.model_dump() for k, v in body.ci.items()}, at=body.at)
-    stalls.swept(ctx.db_path)
+        stalls.swept(ctx.db_path)  # 커밋 전에 남긴다 — 잠금을 기다리던 알림 워커가 이 판정을 보게
     return {"detected": [f["key"] for f in out["detected"]],
             "resolved": [r["key"] for r in out["resolved"]], "open": out["open"]}
 
