@@ -168,7 +168,26 @@ confirm that its tests fail, then restore it. A test that still passes is not ev
 the related tests for this. Never compute an expected value the same way the implementation does.
 
 **Every way in (SCKM).** For each acceptance item, list every way to reach it and check each one,
-including missing values, rejection, failure and reopening.
+including missing values, rejection, failure and reopening. Checking a way in does not mean keeping
+a test for it; the next rule decides that.
+
+**Tests you keep (FEZW).** Check everything, but keep in the repository only tests for what can break
+again and that no existing test catches; report the other checks as commands and results. Always keep
+the regression test for a defect you fixed.
+
+1. Write each test in the cheapest layer that fails when the defect appears: calculations and wording
+   in unit tests, permissions and API responses in API tests, and only what needs a real browser
+   (layout, focus, navigation) in browser tests. Do not repeat the same check in another layer.
+2. First look for an existing test of the same screen or rule and add the case there. Do not create
+   a test file per card. Put cases that differ only in input in one table.
+3. Read-only checks share login, open page, app and database setup. Tests that change data stay isolated.
+4. Split a test that takes more than a fifth of its time limit when run alone. If it runs every
+   combination, say why.
+5. Report how many tests you added or changed, their layer, the added time, and why each new test
+   or file was needed.
+
+If the repository has its own test rules, follow them. This does not ask you to delete or merge
+existing tests; if you do, report where each old check now lives.
 
 **Reviewer reproductions (FM5K).** When a request-changes verdict includes a reproduction (command,
 test or input), run it unchanged before and after your fix and put both results in evidence blocks.
