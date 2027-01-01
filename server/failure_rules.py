@@ -40,7 +40,7 @@ FAILURE_RULES = (
 
     {"code": "ci_failed",
      "judgment": "PR checks에 FAILURE 포함(비green)",
-     "default": "ci-fix dispatch 유지 — 실패 로그 분류는 advisory(R+S 요약 §5 S1)",
+     "default": "담당자가 있으면 [CI:fail] 알림만, 없으면 ci-fix dispatch(G7VQ) — 실패 로그 분류는 advisory(R+S 요약 §5 S1)",
      "handling": HANDLING_R_S, "wired": "server/probe/core.py _decide_in_progress(ci-fix-ip) + tt_lifecycle ci-fix",
      "agg": "3", "note": "모두 9/30, 다수 자가 해소"},
 

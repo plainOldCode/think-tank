@@ -252,17 +252,28 @@ def test_done_거부도_독려_1회_타이머_승격이다():
 
 # --- R2: ci-fix execute가 결정된 ip 마커를 저장 — 다음 decide 재판정 없음 ---
 
-def test_ci_fix_execute는_결정된_ip_마커를_저장한다(monkeypatch):
-    rec = _rec(_mk())
+@pytest.mark.parametrize("assignee,delegated", [
+    ("codex", False), ("claude-mbp@mbp", False), ("kanban-adapter-2", False),
+    ("", True), (None, True),                                       # 담당자가 없으면 위임한다
+    ("kanban-adapter", True), ("kanban-adapter@m2max", True)])      # 담당자가 CI 수정 에이전트 자신
+def test_in_progress_CI_실패는_담당자가_없을_때만_위임하고_마커를_저장한다(monkeypatch, assignee, delegated):
+    """G7VQ: 담당자가 있으면 다른 워커는 수령할 수 없다 — 발령하지 않고 담당자에게만 알린다."""
+    card = _mk(assignee=assignee)
+    rec = _rec(card)
     monkeypatch.setattr(probe_core, "api", rec)
-    monkeypatch.setenv("TT_CI_FIX_AGENT", "kanban-adapter")
-    probe_core.execute("u", {"agent": "dispatchd", "issue": CARD, "action": "ci-fix",
-                             "marker": f"[ci-fix-ip a1 #3/{SHA8}]", "att": 1, "pr": 3,
-                             "repo": "plainOldCode/think-tank", "branch": "tt/x",
-                             "head_sha": SHA8, "checks_failed": ["tests"]})
-    assert any(f"[ci-fix-ip a1 #3/{SHA8}]" in (c.get("body") or "")
-               for c in rec.commented if c.get("author") == "probe")
-    assert rec.dispatches  # 위임은 발생
+    monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)  # 기본값 kanban-adapter
+    act, = [a for a in core.decide(snap([card], [FAIL])) if a["action"] == "ci-fix"]
+    probe_core.execute("u", act)
+    assert [d["agent"] for d in rec.dispatches] == ["kanban-adapter"] * delegated
+    note, = rec.commented
+    assert note["author"] == "probe" and f"[ci-fix-ip a1 #3/{SHA8}]" in note["body"]
+    assert note["body"].startswith(f"[CI:fail] @{assignee} #3 — ") if assignee else "[CI:fail]" not in note["body"]
+    assert ("위임" in note["body"]) == ("kanban-adapter(agy)" in note["body"]) == delegated
+    # 저장된 코멘트가 같은 head의 다음 판정을 막고, 새 head는 다시 알린다
+    stored = _mk(assignee=assignee, comments=[{**note, "id": 1, "ts": TS_NOW}])
+    for sha, n in (("b" * 40, 0), ("c" * 40, 1)):
+        acts = core.decide(snap([stored], [pr(sha=sha, states=("FAILURE",))]))
+        assert len([a for a in acts if a["action"] == "ci-fix"]) == n
 
 
 def test_ci_fix_ip_왕복은_다음_판정을_막는다():
