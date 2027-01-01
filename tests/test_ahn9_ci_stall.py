@@ -463,6 +463,31 @@ def test_same_failed_head_is_told_once_across_submissions(client, world, monkeyp
     assert ci_notices(world, issue) == 3
 
 
+@pytest.mark.parametrize("who,old,kept", [  # old: G7VQ 전의 서버가 남긴 본문. kept: 그것으로 처리가 끝났는지
+    ("", "위임", True), ("fixer", "위임", True), ("worker", "위임", True),
+    ("", "위임 실패", True), ("fixer", "위임 실패", False), ("worker", "위임 실패", False),
+    ("worker", "자동 연결", False)])  # 제출물이 head를 정하지 않아 같은 head인지 알 수 없다
+def test_comment_written_before_g7vq_still_counts_for_its_submission(client, world, monkeypatch, who, old, kept):
+    """리뷰 23608: 전의 review 코멘트에는 head가 없다. 제출물에 PR head가 적혀 있으면 같은 제출물은 같은 head다."""
+    issue = auto_linked(client, world, monkeypatch)[0] if old == "자동 연결" else card(client)
+    if who == "fixer":
+        fixer_is_the_assignee(client, monkeypatch)
+    client.patch(f"/issues/{issue['id']}", json={"assignee": "worker" if who else ""})
+    world.ci = BAD
+    marker = f"[tt-ci-fix {world.get(issue)['review_subject']}]"
+    body = (f"{marker} dispatch 실패(worker offline) — 사람 판단 대기 — 재위임 실패" if old == "위임 실패" else
+            (f"[CI:fail] @worker #124 — c1 확인하라\n" if who else "") + f"{marker} PR#124 CI 실패 — x(agy) review+수정 위임")
+    client.post(f"/issues/{issue['id']}/comments", json={"author": "probe", "body": body})
+    for _ in range(2):
+        world.cycle()
+    notes = [c["body"] for c in world.get(issue)["comments"] if marker in c["body"]]
+    assert len(notes) == (1 if kept else 2)
+    con = sqlite3.connect(client.app.state.ctx.db_path)
+    sent, = con.execute("SELECT count(*) FROM dispatches WHERE issue_id=? AND message LIKE '%CI 실패%'", (issue["id"],)).fetchone()
+    con.close()
+    assert sent == (not kept and who == "fixer")
+
+
 @pytest.mark.parametrize("fixer_running", [False, True])
 def test_failed_ci_with_notice_is_not_alerted_again(client, world, monkeypatch, fixer_running):
     issue = card(client)

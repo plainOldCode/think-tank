@@ -114,11 +114,16 @@ def ci_fail_noted(issue):
 CI_TOLD_ONLY = "담당자가 고쳐 push한다"
 
 
-def _about_head(body, number, head_sha):
+def _about_head(issue, body, number, head_sha):
     """probe 코멘트가 이 PR head에 대한 것인지. 본문의 `PR#번호@전체SHA`로 본다 — 앞 8자리만 같은 다른 head를
-    섞지 않는다. 전체 SHA를 적지 않던 전의 코멘트는 마커의 `#번호/sha8`로 본다."""
+    섞지 않는다. 전체 SHA를 적지 않던 전의 코멘트는 in_progress면 마커의 `#번호/sha8`로, review면 제출물로 본다
+    (제출물에 적힌 PR head일 때만 — 자동 연결된 PR은 같은 제출물에서도 head가 바뀐다)."""
     full = re.search(rf"PR#{number}@(\w+)", body)
-    return full[1] == head_sha if full else bool(head_sha) and f"#{number}/{head_sha[:8]}" in body
+    if full or not head_sha:
+        return bool(full) and full[1] == head_sha
+    spec = (issue.get("completion_report") or {}).get("delivery") or {}
+    return f"#{number}/{head_sha[:8]}" in body or (
+        (spec.get("number"), spec.get("head_sha")) == (number, head_sha) and f"[tt-ci-fix {subject(issue)}]" in body)
 
 
 def ci_fix_done(issue, marker, number, head_sha):
@@ -130,7 +135,7 @@ def ci_fix_done(issue, marker, number, head_sha):
     않은 기록(미배정 위임, 위임 실패)이라 '없음'으로 본다."""
     for c in issue.get("comments") or []:
         body = c.get("body") or ""
-        if c.get("author") != "probe" or marker not in body or not _about_head(body, number, head_sha):
+        if c.get("author") != "probe" or marker not in body or not _about_head(issue, body, number, head_sha):
             continue
         who = re.search(r"\(담당: ([^()]*)\)", body) or re.match(r"\[CI:fail\] @(\S+)", body)
         if (who[1] if who else "없음") == (issue.get("assignee") or "없음"):
@@ -142,7 +147,7 @@ def ci_fail_told(issue, number, head_sha):
     """지금 담당자에게 이 PR head의 CI 실패를 이미 알렸는지. 제출물·회차·상태가 바뀌어도 같은 head는 한 번만
     알린다(G7VQ). in_progress와 review의 알림 본문은 모두 첫 줄에 담당자와 PR, 그 뒤에 head를 적는다."""
     return bool(issue.get("assignee")) and any(
-        c.get("author") == "probe" and _about_head(c.get("body") or "", number, head_sha)
+        c.get("author") == "probe" and _about_head(issue, c.get("body") or "", number, head_sha)
         and c["body"].startswith(f"[CI:fail] @{issue['assignee']} #{number} ")
         for c in issue.get("comments") or [])
 
