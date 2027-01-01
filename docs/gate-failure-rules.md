@@ -85,7 +85,7 @@ docs/archive/probe-restructure-design.md §5.2의 단조성 — LLM 출력은 `h
 | no_pr | 카드 review/완료 후보, 연결 PR 없음 | needs-merge 노트(회차당 1회 dedup, core.py:385) — 저위험 라벨(LOW_RISK_LABELS: docs/documentation/i18n/문서/번역)이면 verify 후보 표시, 코드 카드면 PR 요청 dispatch | R (+C: 문서/코드 구분 애매 시 §5 C2) | 20 | 1카드=1PR 계약(repo 마커)과 연동. verify→done 10건 |
 | pr_no_checks | PR 있음, checks 0건 | 리뷰 approve로 대체 가능한지 규칙 판정(독립 리뷰 판정 존재 여부), 불가면 리뷰 요청(review-req) | R | 14 | verify 2건, 나머지 리뷰 대응·수정 |
 | observe_failed | PR 수집(pr list)이 repo 단위로 실패 — snap.pr_observed에 failed, snap.degraded에 pr_list. 해당 repo 후보 카드의 'PR 없음' 판정 금지 | 관측 재시도(다음 사이클) — [observe-failed a<n>] 마커 회차당 1회 dedup, 반복 시 §6 사람 통보. 관측 성공 repo의 카드는 기존 판정 유지 | R | 0(신규, 2026-10-19) | §12 신규 행 — NVP §3-3. '조회 실패'와 'PR 없음' 분리 |
-| ci_failed | PR checks FAILURE/비green | 현행 ci-fix dispatch 유지, 실패 로그 분류는 advisory | R+S (요약: §5 S1) | 3 | 모두 9/30, 다수 자가 해소 |
+| ci_failed | PR checks FAILURE/비green | 담당자가 있으면 head마다 한 번 `[CI:fail]` 알림만, 담당자가 없거나 CI 수정 에이전트 자신(등록명·별칭)이면 ci-fix dispatch(G7VQ), 실패 로그 분류는 advisory | R+S (요약: §5 S1) | 3 | 모두 9/30, 다수 자가 해소 |
 | merged_no_report | PR merged, 완료 보고/verify 없음 | 자동 verify 요청 또는 담당 agent 보고 요청 | R | 22 | verify 17건 — 가장 단순한 go |
 | fix_dispatch_404 | review-fix dispatch가 HTTP 404 | 수신자 레지스터리 재확인 → 재시도 → 사람 통보 | **BUG** | 42(19카드) | 판단 아님. probe 수정 대상(§10 R4) |
 | bundle_waiting | 승인된 카드의 PR에 묶인 다른 카드가 현재 head로 승인되지 않음 | 병합하지 않고 `tt-bundle-hold` 코멘트로 대기(§12) | R | 6(2026-12-29~31) | 신규 행(MB4S5SAC-0420). 카드 한 장에 PR 하나가 기본 |
@@ -136,7 +136,7 @@ docs/archive/probe-restructure-design.md §5.2의 단조성 — LLM 출력은 `h
 
 - 입력: 실패 로그/서버 응답 원문.
 - 출력: `annotate` — 사람이 읽는 사유 요약(로그 인용).
-- 판정·대응은 바뀌지 않는다: ci_failed는 여전히 ci-fix dispatch, evidence_rejected는 여전히 담당 agent 재작성 요청. 요약은 사람 가독성 보조일 뿐이다.
+- 판정·대응은 바뀌지 않는다: ci_failed는 여전히 담당자 알림 또는 ci-fix dispatch(담당자가 없거나 CI 수정 에이전트 자신일 때, G7VQ), evidence_rejected는 여전히 담당 agent 재작성 요청. 요약은 사람 가독성 보조일 뿐이다.
 
 ### 5.4 공통 제약
 
@@ -155,6 +155,7 @@ docs/archive/probe-restructure-design.md §5.2의 단조성 — LLM 출력은 `h
 2. **카운터**: 판단 로그/이벤트에서 count를 집계한다(서버 스키마 변경 없이 — 코멘트 마커 dedup과 로컬 상태로 시작, §10 참고).
 3. **임계 N=3(초안값)**: 같은 키가 N회 반복되면 ①사람에게 통보 1회(`escalate`, 기존 level4-notify 경로) ②이후 사이클에서 해당 키의 자동 대응을 **스킵**하고 로그만 축적한다.
 4. **해제는 사람 전용**: 사람 확인 기록(코멘트) 후에만 카운터를 초기화한다. probe는 자동 초기화하지 않는다 — 반복 억제가 반복 재개로 이어지지 않게.
+   담당자에게 보내는 `[CI:fail]` 알림은 자동 대응이 아니다 — 횟수에 세지 않고, 한도에 이르러도 막지 않는다(G7VQ).
 5. **예산 보호**: 억제 규칙은 budget_exhausted(R+H)를 우회하지 않는다. needs-human은 완화 금지 원칙 그대로다.
 6. **N값**: 초안 3은 count 실측으로 조정한다(§11). 통보 1회 후 무음이므로 N을 낮게 잡아도 소음 위험은 없다.
 

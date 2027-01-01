@@ -141,6 +141,12 @@ def world(client, monkeypatch):
     return World(client, monkeypatch)
 
 
+def fixer_is_the_assignee(client, monkeypatch):
+    """담당자가 CI 수정 에이전트 자신이면 수정 발령이 나간다(G7VQ)."""
+    _hook_agent(client, "worker")
+    monkeypatch.setenv("TT_CI_FIX_AGENT", "worker")
+
+
 def card(client, delivery=SPEC):
     return resubmit(client, submitted(client), delivery)
 
@@ -401,16 +407,99 @@ def test_no_alert_when_review_goes_out_after_ci(client, world):
 
 # --- 기준 3: CI 실패 ---
 
-@pytest.mark.parametrize("fixer_running", [False, True])
-def test_failed_ci_with_notice_is_not_alerted_again(client, world, fixer_running):
+@pytest.mark.parametrize("who,delegated", [("owner", False), ("nobody", True), ("fixer", True)])
+def test_failed_ci_of_a_submission_is_delegated_only_without_an_owner(client, world, monkeypatch, who, delegated):
+    """G7VQ: 담당자가 있는 review 카드의 CI 실패는 담당자에게만 알린다."""
     issue = card(client)
+    if who == "nobody":
+        assert client.patch(f"/issues/{issue['id']}", json={"assignee": ""}).status_code == 200
+    elif who == "fixer":
+        fixer_is_the_assignee(client, monkeypatch)
+    for _ in range(3):
+        world.cycle(BAD)
+    con = sqlite3.connect(client.app.state.ctx.db_path)
+    sent = [r[0] for r in con.execute("SELECT message FROM dispatches WHERE issue_id=? AND message LIKE '%CI 실패%'",
+                                      (issue["id"],))]
+    con.close()
+    assert len(sent) == delegated
+    note, = [c["body"] for c in world.get(issue)["comments"] if "[tt-ci-fix " in c["body"]]
+    assert note.startswith("[CI:fail] @worker #") == (who != "nobody")
+    assert ("위임" in note) == delegated
+
+
+def ci_notices(world, issue):
+    return len(world.probe_notes(issue, "[CI:fail]"))
+
+
+@pytest.mark.parametrize("how", ["resubmit", "submitted-after-in-progress-notice", "auto-linked"])
+def test_same_failed_head_is_told_once_across_submissions(client, world, monkeypatch, how):
+    """리뷰 23413: 제출물이 바뀌어도 같은 PR head의 실패는 담당자에게 한 번만 알린다. 정체 알림과
+    보류 코멘트도 겹치지 않는다. 새 head와 새 담당자에게는 다시 알린다."""
+    if how == "auto-linked":
+        issue, lists = auto_linked(client, world, monkeypatch)
+    else:
+        issue = card(client)
+    if how == "submitted-after-in-progress-notice":  # 제출 전에 in_progress에서 이미 알린 head
+        note = f"[CI:fail] @worker #124 — c1 확인하라\n[ci-fix-ip a1 #124/{HEAD[:8]}] PR#124 CI 실패"
+        client.post(f"/issues/{issue['id']}/comments", json={"author": "probe", "body": note})
+    for commands in (None, "v2", "v3"):
+        if commands:
+            resubmit(client, world.get(issue), commands=commands)
+        for _ in range(3):
+            world.cycle(BAD)
+            world.age(6)
+        assert ci_notices(world, issue) == 1, commands
+    assert world.alerts(issue) == [] and not world.probe_notes(issue, "[tt-delivery-hold-")
+    client.patch(f"/issues/{issue['id']}", json={"assignee": "other"})
+    world.cycle()
+    assert ci_notices(world, issue) == 2
+    world.head = HEAD[:8] + "c" * 32  # 앞 8자리가 같아도 다른 head다(리뷰 23558)
+    if how == "auto-linked":
+        lists["example/project"][0]["headRefOid"] = world.head
+    else:
+        resubmit(client, world.get(issue), dict(SPEC, head_sha=world.head))
+    world.cycle()
+    world.cycle()
+    assert ci_notices(world, issue) == 3
+
+
+@pytest.mark.parametrize("who,old,kept", [  # old: G7VQ 전의 서버가 남긴 본문. kept: 그것으로 처리가 끝났는지
+    ("", "위임", True), ("fixer", "위임", True), ("worker", "위임", True),
+    ("", "위임 실패", True), ("fixer", "위임 실패", False), ("worker", "위임 실패", False),
+    ("worker", "자동 연결", False)])  # 제출물이 head를 정하지 않아 같은 head인지 알 수 없다
+def test_comment_written_before_g7vq_still_counts_for_its_submission(client, world, monkeypatch, who, old, kept):
+    """리뷰 23608: 전의 review 코멘트에는 head가 없다. 제출물에 PR head가 적혀 있으면 같은 제출물은 같은 head다."""
+    issue = auto_linked(client, world, monkeypatch)[0] if old == "자동 연결" else card(client)
+    if who == "fixer":
+        fixer_is_the_assignee(client, monkeypatch)
+    client.patch(f"/issues/{issue['id']}", json={"assignee": "worker" if who else ""})
+    world.ci = BAD
+    marker = f"[tt-ci-fix {world.get(issue)['review_subject']}]"
+    body = (f"{marker} dispatch 실패(worker offline) — 사람 판단 대기 — 재위임 실패" if old == "위임 실패" else
+            (f"[CI:fail] @worker #124 — c1 확인하라\n" if who else "") + f"{marker} PR#124 CI 실패 — x(agy) review+수정 위임")
+    client.post(f"/issues/{issue['id']}/comments", json={"author": "probe", "body": body})
+    for _ in range(2):
+        world.cycle()
+    notes = [c["body"] for c in world.get(issue)["comments"] if marker in c["body"]]
+    assert len(notes) == (1 if kept else 2)
+    con = sqlite3.connect(client.app.state.ctx.db_path)
+    sent, = con.execute("SELECT count(*) FROM dispatches WHERE issue_id=? AND message LIKE '%CI 실패%'", (issue["id"],)).fetchone()
+    con.close()
+    assert sent == (not kept and who == "fixer")
+
+
+@pytest.mark.parametrize("fixer_running", [False, True])
+def test_failed_ci_with_notice_is_not_alerted_again(client, world, monkeypatch, fixer_running):
+    issue = card(client)
+    if fixer_running:
+        fixer_is_the_assignee(client, monkeypatch)
     world.cycle()
     world.cycle(BAD)
     assert len(world.probe_notes(issue, "[CI:fail]")) == 1
     holds = world.probe_notes(issue, "[tt-delivery-hold-")
     if fixer_running:  # 수정 발령이 전달돼 카드를 점유한 상태
         con = sqlite3.connect(client.app.state.ctx.db_path)
-        con.execute("UPDATE dispatches SET status='ok', run_state='running'")
+        assert con.execute("UPDATE dispatches SET status='ok', run_state='running'").rowcount == 1
         con.commit()
         con.close()
     for _ in range(3):
@@ -425,6 +514,7 @@ def test_failed_ci_with_notice_is_not_alerted_again(client, world, fixer_running
 def test_failed_ci_without_notice_is_alerted(client, world, monkeypatch, why):
     issue = card(client)
     if why == "dispatch-failed":
+        fixer_is_the_assignee(client, monkeypatch)
         world.fail_dispatch = True
     elif why == "no-fixer":
         monkeypatch.setenv("TT_CI_FIX_AGENT", "")
@@ -459,8 +549,9 @@ def test_cancelled_or_timed_out_ci_is_not_running(client, world, state, rollup):
     assert "CI 실패" in world.stalls(issue)[0]["diagnosis"]
 
 
-def test_notice_for_an_older_submission_does_not_silence(client, world):
+def test_notice_for_an_older_head_does_not_silence(client, world, monkeypatch):
     issue = card(client)
+    fixer_is_the_assignee(client, monkeypatch)
     world.cycle(BAD)
     assert world.probe_notes(issue, "[CI:fail]")
     con = sqlite3.connect(client.app.state.ctx.db_path)
@@ -468,7 +559,8 @@ def test_notice_for_an_older_submission_does_not_silence(client, world):
     con.commit()
     con.close()
     world.fail_dispatch = True
-    resubmit(client, world.get(issue), commands="고친 것")
+    world.head = "c" * 40
+    resubmit(client, world.get(issue), dict(SPEC, head_sha=world.head))
     world.cycle()
     world.age(6)
     world.cycle()

@@ -6,7 +6,7 @@ import urllib.error
 
 from review_subject import subject, verdict
 from verification import CompletionReport
-from delivery import CI_HOLDS, TARGET_KEYS, ci_fail_noted, readiness, requirement
+from delivery import CI_HOLDS, TARGET_KEYS, ci_fail_noted, ci_fail_told, ci_fix_done, readiness, requirement
 from . import providers
 from .cards import title_card_ids
 
@@ -219,19 +219,20 @@ def plan(core, issue, agents, busy, now, delivery_context=None, linked=False,
         # Keep the existing CI-fix delegation for a bound, unchanged open PR.
         # A failed check is repairable work, not permission to finish locally.
         observed = delivery_context or {}
-        if (target["mode"] == "pr" and observed.get("state") == "OPEN"
+        told = target["mode"] == "pr" and ci_fail_told(issue, target.get("number"), target.get("head_sha"))
+        if (target["mode"] == "pr" and not told and observed.get("state") == "OPEN"
                 and not observed.get("isDraft") and not issue.get("busy_agents")
                 and all(target.get(k) == observed.get(k) for k in TARGET_KEYS)
                 and any(c.get("state") == "FAILURE" for c in observed.get("checks") or [])
                 and core.os.getenv("TT_CI_FIX_AGENT", "kanban-adapter")):
             key = marker(issue, "tt-ci-fix")
-            if not marked(issue, key):
+            if not ci_fix_done(issue, key, target["number"], target["head_sha"]):
                 return [{**common, "action": "ci-fix", "pr": target["number"],
                          "repo": target["repo"], "head_sha": target["head_sha"],
                          "marker": key, "delivery": target,
                          "checks_failed": [c.get("name") or "?" for c in observed["checks"]
                                            if c.get("state") == "FAILURE"]}]
-        if delivery_problem == CI_HOLDS["failed"] and ci_fail_noted(issue):
+        if delivery_problem == CI_HOLDS["failed"] and (told or ci_fail_noted(issue)):
             return []  # AHN9 — [CI:fail]이 이미 알렸다. 보류 코멘트도 담당자를 깨우므로 겹쳐 쓰지 않는다
         tag = hashlib.sha256(delivery_problem.encode()).hexdigest()[:12]
         key = marker(issue, f"tt-delivery-hold-{tag}")

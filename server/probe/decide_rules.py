@@ -12,13 +12,14 @@ from datetime import datetime, timedelta
 
 import failure_rules
 import policy
+from delivery import ci_fail_told, ci_fix_delegations, ci_fix_done
 
 DAEMON_AUTHOR = "tt-embedding-daemon"  # decide 보고 author — core에서 이동(S3)
 
 from .cards import REPO, card_repo, ci_passed, pr_card_id
 from .markers import (_AUTO_CLASSIFIED_RE, _ESC_FMT, _RELAY_OBSERVERS, _comment_after,
                       _comment_ts, _ev_open, _iso, _probe_marker, _repeat_count, _suppressed)
-from .routing import NON_EXECUTORS, _assignable, effective_review_map
+from .routing import NON_EXECUTORS, _assignable, effective_review_map, same_worker
 
 
 AC_PRIO_WEIGHT = 0.5  # score→우선순위 보정 상한(±0.5) — 사람이 지정한 priority를 넘지 않게
@@ -277,15 +278,17 @@ def _decide_in_progress(ctx, i, p, iid, pr_repo):
     states_ip = [c.get("state") for c in checks_ip]
     fails_ip = [x for x in states_ip if x == "FAILURE"]
     # 1) CI 실패 → 기존 ci-fix 흐름(위임 대상 동일) — 실패 PR은 미완성이어서 안전
-    if fails_ip and os.environ.get("TT_CI_FIX_AGENT", "kanban-adapter"):
+    fixer = os.environ.get("TT_CI_FIX_AGENT", "kanban-adapter")
+    if fails_ip and fixer:
         marker_ip = f"[ci-fix-ip a{att_ip} #{p['number']}/{sha8_ip}]"
         sup_ip, since_ip = _suppressed(i, "ci_failed_ip", f"#{p['number']}/{sha8_ip}")
-        if not sup_ip and not _probe_marker(i, marker_ip):
+        if not sup_ip and not ci_fix_done(i, marker_ip, p["number"], p.get("head_sha")) \
+                and not ci_fail_told(i, p["number"], p.get("head_sha")):
             n_ip = failure_rules.suppress_n()
-            scope_ip = f"#{p['number']}/{sha8_ip}"
-            if not (n_ip and _repeat_count(
-                    i, rf"\[ci-fix-ip a\d+ {re.escape(scope_ip)}\]",
-                    since_ip) >= n_ip):
+            # 반복 억제는 위임에만 건다 — 한도에 이르러도 새 담당자에게는 알린다
+            capped = n_ip and ci_fix_delegations(i, p["number"], p.get("head_sha"), since_ip) >= n_ip
+            if not capped or (i.get("assignee")
+                              and not same_worker(ctx.snap.get("agents"), i["assignee"], fixer)):
                 actions.append({"agent": "dispatchd", "issue": iid,
                                 "action": "ci-fix", "marker": marker_ip,
                                 "att": att_ip, "pr": p["number"], "repo": pr_repo,

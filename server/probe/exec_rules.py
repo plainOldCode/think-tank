@@ -10,6 +10,7 @@ import urllib.error
 
 from .markers import _RELAY_OBSERVERS, _comment_after, _ev_open, _iso
 from .decide_rules import _lease_held, _relay_timer_s
+from .routing import same_worker
 
 
 def _core_attr(name):
@@ -65,6 +66,7 @@ def _exec_archive_sweep(url, act):
 
 
 def _exec_ci_fix(url, act):
+    from delivery import CI_TOLD_ONLY, ci_fail_told, ci_fix_done, ci_record_head
     cur = api(url, f"/issues/{act['issue']}")
     if act.get("subject"):
         from review_subject import subject
@@ -82,38 +84,45 @@ def _exec_ci_fix(url, act):
     # decide가 액션에 동봉한 마커 우선 — ip 변형([ci-fix-ip a{n} …])도
     # 저장 마커와 판정 키가 일치해야 다음 사이클 재판정이 막힌다(JXYS R2).
     marker = act.get("marker") or f"[ci-fix a{att} #{act['pr']}/{sha8}]"
-    if any(marker in (c.get("body") or "") for c in (cur.get("comments") or [])
-           if c.get("author") == "probe"):
+    if ci_fix_done(cur, marker, act["pr"], act.get("head_sha")) \
+            or ci_fail_told(cur, act["pr"], act.get("head_sha")):
         return  # 경합 방어 — decide 판정 후 재확인
     agent = os.environ.get("TT_CI_FIX_AGENT", "kanban-adapter")
     target = os.environ.get("TT_CI_FIX_TARGET", "agy")
-    msg = (f"[auto probe] PR #{act['pr']} ({act.get('repo','')}) CI 실패"
-           f"(failing: {','.join(act.get('checks_failed') or [])}). 임무: PR을 읽고 **수정**할 것"
-           f" — 단순 review 금지, 목적은 CI red 해소. 브랜치 {act.get('branch','')} 위에서 커밋 계속, "
-           f"범위는 CI 실패 수정만(리팩·스킵·assertion 약화 금지). push 후 즉시 종료 — "
-           f"CI 재판정·병합은 probe가 자동 진행하니 CI·리뷰를 기다리거나 폴링하지 말 것"
-            f"(다음 단계 필요 시 보드가 재호출). 인수: {target} 담당.")
-    if act.get("subject"):
-        msg += (" 수정 push 후 delivery.head_sha를 새 전체 SHA로 갱신하고 "
-                "tt submit --report로 같은 회차 보고를 재제출해야 재리뷰·병합된다. "
-                "PR 제목/브랜치와 변경 산출물을 보고에 명시하라.")
-    try:
-        api(url, f"/issues/{act['issue']}/dispatch", "POST", {"agent": agent, "message": msg})
-    except Exception as e:
-        api(url, f"/issues/{act['issue']}/comments", "POST",
-            {"author": "probe", "body": f"{marker} dispatch 실패({str(e)[:80]}) — "
-                                        "사람 판단 대기 — 재위임 실패"})
-        return
+    # G7VQ: 담당자가 있으면 다른 워커는 수령도 lease 연장도 할 수 없어 고치지 못한다.
+    # 발령하지 않고 아래 [CI:fail]로 담당자에게만 알린다. 담당자가 수정 에이전트 자신이면 발령한다.
+    assignee = cur.get("assignee") or ""
+    record = ci_record_head(marker, act["pr"], act.get("head_sha"), assignee)
+    delegate = not assignee or same_worker(api(url, "/agents"), assignee, agent)
+    if delegate:
+        msg = (f"[auto probe] PR #{act['pr']} ({act.get('repo','')}) CI 실패"
+               f"(failing: {','.join(act.get('checks_failed') or [])}). 임무: PR을 읽고 **수정**할 것"
+               f" — 단순 review 금지, 목적은 CI red 해소. 브랜치 {act.get('branch','')} 위에서 커밋 계속, "
+               f"범위는 CI 실패 수정만(리팩·스킵·assertion 약화 금지). push 후 즉시 종료 — "
+               f"CI 재판정·병합은 probe가 자동 진행하니 CI·리뷰를 기다리거나 폴링하지 말 것"
+                f"(다음 단계 필요 시 보드가 재호출). 인수: {target} 담당.")
+        if act.get("subject"):
+            msg += (" 수정 push 후 delivery.head_sha를 새 전체 SHA로 갱신하고 "
+                    "tt submit --report로 같은 회차 보고를 재제출해야 재리뷰·병합된다. "
+                    "PR 제목/브랜치와 변경 산출물을 보고에 명시하라.")
+        try:
+            api(url, f"/issues/{act['issue']}/dispatch", "POST", {"agent": agent, "message": msg})
+        except Exception as e:
+            api(url, f"/issues/{act['issue']}/comments", "POST",
+                {"author": "probe", "body": f"{record} dispatch 실패({str(e)[:80]}) — "
+                                            "사람 판단 대기 — 재위임 실패"})
+            return
     # 작업자 wake(M4T4WW0N-7FQH): assignee가 있으면 첫 줄에 [CI:fail] — relay가
     # 이 신호로 터미널을 깨운다. preview가 120자로 잘리므로 첫 줄이어야 한다.
-    # 마커 dedup은 본문 전체 스캔이라 줄 순서는 자유.
-    assignee = cur.get("assignee") or ""
+    # 기록은 그 아래 마지막 줄이어야 한다(delivery._ci_record가 그 줄만 읽는다).
     wake = (f"[CI:fail] @{assignee} #{act['pr']} — "
             f"{', '.join(act.get('checks_failed') or ['?'])} 확인하라\n") if assignee else ""
     api(url, f"/issues/{act['issue']}/comments", "POST",
         {"author": "probe", "body": f"{wake}"
-                                    f"{marker} PR#{act['pr']} CI 실패 — {agent}({target}) "
-                                    "review+수정 위임"})
+                                    f"{record} CI 실패 — "
+                                    + (f"{agent}({target}) review+수정 위임" if delegate else
+                                       CI_TOLD_ONLY
+                                       + (". 그 뒤 새 head로 tt submit 재제출" if act.get("subject") else ""))})
     return
 
 

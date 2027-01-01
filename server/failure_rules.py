@@ -20,7 +20,7 @@ HANDLING_C = "C"          # 분류(advisory) + 사람 확인
 HANDLING_PENDING = "미확인"  # 행 자체가 미확정(§8) — 운영 처리 구분 아님, 확인 전 표기
 
 # G1DD — 규칙표 버전. 행 추가/수정·연결 변경 시 이 값을 올리고 CHANGELOG에 기록한다.
-RULE_VERSION = "gf-r2"
+RULE_VERSION = "gf-r3"
 
 AGG_SOURCE = ("혼합 출처(gate-failure-rules.md §8): 기존 행=413장 코멘트 패턴 추정, dependency=제한된 이벤트 창(seq<=1363, 2026-10-09T13:38~10-11T17:35+0900)의 blocked 전이 관측 0건, marker_mismatch/stale_base=기록 경로 부재로 미확인. WVBY 코멘트 2026-10-11")
 
@@ -40,7 +40,7 @@ FAILURE_RULES = (
 
     {"code": "ci_failed",
      "judgment": "PR checks에 FAILURE 포함(비green)",
-     "default": "ci-fix dispatch 유지 — 실패 로그 분류는 advisory(R+S 요약 §5 S1)",
+     "default": "담당자가 있으면 head마다 한 번 [CI:fail] 알림만, 담당자가 없거나 CI 수정 에이전트 자신(등록명·별칭)이면 ci-fix dispatch(G7VQ) — 실패 로그 분류는 advisory(R+S 요약 §5 S1)",
      "handling": HANDLING_R_S, "wired": "server/probe/core.py _decide_in_progress(ci-fix-ip) + tt_lifecycle ci-fix",
      "agg": "3", "note": "모두 9/30, 다수 자가 해소"},
 

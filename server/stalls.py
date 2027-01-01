@@ -354,6 +354,8 @@ def _ci_wait(issue, ctx):
         return (ci["since"] if ended else gap), why
     if state == "pending":
         return None  # 정상 대기. 오래 걸리면 ci-running-long이 알린다
+    if state == "failed-told":
+        return None  # 같은 head의 실패를 앞 제출물이나 in_progress에서 담당자에게 이미 알렸다(G7VQ)
     if state == "failed":
         if ci_fail_noted(issue):
             return None  # 담당자에게 이미 나갔다

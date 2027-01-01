@@ -17,7 +17,7 @@ def get_ctx(request: Request) -> Ctx:
 
 class CiObservation(BaseModel):
     subject: str
-    state: Literal["pending", "passed", "failed", "skipped", "unknown", "other"]
+    state: Literal["pending", "passed", "failed", "failed-told", "skipped", "unknown", "other"]
 
 
 class SweepIn(BaseModel):

@@ -1,5 +1,7 @@
 """G1DD(M58SPSRK-G1DD): 스키마/규칙 버전 정본 + 판단 로그 상속 + fail-to-rules."""
+import hashlib
 import json
+from pathlib import Path
 
 import failure_rules
 import judge as judge_mod
@@ -30,6 +32,14 @@ def test_graph_version_mismatch_rejects():
     assert graph_compatible(ontology.SCHEMA_VERSION - 1) is False
     assert graph_compatible(ontology.SCHEMA_VERSION + 1) is False
     assert graph_compatible("2") is False  # 문자열 버전도 불일치
+
+
+def test_rule_table_change_raises_the_version():
+    """규칙표를 고치면 실패한다 — RULE_VERSION을 올리고 CHANGELOG에 적은 뒤 둘을 함께 갱신한다(G7VQ)."""
+    table = json.dumps(failure_rules.FAILURE_RULES, ensure_ascii=False, sort_keys=True)
+    assert (failure_rules.RULE_VERSION, hashlib.sha256(table.encode()).hexdigest()[:16]) == ("gf-r3", "201cc4134eb26dea")
+    changelog = (Path(__file__).parent.parent / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"현재 `{failure_rules.RULE_VERSION}`" in changelog
 
 
 def test_rule_version_is_stable_string():
