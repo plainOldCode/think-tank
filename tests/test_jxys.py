@@ -53,8 +53,8 @@ def test_in_progress_카드의_CI_실패는_ci_fix_ip로_위임한다():
 
 def test_ci_fix_ip는_마커_dedup으로_1회다():
     from probe.core import _probe_marker
-    card = _mk(comments=[{"author": "probe", "id": 1, "ts": TS_OLD,
-                          "body": f"[ci-fix-ip a1 #3/{SHA8}] 위임"}])
+    card = _mk(assignee="", comments=[{"author": "probe", "id": 1, "ts": TS_OLD,
+                                       "body": f"[ci-fix-ip a1 #3/{SHA8}] 위임"}])
     assert not [a for a in core.decide(snap([card], [FAIL]))
                 if a.get("action") == "ci-fix"]
 
@@ -348,7 +348,7 @@ def test_반복_억제는_위임만_세고_위임만_막는다(monkeypatch):
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_앞_8자리만_같은_head는_위임도_따로_센다(monkeypatch, fail):
-    """리뷰 23558: 위임 한도와 위임 실패 기록도 전체 SHA로 가른다. 전체 SHA가 없던 전의 코멘트는 sha8로 본다."""
+    """리뷰 23558: 위임 한도와 위임 실패 기록도 전체 SHA로 가른다."""
     monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)
     monkeypatch.delenv("TT_SUPPRESS_N", raising=False)
     card = _mk(assignee="")
@@ -370,8 +370,30 @@ def test_앞_8자리만_같은_head는_위임도_따로_센다(monkeypatch, fail
 
     assert [cycle(att, sha) for att in (1, 2, 3, 4)] == [1, 2, 3, 3]  # 같은 head는 한도 3
     assert [cycle(4, near), cycle(4, near)] == [4, 4]
-    rec.commented[:] = [{"author": "probe", "body": f"[ci-fix-ip a4 #3/{SHA8}] PR#3/{SHA8} CI 실패 — 위임"}]
-    assert cycle(4, sha) == 1
+
+
+OLD_NOTE = f"[ci-fix-ip a1 #3/{SHA8}] PR#3 CI 실패 — kanban-adapter(agy) review+수정 위임"
+
+
+@pytest.mark.parametrize("old,kept", [  # G7VQ 전의 서버가 남긴 본문과, 그것으로 처리가 끝난 담당자
+    (OLD_NOTE, {""}),
+    (f"[ci-fix-ip a1 #3/{SHA8}] dispatch 실패(worker offline) — 사람 판단 대기 — 재위임 실패", {""}),
+    (f"[CI:fail] @codex #3 — ? 확인하라\n{OLD_NOTE}", {"codex"})])
+@pytest.mark.parametrize("who", ["codex", "other", *HANDED])
+def test_담당자를_적지_않은_전의_기록은_새_담당자를_막지_않는다(monkeypatch, old, kept, who):
+    """리뷰 23588: 배포 전 기록은 그때 상대(없으면 미배정)에 대한 처리로만 본다."""
+    monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)
+    card = _mk(assignee=who)
+    rec = _rec(card, [KA])
+    monkeypatch.setattr(probe_core, "api", rec)
+    rec.commented.append({"author": "probe", "body": old})
+    for _ in range(2):
+        card["comments"] = [{**c, "id": n, "ts": TS_NOW} for n, c in enumerate(rec.commented, 1)]
+        for a in core.decide(snap([card], [FAIL])):
+            probe_core.execute("u", a)
+    new = [c["body"] for c in rec.commented[1:]]
+    assert len(new) == (who not in kept) and len(rec.dispatches) == (who not in kept and who in HANDED)
+    assert all(b.startswith(f"[CI:fail] @{who} #3 ") for b in new if who)
 
 
 def test_ci_fix_ip_왕복은_다음_판정을_막는다():
@@ -379,8 +401,8 @@ def test_ci_fix_ip_왕복은_다음_판정을_막는다():
     card1 = _mk()
     acts = core.decide(snap([card1], [FAIL]))
     assert [a for a in acts if a.get("action") == "ci-fix"]
-    stored = _mk(comments=[{"author": "probe", "id": 1, "ts": TS_NOW,
-                            "body": f"[ci-fix-ip a1 #3/{SHA8}] PR#3 CI 실패 — 위임"}])
+    stored = _mk(assignee="", comments=[{"author": "probe", "id": 1, "ts": TS_NOW,
+                                         "body": f"[ci-fix-ip a1 #3/{SHA8}] PR#3 CI 실패 — 위임"}])
     assert not [a for a in core.decide(snap([stored], [FAIL]))
                 if a.get("action") == "ci-fix"]
 

@@ -126,13 +126,14 @@ def ci_fix_done(issue, marker, number, head_sha):
 
     자동 연결된 PR은 새로 push해도 제출물이 그대로이고, in_progress에서는 담당자가 바뀌어도 회차가
     그대로다. 마커만 보면 새 head나 새 담당자를 놓친다(G7VQ). 누구에 대한 처리인지는 본문의
-    `(담당: 이름)`에, 그것이 없는 전의 코멘트는 첫 줄 `[CI:fail] @이름`에 있다."""
+    `(담당: 이름)`에, 그것이 없는 전의 코멘트는 첫 줄 `[CI:fail] @이름`에 있다. 둘 다 없으면 담당자에게 알리지
+    않은 기록(미배정 위임, 위임 실패)이라 '없음'으로 본다."""
     for c in issue.get("comments") or []:
         body = c.get("body") or ""
         if c.get("author") != "probe" or marker not in body or not _about_head(body, number, head_sha):
             continue
         who = re.search(r"\(담당: ([^()]*)\)", body) or re.match(r"\[CI:fail\] @(\S+)", body)
-        if not who or who[1] == (issue.get("assignee") or "없음"):
+        if (who[1] if who else "없음") == (issue.get("assignee") or "없음"):
             return True
     return False
 
