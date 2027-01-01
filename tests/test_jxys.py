@@ -399,6 +399,31 @@ def test_체크_이름과_오류_문구를_기록으로_읽지_않는다(monkeyp
     assert counts == ([1] * 8 if who else [1, 1, 2, 2, 3, 3, 3, 3])  # 알림은 한 번, 위임은 회차마다 한도 3까지
 
 
+def test_수정_에이전트_이름의_괄호와_사람의_억제_해제(monkeypatch):
+    """위임 실패 기록은 괄호가 든 이름도 그대로 읽고, 사람이 억제를 풀면 그 뒤의 위임만 다시 센다."""
+    monkeypatch.setenv("TT_CI_FIX_AGENT", "fix(er)")
+    monkeypatch.delenv("TT_SUPPRESS_N", raising=False)
+    card = _mk(assignee="fix(er)")
+    rec = _rec(card, [dict(KA, name="fix(er)")])
+
+    def api(url, path, method="GET", body=None):
+        if path.endswith("/dispatch"):
+            raise OSError("offline")
+        return rec(url, path, method, body)
+    monkeypatch.setattr(probe_core, "api", api)
+    key = f"(ci_failed_ip, #3/{SHA8})"
+    counts = []
+    for att in (1, 1, 2, 3, 4, 5, 5):
+        if att == 5 and len(rec.commented) == 3:
+            rec.commented += [{"author": "dispatchd", "body": f"[escalated {key}]"}, {"author": "human", "body": f"[unblocked {key}]"}]
+        card["execution_attempt"] = att
+        card["comments"] = [{**c, "id": n, "ts": TS_NOW} for n, c in enumerate(rec.commented, 1)]
+        for a in core.decide(snap([card], [FAIL])):
+            probe_core.execute("u", a)
+        counts.append(len(rec.commented))
+    assert counts == [1, 1, 2, 3, 3, 6, 6]
+
+
 OLD_NOTE = f"[ci-fix-ip a1 #3/{SHA8}] PR#3 CI 실패 — kanban-adapter(agy) review+수정 위임"
 
 
