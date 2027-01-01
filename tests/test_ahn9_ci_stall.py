@@ -453,7 +453,7 @@ def test_same_failed_head_is_told_once_across_submissions(client, world, monkeyp
     client.patch(f"/issues/{issue['id']}", json={"assignee": "other"})
     world.cycle()
     assert ci_notices(world, issue) == 2
-    world.head = "c" * 40
+    world.head = HEAD[:8] + "c" * 32  # 앞 8자리가 같아도 다른 head다(리뷰 23558)
     if how == "auto-linked":
         lists["example/project"][0]["headRefOid"] = world.head
     else:

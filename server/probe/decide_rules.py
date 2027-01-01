@@ -288,7 +288,8 @@ def _decide_in_progress(ctx, i, p, iid, pr_repo):
             scope_ip = f"#{p['number']}/{sha8_ip}"
             # 반복 억제는 위임에만 건다 — 알리기만 한 코멘트는 세지 않고, 한도에 이르러도 새 담당자에게는 알린다
             capped = n_ip and _repeat_count(
-                i, rf"\[ci-fix-ip a\d+ {re.escape(scope_ip)}\](?!.*{CI_TOLD_ONLY})", since_ip) >= n_ip
+                i, rf"\[ci-fix-ip a\d+ {re.escape(scope_ip)}\](?!.*{CI_TOLD_ONLY})"
+                   rf"(?! PR#\d+@(?!{p.get('head_sha')}\b))", since_ip) >= n_ip
             if not capped or (i.get("assignee")
                               and not same_worker(ctx.snap.get("agents"), i["assignee"], fixer)):
                 actions.append({"agent": "dispatchd", "issue": iid,

@@ -277,7 +277,8 @@ def test_in_progress_CI_실패는_담당자가_없을_때만_위임하고_head�
     assert note["body"].startswith(f"[CI:fail] @{assignee} #3 — ") if assignee else "[CI:fail]" not in note["body"]
     assert ("위임" in note["body"]) == ("kanban-adapter(agy)" in note["body"]) == delegated
     # 저장된 코멘트가 같은 head의 다음 판정을 막는다. 새 회차여도 담당자에게는 다시 알리지 않는다
-    for att, sha, n in ((1, "b" * 40, 0), (2, "b" * 40, 0 if assignee else 1), (1, "c" * 40, 1)):
+    for att, sha, n in ((1, "b" * 40, 0), (2, "b" * 40, 0 if assignee else 1), (1, "c" * 40, 1),
+                        (1, SHA8 + "d" * 32, 1)):  # 앞 8자리만 같은 다른 head(리뷰 23558)
         stored = _mk(assignee=assignee, att=att, comments=[{**note, "id": 1, "ts": TS_NOW}])
         acts = core.decide(snap([stored], [pr(sha=sha, states=("FAILURE",))]))
         assert len([a for a in acts if a["action"] == "ci-fix"]) == n, (att, sha)
@@ -343,6 +344,34 @@ def test_반복_억제는_위임만_세고_위임만_막는다(monkeypatch):
                 probe_core.execute("u", a)
         told, sent = told + note, sent + delegated
         assert (len(rec.commented), len(rec.dispatches)) == (told, sent), (att, who)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_앞_8자리만_같은_head는_위임도_따로_센다(monkeypatch, fail):
+    """리뷰 23558: 위임 한도와 위임 실패 기록도 전체 SHA로 가른다. 전체 SHA가 없던 전의 코멘트는 sha8로 본다."""
+    monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)
+    monkeypatch.delenv("TT_SUPPRESS_N", raising=False)
+    card = _mk(assignee="")
+    rec = _rec(card, [KA])
+
+    def api(url, path, method="GET", body=None):
+        if fail and path.endswith("/dispatch"):
+            raise OSError("전달 실패")
+        return rec(url, path, method, body)
+    monkeypatch.setattr(probe_core, "api", api)
+    sha, near = SHA8 * 5, SHA8 + "d" * 32
+
+    def cycle(att, head):
+        card["execution_attempt"] = att
+        card["comments"] = [{**c, "id": n, "ts": TS_NOW} for n, c in enumerate(rec.commented, 1)]
+        for a in core.decide(snap([card], [dict(FAIL, head_sha=head)])):
+            probe_core.execute("u", a)
+        return len(rec.commented)
+
+    assert [cycle(att, sha) for att in (1, 2, 3, 4)] == [1, 2, 3, 3]  # 같은 head는 한도 3
+    assert [cycle(4, near), cycle(4, near)] == [4, 4]
+    rec.commented[:] = [{"author": "probe", "body": f"[ci-fix-ip a4 #3/{SHA8}] PR#3/{SHA8} CI 실패 — 위임"}]
+    assert cycle(4, sha) == 1
 
 
 def test_ci_fix_ip_왕복은_다음_판정을_막는다():

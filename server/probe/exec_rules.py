@@ -108,7 +108,7 @@ def _exec_ci_fix(url, act):
             api(url, f"/issues/{act['issue']}/dispatch", "POST", {"agent": agent, "message": msg})
         except Exception as e:
             api(url, f"/issues/{act['issue']}/comments", "POST",
-                {"author": "probe", "body": f"{marker} PR#{act['pr']}/{sha8} (담당: {assignee or '없음'}) "
+                {"author": "probe", "body": f"{marker} PR#{act['pr']}@{act.get('head_sha') or ''} (담당: {assignee or '없음'}) "
                                             f"dispatch 실패({str(e)[:80]}) — "
                                             "사람 판단 대기 — 재위임 실패"})
             return
@@ -119,8 +119,8 @@ def _exec_ci_fix(url, act):
             f"{', '.join(act.get('checks_failed') or ['?'])} 확인하라\n") if assignee else ""
     api(url, f"/issues/{act['issue']}/comments", "POST",
         {"author": "probe", "body": f"{wake}"
-                                    # `#PR/sha8`과 담당은 같은 head·담당자를 알아보는 표시다(delivery.ci_fail_told·ci_fix_done)
-                                    f"{marker} PR#{act['pr']}/{sha8} (담당: {assignee or '없음'}) CI 실패 — "
+                                    # `PR#번호@전체SHA`와 담당은 같은 head·담당자를 알아보는 표시다(delivery.ci_fail_told·ci_fix_done)
+                                    f"{marker} PR#{act['pr']}@{act.get('head_sha') or ''} (담당: {assignee or '없음'}) CI 실패 — "
                                     + (f"{agent}({target}) review+수정 위임" if delegate else
                                        CI_TOLD_ONLY
                                        + (". 그 뒤 새 head로 tt submit 재제출" if act.get("subject") else ""))})
