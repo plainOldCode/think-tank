@@ -409,7 +409,7 @@ def test_no_alert_when_review_goes_out_after_ci(client, world):
 
 @pytest.mark.parametrize("who,delegated", [("owner", False), ("nobody", True), ("fixer", True)])
 def test_failed_ci_of_a_submission_is_delegated_only_without_an_owner(client, world, monkeypatch, who, delegated):
-    """G7VQ: 담당자가 있는 review 카드의 CI 실패는 담당자에게만 알린다. 제출물마다 한 번이다."""
+    """G7VQ: 담당자가 있는 review 카드의 CI 실패는 담당자에게만 알린다."""
     issue = card(client)
     if who == "nobody":
         assert client.patch(f"/issues/{issue['id']}", json={"assignee": ""}).status_code == 200
@@ -425,6 +425,42 @@ def test_failed_ci_of_a_submission_is_delegated_only_without_an_owner(client, wo
     note, = [c["body"] for c in world.get(issue)["comments"] if "[tt-ci-fix " in c["body"]]
     assert note.startswith("[CI:fail] @worker #") == (who != "nobody")
     assert ("위임" in note) == delegated
+
+
+def ci_notices(world, issue):
+    return len(world.probe_notes(issue, "[CI:fail]"))
+
+
+@pytest.mark.parametrize("how", ["resubmit", "submitted-after-in-progress-notice", "auto-linked"])
+def test_same_failed_head_is_told_once_across_submissions(client, world, monkeypatch, how):
+    """리뷰 23413: 제출물이 바뀌어도 같은 PR head의 실패는 담당자에게 한 번만 알린다. 정체 알림과
+    보류 코멘트도 겹치지 않는다. 새 head와 새 담당자에게는 다시 알린다."""
+    if how == "auto-linked":
+        issue, lists = auto_linked(client, world, monkeypatch)
+    else:
+        issue = card(client)
+    if how == "submitted-after-in-progress-notice":  # 제출 전에 in_progress에서 이미 알린 head
+        note = f"[CI:fail] @worker #124 — c1 확인하라\n[ci-fix-ip a1 #124/{HEAD[:8]}] PR#124 CI 실패"
+        client.post(f"/issues/{issue['id']}/comments", json={"author": "probe", "body": note})
+    for commands in (None, "v2", "v3"):
+        if commands:
+            resubmit(client, world.get(issue), commands=commands)
+        for _ in range(3):
+            world.cycle(BAD)
+            world.age(6)
+        assert ci_notices(world, issue) == 1, commands
+    assert world.alerts(issue) == [] and not world.probe_notes(issue, "[tt-delivery-hold-")
+    client.patch(f"/issues/{issue['id']}", json={"assignee": "other"})
+    world.cycle()
+    assert ci_notices(world, issue) == 2
+    world.head = "c" * 40
+    if how == "auto-linked":
+        lists["example/project"][0]["headRefOid"] = world.head
+    else:
+        resubmit(client, world.get(issue), dict(SPEC, head_sha=world.head))
+    world.cycle()
+    world.cycle()
+    assert ci_notices(world, issue) == 3
 
 
 @pytest.mark.parametrize("fixer_running", [False, True])
@@ -488,7 +524,7 @@ def test_cancelled_or_timed_out_ci_is_not_running(client, world, state, rollup):
     assert "CI 실패" in world.stalls(issue)[0]["diagnosis"]
 
 
-def test_notice_for_an_older_submission_does_not_silence(client, world, monkeypatch):
+def test_notice_for_an_older_head_does_not_silence(client, world, monkeypatch):
     issue = card(client)
     fixer_is_the_assignee(client, monkeypatch)
     world.cycle(BAD)
@@ -498,7 +534,8 @@ def test_notice_for_an_older_submission_does_not_silence(client, world, monkeypa
     con.commit()
     con.close()
     world.fail_dispatch = True
-    resubmit(client, world.get(issue), commands="고친 것")
+    world.head = "c" * 40
+    resubmit(client, world.get(issue), dict(SPEC, head_sha=world.head))
     world.cycle()
     world.age(6)
     world.cycle()

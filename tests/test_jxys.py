@@ -252,14 +252,21 @@ def test_done_거부도_독려_1회_타이머_승격이다():
 
 # --- R2: ci-fix execute가 결정된 ip 마커를 저장 — 다음 decide 재판정 없음 ---
 
-@pytest.mark.parametrize("assignee,delegated", [
-    ("codex", False), ("claude-mbp@mbp", False), ("kanban-adapter-2", False),
-    ("", True), (None, True),                                       # 담당자가 없으면 위임한다
-    ("kanban-adapter", True), ("kanban-adapter@m2max", True)])      # 담당자가 CI 수정 에이전트 자신
-def test_in_progress_CI_실패는_담당자가_없을_때만_위임하고_마커를_저장한다(monkeypatch, assignee, delegated):
+KA = {"name": "kanban-adapter", "aliases": ["adapter-alias"]}
+
+
+@pytest.mark.parametrize("assignee,agents,delegated", [
+    ("codex", [KA], False), ("claude-mbp@mbp", [KA], False), ("kanban-adapter-2", [KA], False),
+    ("", [KA], True), (None, [KA], True),                               # 담당자가 없으면 위임한다
+    ("kanban-adapter", [KA], True), ("adapter-alias", [KA], True),      # 담당자가 CI 수정 에이전트 자신
+    # lease는 등록명과 별칭으로만 보유자를 확인한다 — @host만 다른 이름은 연장이 409다(리뷰 23413)
+    ("kanban-adapter@m2max", [KA], False),
+    ("kanban-adapter@m2max", [KA, {"name": "kanban-adapter@m2max", "aliases": []}], False),
+    ("kanban-adapter@m2max", [{**KA, "aliases": ["kanban-adapter@m2max"]}], True)])
+def test_in_progress_CI_실패는_담당자가_없을_때만_위임하고_head마다_한_번_알린다(monkeypatch, assignee, agents, delegated):
     """G7VQ: 담당자가 있으면 다른 워커는 수령할 수 없다 — 발령하지 않고 담당자에게만 알린다."""
     card = _mk(assignee=assignee)
-    rec = _rec(card)
+    rec = _rec(card, agents)
     monkeypatch.setattr(probe_core, "api", rec)
     monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)  # 기본값 kanban-adapter
     act, = [a for a in core.decide(snap([card], [FAIL])) if a["action"] == "ci-fix"]
@@ -269,11 +276,11 @@ def test_in_progress_CI_실패는_담당자가_없을_때만_위임하고_마커
     assert note["author"] == "probe" and f"[ci-fix-ip a1 #3/{SHA8}]" in note["body"]
     assert note["body"].startswith(f"[CI:fail] @{assignee} #3 — ") if assignee else "[CI:fail]" not in note["body"]
     assert ("위임" in note["body"]) == ("kanban-adapter(agy)" in note["body"]) == delegated
-    # 저장된 코멘트가 같은 head의 다음 판정을 막고, 새 head는 다시 알린다
-    stored = _mk(assignee=assignee, comments=[{**note, "id": 1, "ts": TS_NOW}])
-    for sha, n in (("b" * 40, 0), ("c" * 40, 1)):
+    # 저장된 코멘트가 같은 head의 다음 판정을 막는다. 새 회차여도 담당자에게는 다시 알리지 않는다
+    for att, sha, n in ((1, "b" * 40, 0), (2, "b" * 40, 0 if assignee else 1), (1, "c" * 40, 1)):
+        stored = _mk(assignee=assignee, att=att, comments=[{**note, "id": 1, "ts": TS_NOW}])
         acts = core.decide(snap([stored], [pr(sha=sha, states=("FAILURE",))]))
-        assert len([a for a in acts if a["action"] == "ci-fix"]) == n
+        assert len([a for a in acts if a["action"] == "ci-fix"]) == n, (att, sha)
 
 
 def test_ci_fix_ip_왕복은_다음_판정을_막는다():

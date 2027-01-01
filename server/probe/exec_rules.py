@@ -8,6 +8,8 @@ import sys
 import time
 import urllib.error
 
+from identity import resolve as _identity_resolve
+
 from .markers import _RELAY_OBSERVERS, _comment_after, _ev_open, _iso
 from .decide_rules import _lease_held, _relay_timer_s
 
@@ -64,8 +66,19 @@ def _exec_archive_sweep(url, act):
     return
 
 
+def _same_worker(url, assignee, agent):
+    """agent로 보낸 발령을 받을 워커가 assignee의 카드를 맡고 있다고 인정되는지.
+
+    `/dispatch`는 등록명 → 별칭 → `@host`를 뗀 등록명으로 받는 워커를 찾고, `/lease`는 등록명과
+    별칭으로만 보유자를 확인한다. 그래서 `@host`만 다른 이름은 같은 워커로 보지 않는다(G7VQ)."""
+    agents = api(url, "/agents") or []
+    worker = _identity_resolve(agent, agents, family_fallback=False) or next(
+        (a["name"] for a in agents if a["name"] == agent.split("@", 1)[0]), agent)
+    return (_identity_resolve(assignee, agents, family_fallback=False) or assignee) == worker
+
+
 def _exec_ci_fix(url, act):
-    from review_subject import principal
+    from delivery import ci_fail_told, ci_fix_done
     cur = api(url, f"/issues/{act['issue']}")
     if act.get("subject"):
         from review_subject import subject
@@ -83,15 +96,15 @@ def _exec_ci_fix(url, act):
     # decide가 액션에 동봉한 마커 우선 — ip 변형([ci-fix-ip a{n} …])도
     # 저장 마커와 판정 키가 일치해야 다음 사이클 재판정이 막힌다(JXYS R2).
     marker = act.get("marker") or f"[ci-fix a{att} #{act['pr']}/{sha8}]"
-    if any(marker in (c.get("body") or "") for c in (cur.get("comments") or [])
-           if c.get("author") == "probe"):
+    if ci_fix_done(cur, marker, act["pr"], act.get("head_sha")) \
+            or ci_fail_told(cur, act["pr"], act.get("head_sha")):
         return  # 경합 방어 — decide 판정 후 재확인
     agent = os.environ.get("TT_CI_FIX_AGENT", "kanban-adapter")
     target = os.environ.get("TT_CI_FIX_TARGET", "agy")
     # G7VQ: 담당자가 있으면 다른 워커는 수령도 lease 연장도 할 수 없어 고치지 못한다.
     # 발령하지 않고 아래 [CI:fail]로 담당자에게만 알린다. 담당자가 수정 에이전트 자신이면 발령한다.
     assignee = cur.get("assignee") or ""
-    delegate = not assignee or principal(assignee) == principal(agent)
+    delegate = not assignee or _same_worker(url, assignee, agent)
     if delegate:
         msg = (f"[auto probe] PR #{act['pr']} ({act.get('repo','')}) CI 실패"
                f"(failing: {','.join(act.get('checks_failed') or [])}). 임무: PR을 읽고 **수정**할 것"
@@ -107,7 +120,7 @@ def _exec_ci_fix(url, act):
             api(url, f"/issues/{act['issue']}/dispatch", "POST", {"agent": agent, "message": msg})
         except Exception as e:
             api(url, f"/issues/{act['issue']}/comments", "POST",
-                {"author": "probe", "body": f"{marker} dispatch 실패({str(e)[:80]}) — "
+                {"author": "probe", "body": f"{marker} PR#{act['pr']}/{sha8} dispatch 실패({str(e)[:80]}) — "
                                             "사람 판단 대기 — 재위임 실패"})
             return
     # 작업자 wake(M4T4WW0N-7FQH): assignee가 있으면 첫 줄에 [CI:fail] — relay가
@@ -117,7 +130,8 @@ def _exec_ci_fix(url, act):
             f"{', '.join(act.get('checks_failed') or ['?'])} 확인하라\n") if assignee else ""
     api(url, f"/issues/{act['issue']}/comments", "POST",
         {"author": "probe", "body": f"{wake}"
-                                    f"{marker} PR#{act['pr']} CI 실패 — "
+                                    # `#PR/sha8`은 같은 head를 알아보는 표시다(delivery.ci_fail_told·ci_fix_done)
+                                    f"{marker} PR#{act['pr']}/{sha8} CI 실패 — "
                                     + (f"{agent}({target}) review+수정 위임" if delegate else
                                        "담당자가 고쳐 push한다"
                                        + (". 그 뒤 새 head로 tt submit 재제출" if act.get("subject") else ""))})

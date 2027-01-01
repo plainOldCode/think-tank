@@ -110,6 +110,22 @@ def ci_fail_noted(issue):
                for c in issue.get("comments") or [])
 
 
+def ci_fix_done(issue, marker, number, head_sha):
+    """이 마커로 이 PR head를 이미 처리했는지(알림, 위임, 위임 실패). 자동 연결된 PR은 새로 push해도
+    제출물이 그대로라 제출물 마커만 보면 새 head의 실패를 놓친다(G7VQ)."""
+    return any(c.get("author") == "probe" and marker in (c.get("body") or "")
+               and f"#{number}/{(head_sha or '')[:8]}" in c["body"] for c in issue.get("comments") or [])
+
+
+def ci_fail_told(issue, number, head_sha):
+    """지금 담당자에게 이 PR head의 CI 실패를 이미 알렸는지. 제출물·회차·상태가 바뀌어도 같은 head는 한 번만
+    알린다(G7VQ). in_progress와 review의 알림 본문은 모두 첫 줄에 담당자와 PR, 그 뒤에 `#PR/sha8`을 적는다."""
+    return bool(issue.get("assignee") and head_sha) and any(
+        c.get("author") == "probe" and f"#{number}/{head_sha[:8]}" in (c.get("body") or "")
+        and c["body"].startswith(f"[CI:fail] @{issue['assignee']} #{number} ")
+        for c in issue.get("comments") or [])
+
+
 def readiness(spec, observed, patch_ids=None):
     """None = a matching open/merged target is ready for review/delivery.
 

@@ -514,9 +514,11 @@ def ci_observations(snap: dict, _req) -> dict:
 
     보류 코멘트는 같은 이유를 다시 쓰지 않아 현재 상태를 말해 주지 못하므로 사이클마다 보낸다.
     review 카드를 모두 보낸다 — 더는 PR이 없으면 그 사실도 앞의 기록을 바꿔야 한다.
+    실패를 담당자에게 앞 제출물이나 in_progress에서 이미 알린 head면 failed-told다 — 현재 제출물의
+    코멘트에는 그 사실이 없어 서버가 혼자 알 수 없다(G7VQ).
     PR 목록을 읽지 못한 주기에는 'PR 없음'이라고 할 수 없다. 자동 연결은 모든 저장소의 목록에서
     찾으므로, 하나라도 실패했고 연결된 PR을 못 찾았으면 조회 실패(unknown)로 보낸다."""
-    from delivery import ci_state
+    from delivery import ci_fail_told, ci_state
     from review_subject import subject
     list_failed = "failed" in (snap.get("pr_observed") or {}).values()
     out = {}
@@ -530,8 +532,10 @@ def ci_observations(snap: dict, _req) -> dict:
                 out[i["id"]] = {"subject": subject(i), "state": "unknown"}
                 continue
             target = found or target
-        out[i["id"]] = {"subject": subject(i), "state": ci_state(
-            target, (snap.get("delivery_context") or {}).get(i["id"]), snap.get("patch_ids"))}
+        state = ci_state(target, (snap.get("delivery_context") or {}).get(i["id"]), snap.get("patch_ids"))
+        if state == "failed" and ci_fail_told(i, target.get("number"), target.get("head_sha")):
+            state = "failed-told"
+        out[i["id"]] = {"subject": subject(i), "state": state}
     return out
 
 
