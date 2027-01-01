@@ -119,6 +119,17 @@ def _resolve_executor(cand, agents):
     return None
 
 
+def same_worker(agents, assignee, agent):
+    """agent로 보낸 발령을 받을 워커가 assignee의 카드를 맡고 있다고 인정되는지.
+
+    `/dispatch`는 등록명 → 별칭 → `@host`를 뗀 등록명으로 받는 워커를 찾고, `/lease`는 등록명과
+    별칭으로만 보유자를 확인한다. 그래서 `@host`만 다른 이름은 같은 워커로 보지 않는다(G7VQ)."""
+    agents = agents or []
+    worker = _identity_resolve(agent, agents, family_fallback=False) or next(
+        (a["name"] for a in agents if a["name"] == agent.split("@", 1)[0]), agent)
+    return (_identity_resolve(assignee, agents, family_fallback=False) or assignee) == worker
+
+
 def pick_reviewer(assignee, agents, busy, rmap, fallback=None):
     """라우팅 + 미가용 폴백(순수). 전부 미가용이면 None — 레거시 폴백으로.
 

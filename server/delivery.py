@@ -110,6 +110,10 @@ def ci_fail_noted(issue):
                for c in issue.get("comments") or [])
 
 
+# 위임하지 않고 담당자에게 알리기만 한 probe 코멘트의 문구. 반복 억제는 이것을 위임으로 세지 않는다(G7VQ)
+CI_TOLD_ONLY = "담당자가 고쳐 push한다"
+
+
 def ci_fix_done(issue, marker, number, head_sha):
     """이 마커로 이 PR head를 지금 담당자(없으면 '없음')에 대해 이미 처리했는지 — 알림, 위임, 위임 실패.
 

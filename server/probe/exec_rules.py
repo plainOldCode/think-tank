@@ -8,10 +8,9 @@ import sys
 import time
 import urllib.error
 
-from identity import resolve as _identity_resolve
-
 from .markers import _RELAY_OBSERVERS, _comment_after, _ev_open, _iso
 from .decide_rules import _lease_held, _relay_timer_s
+from .routing import same_worker
 
 
 def _core_attr(name):
@@ -66,19 +65,8 @@ def _exec_archive_sweep(url, act):
     return
 
 
-def _same_worker(url, assignee, agent):
-    """agent로 보낸 발령을 받을 워커가 assignee의 카드를 맡고 있다고 인정되는지.
-
-    `/dispatch`는 등록명 → 별칭 → `@host`를 뗀 등록명으로 받는 워커를 찾고, `/lease`는 등록명과
-    별칭으로만 보유자를 확인한다. 그래서 `@host`만 다른 이름은 같은 워커로 보지 않는다(G7VQ)."""
-    agents = api(url, "/agents") or []
-    worker = _identity_resolve(agent, agents, family_fallback=False) or next(
-        (a["name"] for a in agents if a["name"] == agent.split("@", 1)[0]), agent)
-    return (_identity_resolve(assignee, agents, family_fallback=False) or assignee) == worker
-
-
 def _exec_ci_fix(url, act):
-    from delivery import ci_fail_told, ci_fix_done
+    from delivery import CI_TOLD_ONLY, ci_fail_told, ci_fix_done
     cur = api(url, f"/issues/{act['issue']}")
     if act.get("subject"):
         from review_subject import subject
@@ -104,7 +92,7 @@ def _exec_ci_fix(url, act):
     # G7VQ: 담당자가 있으면 다른 워커는 수령도 lease 연장도 할 수 없어 고치지 못한다.
     # 발령하지 않고 아래 [CI:fail]로 담당자에게만 알린다. 담당자가 수정 에이전트 자신이면 발령한다.
     assignee = cur.get("assignee") or ""
-    delegate = not assignee or _same_worker(url, assignee, agent)
+    delegate = not assignee or same_worker(api(url, "/agents"), assignee, agent)
     if delegate:
         msg = (f"[auto probe] PR #{act['pr']} ({act.get('repo','')}) CI 실패"
                f"(failing: {','.join(act.get('checks_failed') or [])}). 임무: PR을 읽고 **수정**할 것"
@@ -134,7 +122,7 @@ def _exec_ci_fix(url, act):
                                     # `#PR/sha8`과 담당은 같은 head·담당자를 알아보는 표시다(delivery.ci_fail_told·ci_fix_done)
                                     f"{marker} PR#{act['pr']}/{sha8} (담당: {assignee or '없음'}) CI 실패 — "
                                     + (f"{agent}({target}) review+수정 위임" if delegate else
-                                       "담당자가 고쳐 push한다"
+                                       CI_TOLD_ONLY
                                        + (". 그 뒤 새 head로 tt submit 재제출" if act.get("subject") else ""))})
     return
 

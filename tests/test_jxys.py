@@ -283,9 +283,12 @@ def test_in_progress_CI_실패는_담당자가_없을_때만_위임하고_head�
         assert len([a for a in acts if a["action"] == "ci-fix"]) == n, (att, sha)
 
 
-@pytest.mark.parametrize("first", ["codex", "", "kanban-adapter"])
-@pytest.mark.parametrize("then", ["codex", "other", "", "kanban-adapter"])
-@pytest.mark.parametrize("fail", [False, True])
+HANDED = ("", "kanban-adapter")  # 위임하는 담당자
+
+
+@pytest.mark.parametrize("first,then,fail", [
+    (a, b, fail) for a in ("codex", *HANDED) for b in ("codex", "other", *HANDED) for fail in (False, True)
+    if not fail or {a, b} & set(HANDED)])  # 전달 실패는 위임이 있을 때만 뜻이 있다
 def test_같은_회차에_담당자가_바뀌면_새_담당자_기준으로_한_번_처리한다(monkeypatch, first, then, fail):
     """리뷰 23471: 앞 담당자에게 알렸거나 위임한 기록이 같은 head의 새 담당자 알림을 막지 않는다."""
     monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)
@@ -306,7 +309,7 @@ def test_같은_회차에_담당자가_바뀌면_새_담당자_기준으로_한_
         return [c["body"] for c in rec.commented[seen[0]:]], len(rec.dispatches) - seen[1]
 
     def expected(who):
-        handed = who in ("", "kanban-adapter")  # 위임하는 경우. 전달이 실패하면 담당자 알림도 없다
+        handed = who in HANDED  # 전달이 실패하면 담당자 알림도 없다
         return who != "" and not (handed and fail), handed and not fail
     for who in (first, then):
         card["assignee"] = who
@@ -318,6 +321,28 @@ def test_같은_회차에_담당자가_바뀌면_새_담당자_기준으로_한_
         assert len(notes) == 1 and sent == delegated
         assert notes[0].startswith(f"[CI:fail] @{who} #3 ") if told else "[CI:fail]" not in notes[0]
         assert cycle() == ([], 0)
+
+
+def test_반복_억제는_위임만_세고_위임만_막는다(monkeypatch):
+    """리뷰 23519: 담당자 알림은 억제 한도(기본 3)에 들지 않고, 한도에 이른 뒤에도 새 담당자에게는 알린다."""
+    monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)
+    monkeypatch.delenv("TT_SUPPRESS_N", raising=False)
+    card = _mk()
+    rec = _rec(card, [KA])
+    monkeypatch.setattr(probe_core, "api", rec)
+    told, sent = 0, 0
+    for att, who, note, delegated in [
+            (1, "codex", 1, 0), (1, "other", 1, 0), (1, "third", 1, 0), (1, "fourth", 1, 0),
+            (1, "", 1, 1), (2, "", 1, 1), (3, "", 1, 1),  # 알림 4건 뒤에도 위임은 3번까지 그대로
+            (4, "", 0, 0), (4, "kanban-adapter", 0, 0),   # 한도 도달 — 위임은 멈춘다
+            (4, "fifth", 1, 0), (5, "codex", 0, 0)]:      # 새 담당자에게는 알리고, 이미 알린 담당자는 뺀다
+        card.update(assignee=who, execution_attempt=att)
+        for _ in range(2):
+            card["comments"] = [{**c, "id": n, "ts": TS_NOW} for n, c in enumerate(rec.commented, 1)]
+            for a in core.decide(snap([card], [FAIL])):
+                probe_core.execute("u", a)
+        told, sent = told + note, sent + delegated
+        assert (len(rec.commented), len(rec.dispatches)) == (told, sent), (att, who)
 
 
 def test_ci_fix_ip_왕복은_다음_판정을_막는다():
