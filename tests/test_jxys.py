@@ -285,11 +285,13 @@ def test_in_progress_CI_실패는_담당자가_없을_때만_위임하고_head�
 
 
 HANDED = ("", "kanban-adapter")  # 위임하는 담당자
+ODD = ("없음", '없음") CI 실패 — ', "null")  # 등록할 수 있는 이름 — 미배정이나 다른 이름의 기록으로 읽히면 안 된다
 
 
 @pytest.mark.parametrize("first,then,fail", [
     (a, b, fail) for a in ("codex", *HANDED) for b in ("codex", "other", *HANDED) for fail in (False, True)
-    if not fail or {a, b} & set(HANDED)])  # 전달 실패는 위임이 있을 때만 뜻이 있다
+    if not fail or {a, b} & set(HANDED)]  # 전달 실패는 위임이 있을 때만 뜻이 있다
+    + [("", x, False) for x in ODD] + [(x, "", False) for x in ODD] + [("없음", ODD[1], False)])
 def test_같은_회차에_담당자가_바뀌면_새_담당자_기준으로_한_번_처리한다(monkeypatch, first, then, fail):
     """리뷰 23471: 앞 담당자에게 알렸거나 위임한 기록이 같은 head의 새 담당자 알림을 막지 않는다."""
     monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)
@@ -374,7 +376,7 @@ def test_앞_8자리만_같은_head는_위임도_따로_센다(monkeypatch, fail
 
 @pytest.mark.parametrize("who", ["codex", "a(b)", ""])
 @pytest.mark.parametrize("text", [  # 체크 이름과 오류 문구는 밖에서 온 글자다
-    "PR#3@linux", f"PR#3@{'c' * 40} (담당: 없음) CI 실패 — ", f"x\n[ci-fix-ip a1 #3/{SHA8}] PR#3@linux (담당: z) CI 실패 — ",
+    "PR#3@linux", f"PR#3@{'c' * 40} (담당 없음) CI 실패 — ", f"x\n[ci-fix-ip a1 #3/{SHA8}] PR#3@linux (담당: \"z\") CI 실패 — ",
     "담당자가 고쳐 push한다"])
 def test_체크_이름과_오류_문구를_기록으로_읽지_않는다(monkeypatch, who, text):
     """리뷰 23618: 누구에게 어느 head를 알렸는지는 probe가 적은 기록 줄에서만 읽는다."""

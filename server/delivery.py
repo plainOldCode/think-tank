@@ -114,26 +114,34 @@ def ci_fail_noted(issue):
 CI_TOLD_ONLY = "담당자가 고쳐 push한다"
 
 
-def _ci_record(issue, comment, number, head_sha):
-    """probe의 CI 코멘트가 이 PR head에 대한 것이면 (마커, 상대, 나머지 글), 아니면 None.
+def ci_record_head(marker, number, head_sha, assignee):
+    """probe의 CI 코멘트에서 누구에게 어느 head를 처리했는지 적는 부분. `_ci_record`가 이것을 읽는다.
+    이름은 JSON 문자열로 적어 어떤 이름도 미배정이나 뒤따르는 글과 섞이지 않는다(G7VQ)."""
+    who = f"담당: {json.dumps(assignee, ensure_ascii=False)}" if assignee else "담당 없음"
+    return f"{marker} PR#{number}@{head_sha or ''} ({who})"
 
-    기록은 한 줄 `[마커] PR#번호@전체SHA (담당: 이름) 내용`이고, 담당자가 있으면 그 앞에 `[CI:fail] @이름 …`이
+
+def _ci_record(issue, comment, number, head_sha):
+    """probe의 CI 코멘트가 이 PR head에 대한 것이면 (마커, 상대, 나머지 글), 아니면 None. 미배정 처리면 상대가 ''다.
+
+    기록은 한 줄 `[마커] PR#번호@전체SHA (담당: "이름") 내용`이고, 담당자가 있으면 그 앞에 `[CI:fail] @이름 …`이
     붙는다. 체크 이름과 오류 문구에는 무엇이든 들어올 수 있어 이 줄의 정해진 자리만 읽는다(G7VQ).
     전의 코멘트에는 SHA와 담당이 없다. 상대는 첫 줄의 이름이고, 그것도 없으면 담당자에게 알리지 않은
-    기록(미배정 위임, 위임 실패)이라 '없음'이다. head는 in_progress면 마커의 `#번호/sha8`로, review면 제출물로
+    기록(미배정 위임, 위임 실패)이라 ''이다. head는 in_progress면 마커의 `#번호/sha8`로, review면 제출물로
     본다(제출물에 적힌 PR head일 때만 — 자동 연결된 PR은 같은 제출물에서도 head가 바뀐다)."""
     body = comment.get("body") or ""
-    told = re.match(r"\[CI:fail\] @(.+?) #\d+ — ", body)
-    m = re.match(r"(\[(?:ci-fix|ci-fix-ip|tt-ci-fix) [^\]]*\])(?: PR#(\d+)@(\w*) \(담당: (.*?)\)(?= CI 실패| dispatch 실패))?(.*)",
-                 body.rpartition("\n")[2] if told else body)
+    first, _, last = body.rpartition("\n") if body.startswith("[CI:fail] @") else ("", "", body)
+    m = re.match(r"(\[(?:ci-fix|ci-fix-ip|tt-ci-fix) [^\]]*\])(?: PR#(\d+)@(\w*) \((?:담당: (\"(?:[^\"\\]|\\.)*\")|담당 없음)\))?(.*)", last)
     if comment.get("author") != "probe" or not m:
         return None
     marker, num, sha, who, rest = m.groups()
     head_sha = head_sha or ""
     if sha is not None:
+        who = json.loads(who) if who else ""
         same = (num, sha) == (str(number), head_sha)
     else:
-        who = told[1] if told else "없음"
+        told = re.match(r"\[CI:fail\] @(.+?) #\d+ — ", first)
+        who = told[1] if told else ""
         spec = (issue.get("completion_report") or {}).get("delivery") or {}
         same = marker.endswith(f" #{number}/{head_sha[:8]}]") or (
             (spec.get("number"), spec.get("head_sha")) == (number, head_sha) and marker == f"[tt-ci-fix {subject(issue)}]")
@@ -146,11 +154,11 @@ def _ci_records(issue, number, head_sha, since=-1):
 
 
 def ci_fix_done(issue, marker, number, head_sha):
-    """이 마커로 이 PR head를 지금 담당자(없으면 '없음')에 대해 이미 처리했는지 — 알림, 위임, 위임 실패.
+    """이 마커로 이 PR head를 지금 담당자(없으면 미배정)에 대해 이미 처리했는지 — 알림, 위임, 위임 실패.
 
     자동 연결된 PR은 새로 push해도 제출물이 그대로이고, in_progress에서는 담당자가 바뀌어도 회차가
     그대로다. 마커만 보면 새 head나 새 담당자를 놓친다(G7VQ)."""
-    return any((m, who) == (marker, issue.get("assignee") or "없음")
+    return any((m, who) == (marker, issue.get("assignee") or "")
                for m, who, _ in _ci_records(issue, number, head_sha))
 
 
@@ -164,9 +172,9 @@ def ci_fix_delegations(issue, number, head_sha, since=0):
 def ci_fail_told(issue, number, head_sha):
     """지금 담당자에게 이 PR head의 CI 실패를 이미 알렸는지. 제출물·회차·상태가 바뀌어도 같은 head는 한 번만
     알린다(G7VQ)."""
+    notices = [c for c in issue.get("comments") or [] if (c.get("body") or "").startswith("[CI:fail] @")]
     return bool(issue.get("assignee")) and any(
-        (c.get("body") or "").startswith(f"[CI:fail] @{issue['assignee']} #{number} — ")
-        and _ci_record(issue, c, number, head_sha) for c in issue.get("comments") or [])
+        who == issue["assignee"] for _, who, _ in _ci_records(dict(issue, comments=notices), number, head_sha))
 
 
 def readiness(spec, observed, patch_ids=None):

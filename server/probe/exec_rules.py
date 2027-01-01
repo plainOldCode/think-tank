@@ -66,7 +66,7 @@ def _exec_archive_sweep(url, act):
 
 
 def _exec_ci_fix(url, act):
-    from delivery import CI_TOLD_ONLY, ci_fail_told, ci_fix_done
+    from delivery import CI_TOLD_ONLY, ci_fail_told, ci_fix_done, ci_record_head
     cur = api(url, f"/issues/{act['issue']}")
     if act.get("subject"):
         from review_subject import subject
@@ -92,6 +92,7 @@ def _exec_ci_fix(url, act):
     # G7VQ: 담당자가 있으면 다른 워커는 수령도 lease 연장도 할 수 없어 고치지 못한다.
     # 발령하지 않고 아래 [CI:fail]로 담당자에게만 알린다. 담당자가 수정 에이전트 자신이면 발령한다.
     assignee = cur.get("assignee") or ""
+    record = ci_record_head(marker, act["pr"], act.get("head_sha"), assignee)
     delegate = not assignee or same_worker(api(url, "/agents"), assignee, agent)
     if delegate:
         msg = (f"[auto probe] PR #{act['pr']} ({act.get('repo','')}) CI 실패"
@@ -108,19 +109,17 @@ def _exec_ci_fix(url, act):
             api(url, f"/issues/{act['issue']}/dispatch", "POST", {"agent": agent, "message": msg})
         except Exception as e:
             api(url, f"/issues/{act['issue']}/comments", "POST",
-                {"author": "probe", "body": f"{marker} PR#{act['pr']}@{act.get('head_sha') or ''} (담당: {assignee or '없음'}) "
-                                            f"dispatch 실패({str(e)[:80]}) — "
+                {"author": "probe", "body": f"{record} dispatch 실패({str(e)[:80]}) — "
                                             "사람 판단 대기 — 재위임 실패"})
             return
     # 작업자 wake(M4T4WW0N-7FQH): assignee가 있으면 첫 줄에 [CI:fail] — relay가
     # 이 신호로 터미널을 깨운다. preview가 120자로 잘리므로 첫 줄이어야 한다.
-    # 마커 dedup은 본문 전체 스캔이라 줄 순서는 자유.
+    # 기록은 그 아래 마지막 줄이어야 한다(delivery._ci_record가 그 줄만 읽는다).
     wake = (f"[CI:fail] @{assignee} #{act['pr']} — "
             f"{', '.join(act.get('checks_failed') or ['?'])} 확인하라\n") if assignee else ""
     api(url, f"/issues/{act['issue']}/comments", "POST",
         {"author": "probe", "body": f"{wake}"
-                                    # 이 줄은 같은 head·담당자를 알아보는 기록이다. 모양을 바꾸면 delivery._ci_record도 바꾼다
-                                    f"{marker} PR#{act['pr']}@{act.get('head_sha') or ''} (담당: {assignee or '없음'}) CI 실패 — "
+                                    f"{record} CI 실패 — "
                                     + (f"{agent}({target}) review+수정 위임" if delegate else
                                        CI_TOLD_ONLY
                                        + (". 그 뒤 새 head로 tt submit 재제출" if act.get("subject") else ""))})
