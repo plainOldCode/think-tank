@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 
 import failure_rules
 import policy
-from delivery import CI_TOLD_ONLY, ci_fail_told, ci_fix_done
+from delivery import ci_fail_told, ci_fix_delegations, ci_fix_done
 
 DAEMON_AUTHOR = "tt-embedding-daemon"  # decide 보고 author — core에서 이동(S3)
 
@@ -285,11 +285,8 @@ def _decide_in_progress(ctx, i, p, iid, pr_repo):
         if not sup_ip and not ci_fix_done(i, marker_ip, p["number"], p.get("head_sha")) \
                 and not ci_fail_told(i, p["number"], p.get("head_sha")):
             n_ip = failure_rules.suppress_n()
-            scope_ip = f"#{p['number']}/{sha8_ip}"
-            # 반복 억제는 위임에만 건다 — 알리기만 한 코멘트는 세지 않고, 한도에 이르러도 새 담당자에게는 알린다
-            capped = n_ip and _repeat_count(
-                i, rf"\[ci-fix-ip a\d+ {re.escape(scope_ip)}\](?!.*{CI_TOLD_ONLY})"
-                   rf"(?! PR#\d+@(?!{p.get('head_sha')}\b))", since_ip) >= n_ip
+            # 반복 억제는 위임에만 건다 — 한도에 이르러도 새 담당자에게는 알린다
+            capped = n_ip and ci_fix_delegations(i, p["number"], p.get("head_sha"), since_ip) >= n_ip
             if not capped or (i.get("assignee")
                               and not same_worker(ctx.snap.get("agents"), i["assignee"], fixer)):
                 actions.append({"agent": "dispatchd", "issue": iid,

@@ -114,42 +114,59 @@ def ci_fail_noted(issue):
 CI_TOLD_ONLY = "담당자가 고쳐 push한다"
 
 
-def _about_head(issue, body, number, head_sha):
-    """probe 코멘트가 이 PR head에 대한 것인지. 본문의 `PR#번호@전체SHA`로 본다 — 앞 8자리만 같은 다른 head를
-    섞지 않는다. 전체 SHA를 적지 않던 전의 코멘트는 in_progress면 마커의 `#번호/sha8`로, review면 제출물로 본다
-    (제출물에 적힌 PR head일 때만 — 자동 연결된 PR은 같은 제출물에서도 head가 바뀐다)."""
-    full = re.search(rf"PR#{number}@(\w+)", body)
-    if full or not head_sha:
-        return bool(full) and full[1] == head_sha
-    spec = (issue.get("completion_report") or {}).get("delivery") or {}
-    return f"#{number}/{head_sha[:8]}" in body or (
-        (spec.get("number"), spec.get("head_sha")) == (number, head_sha) and f"[tt-ci-fix {subject(issue)}]" in body)
+def _ci_record(issue, comment, number, head_sha):
+    """probe의 CI 코멘트가 이 PR head에 대한 것이면 (마커, 상대, 나머지 글), 아니면 None.
+
+    기록은 한 줄 `[마커] PR#번호@전체SHA (담당: 이름) 내용`이고, 담당자가 있으면 그 앞에 `[CI:fail] @이름 …`이
+    붙는다. 체크 이름과 오류 문구에는 무엇이든 들어올 수 있어 이 줄의 정해진 자리만 읽는다(G7VQ).
+    전의 코멘트에는 SHA와 담당이 없다. 상대는 첫 줄의 이름이고, 그것도 없으면 담당자에게 알리지 않은
+    기록(미배정 위임, 위임 실패)이라 '없음'이다. head는 in_progress면 마커의 `#번호/sha8`로, review면 제출물로
+    본다(제출물에 적힌 PR head일 때만 — 자동 연결된 PR은 같은 제출물에서도 head가 바뀐다)."""
+    body = comment.get("body") or ""
+    told = re.match(r"\[CI:fail\] @(.+?) #\d+ — ", body)
+    m = re.match(r"(\[(?:ci-fix|ci-fix-ip|tt-ci-fix) [^\]]*\])(?: PR#(\d+)@(\w*) \(담당: (.*?)\)(?= CI 실패| dispatch 실패))?(.*)",
+                 body.rpartition("\n")[2] if told else body)
+    if comment.get("author") != "probe" or not m:
+        return None
+    marker, num, sha, who, rest = m.groups()
+    head_sha = head_sha or ""
+    if sha is not None:
+        same = (num, sha) == (str(number), head_sha)
+    else:
+        who = told[1] if told else "없음"
+        spec = (issue.get("completion_report") or {}).get("delivery") or {}
+        same = marker.endswith(f" #{number}/{head_sha[:8]}]") or (
+            (spec.get("number"), spec.get("head_sha")) == (number, head_sha) and marker == f"[tt-ci-fix {subject(issue)}]")
+    return (marker, who, rest) if same else None
+
+
+def _ci_records(issue, number, head_sha, since=-1):
+    found = (_ci_record(issue, c, number, head_sha) for c in issue.get("comments") or [] if (c.get("id") or 0) > since)
+    return [r for r in found if r]
 
 
 def ci_fix_done(issue, marker, number, head_sha):
     """이 마커로 이 PR head를 지금 담당자(없으면 '없음')에 대해 이미 처리했는지 — 알림, 위임, 위임 실패.
 
     자동 연결된 PR은 새로 push해도 제출물이 그대로이고, in_progress에서는 담당자가 바뀌어도 회차가
-    그대로다. 마커만 보면 새 head나 새 담당자를 놓친다(G7VQ). 누구에 대한 처리인지는 본문의
-    `(담당: 이름)`에, 그것이 없는 전의 코멘트는 첫 줄 `[CI:fail] @이름`에 있다. 둘 다 없으면 담당자에게 알리지
-    않은 기록(미배정 위임, 위임 실패)이라 '없음'으로 본다."""
-    for c in issue.get("comments") or []:
-        body = c.get("body") or ""
-        if c.get("author") != "probe" or marker not in body or not _about_head(issue, body, number, head_sha):
-            continue
-        who = re.search(r"\(담당: ([^()]*)\)", body) or re.match(r"\[CI:fail\] @(\S+)", body)
-        if (who[1] if who else "없음") == (issue.get("assignee") or "없음"):
-            return True
-    return False
+    그대로다. 마커만 보면 새 head나 새 담당자를 놓친다(G7VQ)."""
+    return any((m, who) == (marker, issue.get("assignee") or "없음")
+               for m, who, _ in _ci_records(issue, number, head_sha))
+
+
+def ci_fix_delegations(issue, number, head_sha, since=0):
+    """in_progress에서 이 PR head로 위임했거나 위임하려다 실패한 횟수(코멘트 id가 since보다 큰 것). 알리기만 한
+    기록은 세지 않는다."""
+    return sum(m.startswith("[ci-fix-ip ") and not rest.startswith(f" CI 실패 — {CI_TOLD_ONLY}")
+               for m, _, rest in _ci_records(issue, number, head_sha, since))
 
 
 def ci_fail_told(issue, number, head_sha):
     """지금 담당자에게 이 PR head의 CI 실패를 이미 알렸는지. 제출물·회차·상태가 바뀌어도 같은 head는 한 번만
-    알린다(G7VQ). in_progress와 review의 알림 본문은 모두 첫 줄에 담당자와 PR, 그 뒤에 head를 적는다."""
+    알린다(G7VQ)."""
     return bool(issue.get("assignee")) and any(
-        c.get("author") == "probe" and _about_head(issue, c.get("body") or "", number, head_sha)
-        and c["body"].startswith(f"[CI:fail] @{issue['assignee']} #{number} ")
-        for c in issue.get("comments") or [])
+        (c.get("body") or "").startswith(f"[CI:fail] @{issue['assignee']} #{number} — ")
+        and _ci_record(issue, c, number, head_sha) for c in issue.get("comments") or [])
 
 
 def readiness(spec, observed, patch_ids=None):

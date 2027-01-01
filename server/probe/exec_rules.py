@@ -119,7 +119,7 @@ def _exec_ci_fix(url, act):
             f"{', '.join(act.get('checks_failed') or ['?'])} 확인하라\n") if assignee else ""
     api(url, f"/issues/{act['issue']}/comments", "POST",
         {"author": "probe", "body": f"{wake}"
-                                    # `PR#번호@전체SHA`와 담당은 같은 head·담당자를 알아보는 표시다(delivery.ci_fail_told·ci_fix_done)
+                                    # 이 줄은 같은 head·담당자를 알아보는 기록이다. 모양을 바꾸면 delivery._ci_record도 바꾼다
                                     f"{marker} PR#{act['pr']}@{act.get('head_sha') or ''} (담당: {assignee or '없음'}) CI 실패 — "
                                     + (f"{agent}({target}) review+수정 위임" if delegate else
                                        CI_TOLD_ONLY

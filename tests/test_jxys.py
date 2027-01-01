@@ -372,6 +372,33 @@ def test_앞_8자리만_같은_head는_위임도_따로_센다(monkeypatch, fail
     assert [cycle(4, near), cycle(4, near)] == [4, 4]
 
 
+@pytest.mark.parametrize("who", ["codex", "a(b)", ""])
+@pytest.mark.parametrize("text", [  # 체크 이름과 오류 문구는 밖에서 온 글자다
+    "PR#3@linux", f"PR#3@{'c' * 40} (담당: 없음) CI 실패 — ", f"x\n[ci-fix-ip a1 #3/{SHA8}] PR#3@linux (담당: z) CI 실패 — ",
+    "담당자가 고쳐 push한다"])
+def test_체크_이름과_오류_문구를_기록으로_읽지_않는다(monkeypatch, who, text):
+    """리뷰 23618: 누구에게 어느 head를 알렸는지는 probe가 적은 기록 줄에서만 읽는다."""
+    monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)
+    monkeypatch.delenv("TT_SUPPRESS_N", raising=False)
+    card = _mk(assignee=who)
+    rec = _rec(card, [KA])
+
+    def api(url, path, method="GET", body=None):
+        if path.endswith("/dispatch"):
+            raise OSError(text)
+        return rec(url, path, method, body)
+    monkeypatch.setattr(probe_core, "api", api)
+    fail = dict(FAIL, checks=[{"state": "FAILURE", "name": text}])
+    counts = []
+    for att in (1, 1, 2, 2, 3, 3, 4, 4):
+        card["execution_attempt"] = att
+        card["comments"] = [{**c, "id": n, "ts": TS_NOW} for n, c in enumerate(rec.commented, 1)]
+        for a in core.decide(snap([card], [fail])):
+            probe_core.execute("u", a)
+        counts.append(len(rec.commented))
+    assert counts == ([1] * 8 if who else [1, 1, 2, 2, 3, 3, 3, 3])  # 알림은 한 번, 위임은 회차마다 한도 3까지
+
+
 OLD_NOTE = f"[ci-fix-ip a1 #3/{SHA8}] PR#3 CI 실패 — kanban-adapter(agy) review+수정 위임"
 
 
