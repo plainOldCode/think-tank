@@ -1,6 +1,7 @@
 """PR#104 리뷰 P2-2 회귀 — 계약 블록은 server/static/api.md와 skills/tt/references/api.md가
 항상 일치해야 한다. 스킬 사본은 번들 스냅숏이라 어긋나면 에이전트가 구 계약을 읽는다."""
 import pathlib
+import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MARKERS = ("tt-work-contract", "tt-work-contract-v2", "tt-work-contract-v2.1", "tt-work-contract-v2.2")
@@ -123,6 +124,16 @@ def test_패리티는_미문서화_신규에서_적색이_된다(tmp_path_factor
     app2 = create_app(str(tmp_path_factory.mktemp("parity-green") / "tt.db"))
     green = {_doc_path(p) for p in app2.openapi()["paths"]}
     assert _undocumented(green, s, _PATH_ALLOWLIST) == []
+
+
+def test_sweep_ci_상태_목록이_문서와_같다():
+    """probe가 보내는 CI 상태를 늘리고 문서를 빠뜨리지 않게 한다(리뷰 23471)."""
+    from typing import get_args
+
+    from routers.stalls import CiObservation
+    doc = (ROOT / "server/static/api.md").read_text(encoding="utf-8")
+    listed, = re.findall(r"\{ci: \{ISSUE: \{subject, state: ([\w|-]+)\}\}\}", doc)
+    assert listed.split("|") == list(get_args(CiObservation.model_fields["state"].annotation))
 
 
 def test_두_api문서는_바이트_동일하다():

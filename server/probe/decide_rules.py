@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 
 import failure_rules
 import policy
-from delivery import ci_fail_told
+from delivery import ci_fail_told, ci_fix_done
 
 DAEMON_AUTHOR = "tt-embedding-daemon"  # decide 보고 author — core에서 이동(S3)
 
@@ -281,7 +281,7 @@ def _decide_in_progress(ctx, i, p, iid, pr_repo):
     if fails_ip and os.environ.get("TT_CI_FIX_AGENT", "kanban-adapter"):
         marker_ip = f"[ci-fix-ip a{att_ip} #{p['number']}/{sha8_ip}]"
         sup_ip, since_ip = _suppressed(i, "ci_failed_ip", f"#{p['number']}/{sha8_ip}")
-        if not sup_ip and not _probe_marker(i, marker_ip) \
+        if not sup_ip and not ci_fix_done(i, marker_ip, p["number"], p.get("head_sha")) \
                 and not ci_fail_told(i, p["number"], p.get("head_sha")):
             n_ip = failure_rules.suppress_n()
             scope_ip = f"#{p['number']}/{sha8_ip}"

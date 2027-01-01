@@ -283,6 +283,43 @@ def test_in_progress_CI_실패는_담당자가_없을_때만_위임하고_head�
         assert len([a for a in acts if a["action"] == "ci-fix"]) == n, (att, sha)
 
 
+@pytest.mark.parametrize("first", ["codex", "", "kanban-adapter"])
+@pytest.mark.parametrize("then", ["codex", "other", "", "kanban-adapter"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_같은_회차에_담당자가_바뀌면_새_담당자_기준으로_한_번_처리한다(monkeypatch, first, then, fail):
+    """리뷰 23471: 앞 담당자에게 알렸거나 위임한 기록이 같은 head의 새 담당자 알림을 막지 않는다."""
+    monkeypatch.delenv("TT_CI_FIX_AGENT", raising=False)
+    card = _mk(assignee=first)
+    rec = _rec(card, [KA])
+
+    def api(url, path, method="GET", body=None):
+        if fail and path.endswith("/dispatch"):
+            raise OSError("전달 실패")
+        return rec(url, path, method, body)
+    monkeypatch.setattr(probe_core, "api", api)
+
+    def cycle():
+        seen = len(rec.commented), len(rec.dispatches)
+        card["comments"] = [{**c, "id": n, "ts": TS_NOW} for n, c in enumerate(rec.commented)]
+        for a in core.decide(snap([card], [FAIL])):
+            probe_core.execute("u", a)
+        return [c["body"] for c in rec.commented[seen[0]:]], len(rec.dispatches) - seen[1]
+
+    def expected(who):
+        handed = who in ("", "kanban-adapter")  # 위임하는 경우. 전달이 실패하면 담당자 알림도 없다
+        return who != "" and not (handed and fail), handed and not fail
+    for who in (first, then):
+        card["assignee"] = who
+        if who == first and card["comments"]:
+            assert cycle() == ([], 0)
+            continue
+        notes, sent = cycle()
+        told, delegated = expected(who)
+        assert len(notes) == 1 and sent == delegated
+        assert notes[0].startswith(f"[CI:fail] @{who} #3 ") if told else "[CI:fail]" not in notes[0]
+        assert cycle() == ([], 0)
+
+
 def test_ci_fix_ip_왕복은_다음_판정을_막는다():
     """decide(ci-fix-ip) → execute(저장) → decide — 실제 왕복(R2 재현)."""
     card1 = _mk()
