@@ -13,6 +13,7 @@
 - base와 병합 충돌 없음(git merge-tree, base는 --base-ref 또는 <remote>/<delivery.base>).
 - server/static/api.md와 skills/tt/references/api.md가 둘 다 있으면 동일.
 - 공유 변경 기록(TS-21): base 대비 docs/API.md Changelog 절에 줄 추가 → docs/changelog.d/ 조각으로.
+- 새 이미지(V0MZ): base에 없던 이미지가 들어오면 경고만 — 화면 캡처는 PR에 첨부, 앱용 이미지는 그대로.
 - 호스트 원본(C22N): live-verified 보고가 호스트 설치·서비스 변경을 말하면
   verification.host_artifacts[{host, at, location, covers}] 필수. location이 TT 코멘트(#N)이고
   --issue·--tt가 있으면 그 카드의 코멘트인지 확인(TT에 닿지 않으면 경고).
@@ -33,6 +34,9 @@ import urllib.request
 
 # 0이 아닌 실패 수, pytest의 대문자 FAILED 줄, 트레이스백만 — "0 failed"·"no failures"는 성공(리뷰 16837)
 FAIL_WORDS = re.compile(r"(?<![\d.])[1-9]\d*\s+(failed|errors?)\b|\bFAILED\b|Traceback \(most recent")
+# V0MZ: 이름 끝으로 본다 — 이름이 '.png'뿐인 파일도 이미지다(J8F3 반려 24573)
+IMAGE_EXT = (".png", ".apng", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".avif", ".heic", ".heif",
+             ".bmp", ".tif", ".tiff", ".ico", ".svg")
 CHANGELOG_HEAD = re.compile(r"^## Changelog\b", re.M)
 # C22N: 리뷰어가 직접 볼 수 없는 호스트를 바꿨다는 신호(설치·서비스·배포)
 # 명령·대상 이름은 그 자체로 호스트 변경 신호
@@ -89,7 +93,7 @@ HOST_ARTIFACT_HINT = ("verification.host_artifacts[{host, at, location, covers}]
 
 
 def git(repo, *args, check=True):
-    r = subprocess.run(["git", "-C", repo, *args], text=True, capture_output=True)
+    r = subprocess.run(["git", "-C", repo, *args], text=True, errors="replace", capture_output=True)
     if check and r.returncode != 0:
         raise RuntimeError("git %s: %s" % (" ".join(args), r.stderr.strip()[:200]))
     return r
@@ -102,6 +106,13 @@ def changelog_section(text):
     rest = text[m.end():]
     n = re.search(r"^## ", rest, re.M)
     return [l for l in (rest[:n.start()] if n else rest).splitlines() if l.strip()]
+
+
+def new_images(repo, base):
+    """base에서 갈라진 뒤 새로 들어온 이미지 경로. 내용이 같은 이동은 새것이 아니다. git 실패면 None."""
+    r = git(repo, "diff", "-z", "--name-only", "--diff-filter=A", "--find-renames=100%", "--no-relative",
+            base + "...HEAD", check=False)
+    return None if r.returncode else [n for n in r.stdout.split("\0") if n.lower().endswith(IMAGE_EXT)]
 
 
 def resolve_base(repo, base_ref, base_name):
@@ -664,6 +675,13 @@ def check(report_path, repo, base_ref, head_override=None, base_name=None, issue
             fails.append("base(%s)와 병합 충돌: %s — rebase 후 재제출" % (base, ", ".join(sorted(set(files))) or "?"))
         elif mt.returncode not in (0, 1):
             warns.append("merge-tree 실패(git ≥ 2.38 필요): %s" % mt.stderr.strip()[:120])
+        images = new_images(repo, base)
+        if images is None:
+            warns.append("base(%s)와 갈라진 지점을 찾지 못해 새 이미지 검사 생략" % base)
+        elif images:
+            warns.append("새 이미지 %d개가 커밋됐다: %s%s — 화면 캡처면 커밋에서 빼고 PR에 첨부할 것"
+                         "(앱용 이미지면 그대로 둔다)"
+                         % (len(images), ", ".join(images[:10]), " …" if len(images) > 10 else ""))
         old = git(repo, "show", "%s:docs/API.md" % base, check=False)
         if old.returncode == 0 and os.path.exists(os.path.join(repo, "docs", "API.md")):
             with open(os.path.join(repo, "docs", "API.md")) as f:

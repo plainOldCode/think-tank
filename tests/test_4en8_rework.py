@@ -191,6 +191,41 @@ def test_공유_변경_기록에_덧붙이면_실패하고_조각_파일을_안�
     assert rc == 1 and "changelog.d" in out
 
 
+def test_새로_들어온_이미지는_막지_않고_경고한다(repo):
+    """V0MZ — 앱용 이미지일 수 있어 경고만 한다. 옮기거나 고친 이미지, base에만 있거나 base가 지운 이미지는 새것이 아니다."""
+    def put(*names, data):
+        for n in names:
+            (repo / n).parent.mkdir(parents=True, exist_ok=True)
+            (repo / n).write_bytes(data + n.encode())
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "img")
+
+    git(repo, "checkout", "-q", "main")
+    put("old/move.png", "old/edit.png", "old/gone.png", data=b"\x89PNG old ")
+    git(repo, "checkout", "-q", "feat")
+    git(repo, "merge", "-q", "--no-edit", "main")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "rm", "-q", "old/gone.png")
+    put("main-only.png", data=b"\x89PNG main ")
+    git(repo, "checkout", "-q", "feat")
+    git(repo, "mv", "old/move.png", "old/moved.png")
+    put("old/edit.png", data=b"\x89PNG edited ")
+    (repo / "notes.png.md").write_text("그림 아님\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "not images")
+    rc, out = precheck(repo, report(repo))
+    assert rc == 0 and "이미지" not in out, out
+
+    new = ["docs/화면 1.PNG", "web/.png", "web/a.jpeg", "web/b.jfif", "web/c.ico", "web/d.webp", "web/e.svg"]
+    put(*new, data=b"new ")
+    rc, out = precheck(repo, report(repo))
+    assert rc == 0, out
+    [line] = [l for l in out.splitlines() if "이미지" in l]
+    assert line.startswith("precheck 경고: ") and "7개" in line and "PR에 첨부" in line
+    assert [n for n in new if n not in line] == []
+    assert "old/" not in line and "main-only" not in line
+
+
 def test_보고_형식_오류는_실패(repo):
     p = repo.parent / "bad.json"
     p.write_text("{not json")
