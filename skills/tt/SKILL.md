@@ -79,7 +79,8 @@ commits/documents are artifact references, not prerequisites for a TT lifecycle.
 2. `tt submit ID --report report.json` first runs `tt precheck` (head = HEAD, committed, no base
    conflict, evidence exit codes honest, api.md copies equal, no new lines in the frozen
    `docs/API.md` changelog — use `docs/changelog.d/`) and refuses to submit on failure; fix rather
-   than `--no-precheck`. Then it stores the report and enters review. Include immutable
+   than `--no-precheck`. It only warns about images the PR newly adds (V0MZ): attach screen captures
+   to the PR instead of committing them. Then it stores the report and enters review. Include immutable
    commit/artifact references and accessible evidence. The CLI fills `delivery` before sending:
    `--delivery report` when the reviewed report is the deliverable, or
    `--pr owner/repo#N --head <full SHA> --base main` for GitHub PR integration.

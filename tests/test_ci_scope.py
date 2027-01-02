@@ -45,7 +45,7 @@ def test_작업_계약과_리뷰_계약이_시험_범위를_정한다(client):
     assert "Test scope (FY4K)" in v22 and "same head" in v22 and "CI run <run-id>" in v22
     assert "CI green은 판정이 아니다" in v22          # 행동 증거는 여전히 본인 실행 블록
     rc = service.REVIEW_CONTRACT
-    assert rc["version"] == "review-v5"
+    assert rc["version"] == "review-v6"
     assert "CI 성공을 전체 회귀 증거로 인정" in rc["instructions"]
     skill = (ROOT / "skills" / "tt" / "SKILL.md").read_text()
     assert "Test scope (FY4K)" in skill

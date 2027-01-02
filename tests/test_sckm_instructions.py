@@ -1,5 +1,6 @@
 """SCKM(MB4S5TQP-SCKM) — 구현·리뷰·수정 지시문에 시험과 누락을 잡는 다섯 문장.
 FEZW(MB671RX1-FEZW) — 확인은 그대로 다 하되, 저장소에 남길 시험은 싸고 겹치지 않게 쓰는 규칙.
+V0MZ(MBB9HSJB-V0MZ) — 화면 캡처는 커밋하지 않고 PR에 첨부하고, 리뷰어는 토큰으로 받아 연다.
 
 문구를 소스에서 찾지 않고, 에이전트가 실제로 받는 계약과 발령 메시지를 검사한다."""
 import json
@@ -78,6 +79,10 @@ RULES = {
         "each new test or file was needed. If the repository has its own test rules, follow them. "
         "This does not ask you to delete or merge existing tests; if you do, report where each old "
         "check now lives."
+    ),
+    "Screen captures (V0MZ)": (
+        "Do not commit screen captures to the repository: attach only a few representative ones to "
+        "the PR and put the comment URL in the report. If the repository has its own rule, follow that."
     ),
     "Reviewer reproductions (FM5K)": (
         "When a request-changes verdict includes a reproduction (command, test or input), run it "
@@ -166,7 +171,7 @@ def test_구현과_수정_발령은_카드에_고정된_구현_계약을_받는�
 
 
 def test_리뷰_계약은_호출자_너머까지_보고_지적마다_근거를_적게_한다(review_contract):
-    assert review_contract["version"] == "review-v5"
+    assert review_contract["version"] == "review-v6"
     text = review_contract["instructions"]
     for rule in ("호출자에서 멈추지 말고 API 응답, DB 열, 같은 계산을 하는 다른 언어의 코드, "
                  "여러 단계 뒤의 화면까지 본다. ",
@@ -178,7 +183,11 @@ def test_리뷰_계약은_호출자_너머까지_보고_지적마다_근거를_�
                  # FEZW: 겹치거나 비싼 시험도 보되 의견으로만 남긴다
                  "빠진 시험과 함께, 기존 시험과 겹치거나 더 싼 층으로 옮길 수 있는 시험도 본다. "
                  "겹침이나 층 선택만으로는 반려하지 않고 의견으로 남긴다. "
-                 "저장소가 정한 시험 상한을 이유 없이 넘었을 때만 반려한다. "):
+                 "저장소가 정한 시험 상한을 이유 없이 넘었을 때만 반려한다. ",
+                 # V0MZ: 비공개 저장소의 첨부를 여는 명령을 그대로 준다
+                 "비공개 저장소의 PR에 첨부된 화면 캡처는 로그인 없이는 404이므로 토큰으로 받아서 본다: "
+                 '`curl -fsSL -H "Authorization: Bearer $(gh auth token)" -o /tmp/capture.png '
+                 "https://github.com/user-attachments/assets/<id>`. "):
         assert rule in text, rule
 
 
