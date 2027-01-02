@@ -174,25 +174,17 @@ def new_id():
     return "".join(chars) + "-" + "".join(ALPHABET[secrets.randbelow(32)] for _ in range(4))
 
 
-# JZVB: 테이블 준비는 쓰기 잠금을 기다릴 수 있으므로 DB 파일마다 한 번만 한다. 준비를 마친 때의
-# 파일(장치·inode)과 테이블 정의를 기억하고, 하나라도 다르면(지움·교체·덮어쓰기) 다시 준비한다.
+# JZVB: 테이블 준비는 쓰기 잠금을 기다릴 수 있으므로 DB마다 한 번만 한다. 준비를 마친 때의 저널 방식과
+# 테이블 정의를 기억하고, 다르면(파일을 지움·바꿈·덮어씀) 다시 준비한다. 행의 값은 여기서 알 수 없으므로
+# 백필이 필요한지는 연결마다 읽어서 본다(_fill_todo_since).
 _prepared = {}
 _prepare_lock = threading.Lock()
 
 
-def _fingerprint(con, path):
+def _fingerprint(con):
     """준비된 DB인지 가릴 값. 읽기만 하므로 다른 연결이 쓰는 중에도 기다리지 않는다."""
-    try:
-        st = os.stat(path)
-    except OSError:  # :memory: 등 파일이 아닌 DB는 기억하지 않는다
-        return None
-    return (st.st_dev, st.st_ino, con.execute("PRAGMA journal_mode").fetchone()[0],
+    return (con.execute("PRAGMA journal_mode").fetchone()[0],
             con.execute("SELECT group_concat(type || name || coalesce(sql, '')) FROM sqlite_master").fetchone()[0])
-
-
-def _is_prepared(con, path):
-    fp = _fingerprint(con, path)
-    return fp is not None and _prepared.get(path) == fp
 
 
 def connect(path):
@@ -202,12 +194,13 @@ def connect(path):
     try:
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys=ON")
-        if not _is_prepared(con, path):
+        if _prepared.get(path) != _fingerprint(con):
             with _prepare_lock:
-                if not _is_prepared(con, path):  # 기다리는 동안 다른 스레드가 마쳤을 수 있다
+                if _prepared.get(path) != _fingerprint(con):  # 기다리는 동안 다른 스레드가 마쳤을 수 있다
                     _prepared.pop(path, None)
                     if _prepare(con):
-                        _prepared[path] = _fingerprint(con, path)
+                        _prepared[path] = _fingerprint(con)
+        _fill_todo_since(con)
     except BaseException:
         con.close()
         raise
@@ -243,6 +236,19 @@ def _backfill_claim_count(con):
     for _eid, _n in _claims.items():
         con.execute("UPDATE issues SET claim_count=? WHERE id=? AND created_at>=?", (_n, _eid, _first))
     con.execute("UPDATE issues SET claim_count=execution_attempt WHERE created_at<?", (_first,))
+
+
+def _fill_todo_since(con):
+    """todo_since 백필 — 진입 시각 미상 todo는 생성각으로(보수적 지연 판정, 사람 판단용).
+
+    채울 행이 없으면 읽기로 끝낸다. UPDATE는 채울 행이 없어도 쓰기 잠금을 기다린다(JZVB)."""
+    missing = "state='todo' AND todo_since IS NULL"
+    try:
+        if con.execute(f"SELECT 1 FROM issues WHERE {missing} LIMIT 1").fetchone():
+            con.execute(f"UPDATE issues SET todo_since=created_at WHERE {missing}")
+            con.commit()
+    except sqlite3.OperationalError:
+        pass  # 잠금 — 다음 연결이 다시 한다
 
 
 def _prepare(con):
@@ -318,16 +324,6 @@ def _prepare(con):
         except sqlite3.OperationalError:
             con.rollback()
             ok = False
-    # todo_since 백필 — 진입 시각 미상 기존 todo는 생성각으로(보수적 지연 판정, 사람 판단용)
-    # todo로 들어가는 경로는 모두 todo_since를 적으므로 준비할 때만 한다. 채울 행이 없으면 쓰기
-    # 잠금을 얻지 않는다(JZVB — 행이 없어도 UPDATE는 잠금을 기다린다).
-    _null = "state='todo' AND todo_since IS NULL"
-    try:
-        if con.execute(f"SELECT 1 FROM issues WHERE {_null} LIMIT 1").fetchone():
-            con.execute(f"UPDATE issues SET todo_since=created_at WHERE {_null}")
-            con.commit()
-    except sqlite3.OperationalError:
-        ok = False
     for col in ("release_hook INTEGER NOT NULL DEFAULT 0",
                 "notify_hook INTEGER NOT NULL DEFAULT 0",
                 # RQRT(M4MGV3CM): 수신 계약 — hook|watcher|relay, watcher는 간격(분) 필수

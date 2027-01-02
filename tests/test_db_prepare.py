@@ -109,12 +109,14 @@ def _delete(p, _):
             os.remove(p + s)
 
 
-def _replace_same_schema(p, old):
-    con = dbmod.connect(old)
-    con.execute("UPDATE issues SET todo_since=NULL")
-    con.commit()
-    con.close()
-    os.replace(old, p)
+def _latest_with_missing_todo_since(p, old, put):
+    """테이블 정의와 WAL까지 지금 DB와 같고 채울 값만 있는 백업."""
+    for _ in range(2):  # 준비를 마치고 WAL을 본 파일에 합친다
+        con = dbmod.connect(old)
+        con.execute("UPDATE issues SET todo_since=NULL")
+        con.commit()
+        con.close()
+    put(old, p)
 
 
 def _overwrite_latest_without_wal(p, old):
@@ -125,9 +127,11 @@ def _overwrite_latest_without_wal(p, old):
     shutil.copyfile(old, p)
 
 
-@pytest.mark.parametrize("swap", [_delete, _replace_same_schema, lambda p, old: shutil.copyfile(old, p),
+@pytest.mark.parametrize("swap", [_delete, lambda p, old: shutil.copyfile(old, p),
+                                  lambda p, old: _latest_with_missing_todo_since(p, old, os.replace),
+                                  lambda p, old: _latest_with_missing_todo_since(p, old, shutil.copyfile),
                                   _overwrite_latest_without_wal],
-                         ids=["지움", "정의가 같은 다른 파일로 바꿈", "옛 DB를 덮어씀", "WAL이 아닌 최신 DB를 덮어씀"])
+                         ids=["지움", "옛 DB를 덮어씀", "정의가 같은 DB로 바꿈", "정의가 같은 DB를 덮어씀", "WAL이 아닌 최신 DB를 덮어씀"])
 def test_DB_파일이_바뀌면_다시_준비한다(tmp_path, swap):
     p, old = str(tmp_path / "tt.db"), str(tmp_path / "old.db")
     _old_db(old)
