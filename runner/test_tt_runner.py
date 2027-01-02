@@ -129,6 +129,58 @@ class TestPureLogic(unittest.TestCase):
         self.assertEqual(all_argv[all_argv.index("-s") + 1], "danger-full-access")
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", all_argv)
 
+    def _with_log(self, fn):
+        """fn의 결과와 그동안 남은 로그 줄."""
+        from unittest.mock import patch
+        lines = []
+        with patch.object(R, "log", lines.append):
+            return fn(), lines
+
+    def test_codex_overrides를_새_실행_인자로_넘긴다(self):
+        """WMJY — 레지스트리에 적힌 네트워크 허용을 읽지 않아 리뷰어가 TT에 연결하지 못했다."""
+        net, odd = "sandbox_workspace_write.network_access=true", "a.b=\"x y\""
+        base = {"driver": "codex", "binary": "codex", "permission_mode": "auto", "reasoning": "low"}
+        plain = R.build_argv(base, {}, None)
+        for value, want, logs in [
+                ([net, odd], ["-c", net, "-c", odd], 0),
+                ([], [], 0), (None, [], 0),
+                (net, [], 1), ({"k": "v"}, [], 1), ("", [], 1),          # 목록이 아님
+                ([net, 3, "", "no-equals", "=v", "a=1\nb", "a=\x03"], ["-c", net], 6)]:  # 나쁜 항목만 뺀다
+            with self.subTest(value=value):
+                argv, lines = self._with_log(
+                    lambda: R.build_argv({**base, "codex_overrides": value}, {}, None))
+                at = argv.index("--approve-for-me") + 1
+                self.assertEqual(argv[at:at + len(want)], want)
+                self.assertEqual(argv[:at] + argv[at + len(want):], plain)
+                self.assertEqual(len(lines), logs, lines)
+                self.assertFalse([ln for ln in lines if "codex_overrides" not in ln])
+        other = {"driver": "plain", "binary": "x", "auto_args": ["-p"], "codex_overrides": [net]}
+        self.assertEqual(self._with_log(lambda: R.build_argv(other, {}, None)), (["x", "-p"], []))
+
+    def test_codex_overrides를_이어서_실행할_때도_셸에_안전하게_넘긴다(self):
+        """WMJY — 이어서 실행은 셸 한 줄이라, 실제 셸로 돌려 받은 인자를 본다."""
+        from unittest.mock import patch
+        R.ensure_dirs()
+        hit = os.path.join(TMP, "injected")
+        vals = ["sandbox_workspace_write.network_access=true",
+                "a=\"x y\" 'q' $(touch %s) `touch %s`; touch %s" % (hit, hit, hit)]
+        seen = os.path.join(TMP, "seen.json")
+        cmd = "%s -c 'import json,sys; json.dump(sys.argv[1:], open(\"%s\", \"w\"))' exec" % (sys.executable, seen)
+        for driver, key, want in [("codex", None, ["-c", vals[0], "-c", vals[1]]),
+                                  ("codex", "WMJY-1#1", ["-c", vals[0], "-c", vals[1]]),
+                                  ("plain", None, [])]:
+            with self.subTest(driver=driver, key=key):
+                sent = []
+                with patch.object(R.subprocess, "run", side_effect=lambda argv, **k: sent.append(argv)):
+                    R.continue_session({"driver": driver, "continue_cmd": cmd, "codex_overrides": vals},
+                                       "wmjy", "본문", key)
+                subprocess.run(["bash", "-c", sent[0][-1]], check=True)
+                with open(seen) as f:
+                    got = json.load(f)
+                self.assertEqual(got[:-1], ["exec"] + want)
+                self.assertTrue(got[-1].endswith("본문"))
+                self.assertFalse(os.path.exists(hit))
+
 
 class TestWatchUpgrade(unittest.TestCase):
     """M3BZS1G3-VNQH 4범위: BLOCKED 판정 / stall / workspace 불변식 / credential 격리."""

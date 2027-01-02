@@ -24,6 +24,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -434,6 +435,27 @@ CODEX_PERM_ARGS = {
 }
 
 
+def codex_override_args(prof):
+    """WMJY: 레지스트리 codex_overrides(["key=value", …]) → ["-c", "key=value", …].
+
+    못 쓰는 값은 빼고 로그에 남긴다(값은 적지 않는다). 실행은 계속한다."""
+    vals = prof.get("codex_overrides")
+    if prof.get("driver", "codex") != "codex" or vals is None:
+        return []
+    name = prof.get("profile_name")
+    if not isinstance(vals, list):
+        log("CODEX-OVERRIDE agent=%s codex_overrides 무시: 목록이 아님(%s)" % (name, type(vals).__name__))
+        return []
+    args = []
+    for i, v in enumerate(vals):
+        # 제어문자는 이어서 실행할 때 tmux pane에 키 입력으로 들어간다
+        if isinstance(v, str) and v.isprintable() and v.find("=") > 0:
+            args += ["-c", v]
+        else:
+            log("CODEX-OVERRIDE agent=%s codex_overrides[%d] 무시: 한 줄 key=value 문자열이 아님" % (name, i))
+    return args
+
+
 def build_argv(prof, opts, out_file):
     """message는 argv에 넣지 않는다(stdin 파일 또는 pane 파일 읽기). 반환: argv 리스트."""
     binary = os.path.expanduser(prof.get("binary", ""))
@@ -443,6 +465,7 @@ def build_argv(prof, opts, out_file):
         argv += ["exec", "-"]  # prompt는 stdin('-')으로 — 셸 interpolate 없음
         perm = prof.get("permission_mode", "read")
         argv += CODEX_PERM_ARGS.get(perm, CODEX_PERM_ARGS["read"])
+        argv += codex_override_args(prof)  # 모델·reasoning보다 앞: 발령의 #opts가 이긴다
         if opts.get("model") or prof.get("model"):
             argv += ["-m", str(opts.get("model") or prof["model"])]
         rs = opts.get("reasoning") or prof.get("reasoning")
@@ -1138,6 +1161,7 @@ def continue_session(prof, session, message, key=None):
     cmd = prof.get("continue_cmd")
     if not cmd:
         return False
+    cmd = " ".join([cmd] + [shlex.quote(a) for a in codex_override_args(prof)])
     msgfile = os.path.join(INBOX_DIR, sanitize(session) + ".msg")
     if key:
         message = ("[session-pickup] 이 세션은 이전 기록이 있다 — 먼저 읽고 신뢰하라. "

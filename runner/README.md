@@ -37,6 +37,7 @@ Non-tailnet binding or a missing secret file fails startup itself (rc=3, fail-cl
       "binary": "/Applications/ChatGPT.app/Contents/Resources/codex",
       "permission_mode": "read",            // read | auto | all (all only on tailscale-verified machines)
       "model": null, "reasoning": null,     // codex: -m / model_reasoning_effort
+      "codex_overrides": ["sandbox_workspace_write.network_access=true"],  // codex only, optional: each item becomes -c
       "workspace": "~/Work",
       "allowed_workspaces": ["~/Work"],     // workspace override allowlist
       "timeout_s": 1800, "keep_shell": true,
@@ -55,6 +56,11 @@ Registration rules (from real-world lessons):
   the ChatGPT.app bundle 0.155.0-alpha.16 works). Check the version when ChatGPT.app updates.
 - `--skip-git-repo-check` in continue_cmd is required — the workspace (~/Work) is not a git repo,
   so without it every continuation instruction fails immediately (measured).
+- `codex_overrides` is a list of one-line `key=value` strings passed to codex as `-c`, both for a new run and
+  after `continue_cmd` (WMJY). `--approve-for-me` blocks the network inside its sandbox, so a reviewer without
+  `sandbox_workspace_write.network_access=true` needs a permission for every `tt` or `gh` call. With it, every
+  command of that agent can use the network. An unusable item is skipped with a `CODEX-OVERRIDE` log line and
+  the run continues. A dispatch cannot set it, and `#opts` model/reasoning win over it in a new run.
 - The launchd plist PATH must include /opt/homebrew/bin — the default env lacks it and tmux/tailscale lookups fail.
 
 A dispatch override recognizes only a single leading `#opts {"model":...,"reasoning":...,"workspace":...,"continue_session":true}`
