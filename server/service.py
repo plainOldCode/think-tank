@@ -30,7 +30,7 @@ ISSUE_ID_RE = config.ISSUE_ID_RE
 # 리뷰 계약 (M42KC1XR-2DD1 R2): 리뷰 dispatch·claim-review는 구현 계약 대신 이것을 전달 —
 # 판정이 목적임을 명시해 에이전트가 구현을 시도하지 않게 한다.
 REVIEW_CONTRACT = {
-    "version": "review-v6",
+    "version": "review-v7",
     "role": "reviewer",
     "purpose": "구현이 아니라 판정이 목적 — TT 제출 보고와 산출물을 독립 검증한다. 코드를 고치지 않는다.",
     "instructions": "리뷰 방식: 변경 파일 통독 + 변경 심볼 grep으로 호출자 확인(공용 모듈은 필수). "
@@ -53,8 +53,9 @@ REVIEW_CONTRACT = {
                     "확인한 명령과 결과를 적으면 반려할 수 있다. "
                     "현재 보고와 완료 기준 및 산출물 위치를 확인하고 접근 불가·미검증을 승인하지 않는다. "
                     "비공개 저장소의 PR에 첨부된 화면 캡처는 로그인 없이는 404이므로 토큰으로 받아서 본다: "
-                    '`curl -fsSL -H "Authorization: Bearer $(gh auth token)" -o /tmp/capture.png '
-                    "https://github.com/user-attachments/assets/<id>`. "
+                    '`d=$(mktemp -d) && curl -fsSL -H "Authorization: Bearer $(gh auth token)" '
+                    '-o "$d/capture.png" https://github.com/user-attachments/assets/<id> '
+                    '&& echo "$d/capture.png"`. '
                     "delivery.mode=pr이면 보고의 전체 head_sha와 PR 최신 head가 일치해야 승인한다. "
                     "head가 달라졌으면 수정 보고 재제출을 요구한다. PR 선택 작업은 승인 후 병합 확인이 종결 조건이다. "
                     "PR 없는 local/Gitea 작업도 동일하다. 레거시 PR 전용 요청만 PR#<n>@<sha8>를 쓴다. "

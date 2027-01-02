@@ -171,7 +171,7 @@ def test_구현과_수정_발령은_카드에_고정된_구현_계약을_받는�
 
 
 def test_리뷰_계약은_호출자_너머까지_보고_지적마다_근거를_적게_한다(review_contract):
-    assert review_contract["version"] == "review-v6"
+    assert review_contract["version"] == "review-v7"
     text = review_contract["instructions"]
     for rule in ("호출자에서 멈추지 말고 API 응답, DB 열, 같은 계산을 하는 다른 언어의 코드, "
                  "여러 단계 뒤의 화면까지 본다. ",
@@ -186,8 +186,10 @@ def test_리뷰_계약은_호출자_너머까지_보고_지적마다_근거를_�
                  "저장소가 정한 시험 상한을 이유 없이 넘었을 때만 반려한다. ",
                  # V0MZ: 비공개 저장소의 첨부를 여는 명령을 그대로 준다
                  "비공개 저장소의 PR에 첨부된 화면 캡처는 로그인 없이는 404이므로 토큰으로 받아서 본다: "
-                 '`curl -fsSL -H "Authorization: Bearer $(gh auth token)" -o /tmp/capture.png '
-                 "https://github.com/user-attachments/assets/<id>`. "):
+                 # 고정 경로에 받으면 동시에 도는 리뷰가 서로의 그림을 덮어쓴다
+                 '`d=$(mktemp -d) && curl -fsSL -H "Authorization: Bearer $(gh auth token)" '
+                 '-o "$d/capture.png" https://github.com/user-attachments/assets/<id> '
+                 '&& echo "$d/capture.png"`. '):
         assert rule in text, rule
 
 
