@@ -436,9 +436,8 @@ CODEX_PERM_ARGS = {
 
 
 # codex는 첫 "=" 앞을 앞뒤 공백만 떼고 점에서 나눈다(따옴표는 보지 않는다). 첫 이름은 정해진 설정 이름이고
-# 뒤 이름과 값에는 어떤 글자든 올 수 있다. codex 0.180.0에 직접 넣어 맞춘 규칙이다(리뷰 24701·24727).
-CODEX_KEY_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[^.]*[^.\s][^.]*)*")
-CODEX_SPLIT_QUOTE_RE = re.compile(r"""\.(["'])[^"']*\.[^"']*\1(?:\.|$)""")  # a."b.c" — 점에서 잘려 멈춘다
+# 뒤 이름과 값에는 어떤 글자든 올 수 있다. codex 0.180.0에 직접 넣어 맞춘 규칙이다(리뷰 24701·24727·24738).
+CODEX_FIRST_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 # 탭을 뺀 제어문자(TOML이 금지, 줄바꿈 포함)와 인자로 넘길 수 없는 반쪽 서로게이트
 CODEX_BAD_CHAR_RE = re.compile("[\\x00-\\x08\\x0a-\\x1f\\x7f\\ud800-\\udfff]")
 
@@ -446,8 +445,15 @@ CODEX_BAD_CHAR_RE = re.compile("[\\x00-\\x08\\x0a-\\x1f\\x7f\\ud800-\\udfff]")
 def codex_override_ok(v):
     if not isinstance(v, str) or "=" not in v or CODEX_BAD_CHAR_RE.search(v):
         return False
-    key = v.split("=", 1)[0].strip()
-    return bool(CODEX_KEY_RE.fullmatch(key)) and not CODEX_SPLIT_QUOTE_RE.search(key)
+    first, *rest = v.split("=", 1)[0].strip().split(".")
+    return bool(CODEX_FIRST_NAME_RE.fullmatch(first)) and all(map(_codex_name_ok, rest))
+
+
+def _codex_name_ok(name):
+    """비지 않았고, 따옴표로 시작하거나 끝나면 그 이름 안에서 같은 따옴표로 닫힌다.
+    a."b.c"는 점에서 `"b`와 `c"`로 잘려 codex가 멈춘다."""
+    ends = {name[:1], name[-1:]} & {'"', "'"}
+    return bool(name.strip()) and (not ends or (len(name) > 1 and name[0] == name[-1]))
 
 
 def codex_override_args(prof):

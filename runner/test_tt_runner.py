@@ -141,10 +141,14 @@ class TestPureLogic(unittest.TestCase):
         net, odd = "sandbox_workspace_write.network_access=true", "a.b=\"x y\""
         keys = [" model =m", "projects.\"/t/y\".trust_level=t", "projects.'/t'.k-1=t", "a=-k=1", "a=",
                 # codex가 그대로 읽는 글자를 거르지 않는다(리뷰 24727)
-                "a.b=\"A\u3000B\"", "a.b=A\u00a0B\tC\u200bD", "a.이름 1=v", "a.it's=v"]
+                "a.b=\"A\u3000B\"", "a.b=A\u00a0B\tC\u200bD", "a.이름 1=v", "a.it's=v",
+                "projects.\"/t/O'Brien\".trust_level=t"]
         # codex 0.180.0이 시작하지 못하는 키(리뷰 24701): 옵션으로 읽히거나 이름이 비거나 이름이 아니다
         bad = ["-k=1", " -k=1", "--help=1", "-=1", ".a=1", "a.=1", "a..b=1", "a b=1", "\"a\"=1", "a. .=1",
-               "projects.\"/t.x\".trust_level=t", "모델=1"]
+               "projects.\"/t.x\".trust_level=t", "모델=1",
+               # 점에서 나눈 이름 안에서 따옴표가 닫히지 않는다(리뷰 24738)
+               "projects.\"/t/O'Brien.x\".trust_level=t", "projects.'/t/\"q.x'.trust_level=t",
+               "projects.\"/t\".x\".trust_level=t", "a.\".\"=1"]
         base = {"driver": "codex", "binary": "codex", "permission_mode": "auto", "reasoning": "low"}
         plain = R.build_argv(base, {}, None)
         for value, want, logs in [

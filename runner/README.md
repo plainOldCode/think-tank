@@ -60,8 +60,8 @@ Registration rules (from real-world lessons):
   after `continue_cmd` (WMJY). `--approve-for-me` blocks the network inside its sandbox, so a reviewer without
   `sandbox_workspace_write.network_access=true` needs a permission for every `tt` or `gh` call. With it, every
   command of that agent can use the network. An item that is not a one-line `key=value` string with a
-  dotted config key, has a control character other than a tab, or quotes a name that contains a dot (codex splits
-  it there), or a value that is not a list, `null` included, is skipped with a `CODEX-OVERRIDE` log line
+  dotted config key, has a control character other than a tab, or has a quote that is not closed within one name
+  (codex splits at every dot, also inside quotes), or a value that is not a list, `null` included, is skipped with a `CODEX-OVERRIDE` log line
   and the run continues. The runner does not know codex's settings: an unknown name or a value of the wrong type
   passes this check, and codex then fails the run with an error that names it.
   A continued run reads the values from a 0600 file, so they do not appear in the pane that a STALL comment
