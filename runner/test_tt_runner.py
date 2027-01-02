@@ -129,6 +129,94 @@ class TestPureLogic(unittest.TestCase):
         self.assertEqual(all_argv[all_argv.index("-s") + 1], "danger-full-access")
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", all_argv)
 
+    def _with_log(self, fn):
+        """fn의 결과와 그동안 남은 로그 줄."""
+        from unittest.mock import patch
+        lines = []
+        with patch.object(R, "log", lines.append):
+            return fn(), lines
+
+    def test_codex_overrides를_새_실행_인자로_넘긴다(self):
+        """WMJY — 레지스트리에 적힌 네트워크 허용을 읽지 않아 리뷰어가 TT에 연결하지 못했다."""
+        net, odd = "sandbox_workspace_write.network_access=true", "a.b=\"x y\""
+        keys = [" model =m", "projects.\"/t/y\".trust_level=t", "projects.'/t'.k-1=t", "a=-k=1", "a=",
+                # codex가 그대로 읽는 글자를 거르지 않는다(리뷰 24727)
+                "a.b=\"A\u3000B\"", "a.b=A\u00a0B\tC\u200bD", "a.이름 1=v", "a.it's=v",
+                "projects.\"/t/O'Brien\".trust_level=t"]
+        # codex 0.180.0이 시작하지 못하는 키(리뷰 24701): 옵션으로 읽히거나 이름이 비거나 이름이 아니다
+        bad = ["-k=1", " -k=1", "--help=1", "-=1", ".a=1", "a.=1", "a..b=1", "a b=1", "\"a\"=1", "a. .=1",
+               "projects.\"/t.x\".trust_level=t", "모델=1",
+               # 점에서 나눈 이름 안에서 따옴표가 닫히지 않는다(리뷰 24738)
+               "projects.\"/t/O'Brien.x\".trust_level=t", "projects.'/t/\"q.x'.trust_level=t",
+               "projects.\"/t\".x\".trust_level=t", "a.\".\"=1"]
+        base = {"driver": "codex", "binary": "codex", "permission_mode": "auto", "reasoning": "low"}
+        plain = R.build_argv(base, {}, None)
+        for value, want, logs in [
+                ([net, odd], ["-c", net, "-c", odd], 0),
+                ([], [], 0), (None, [], 1),                         # null은 누락이 아니라 잘못된 형식
+                (net, [], 1), ({"k": "v"}, [], 1), ("", [], 1),          # 목록이 아님
+                (keys, [x for k in keys for x in ("-c", k)], 0), ([*bad, net], ["-c", net], len(bad)),
+                ([net, 3, "", "no-equals", "=v", " =v", "a=1\nb", "a=\x03", "a=\x00", "a=\ud800"], ["-c", net], 9)]:  # 나쁜 항목만 뺀다
+            with self.subTest(value=value):
+                argv, lines = self._with_log(
+                    lambda: R.build_argv({**base, "codex_overrides": value}, {}, None))
+                at = argv.index("--approve-for-me") + 1
+                self.assertEqual(argv[at:at + len(want)], want)
+                self.assertEqual(argv[:at] + argv[at + len(want):], plain)
+                self.assertEqual(len(lines), logs, lines)
+                self.assertFalse([ln for ln in lines if "codex_overrides" not in ln])
+        self.assertEqual(self._with_log(lambda: R.build_argv(base, {}, None)), (plain, []))  # 키 없음
+        other = {"driver": "plain", "binary": "x", "auto_args": ["-p"], "codex_overrides": [net]}
+        self.assertEqual(self._with_log(lambda: R.build_argv(other, {}, None)), (["x", "-p"], []))
+
+    def test_codex_overrides를_이어서_실행할_때도_셸에_안전하게_넘긴다(self):
+        """WMJY — 이어서 실행은 셸 한 줄이라, 실제 셸로 돌려 받은 인자를 본다."""
+        from unittest.mock import patch
+        R.ensure_dirs()
+        hit = os.path.join(TMP, "injected")
+        vals = ["sandbox_workspace_write.network_access=true",
+                "a=\"x y\" 'q' $(touch %s) `touch %s`; touch %s" % (hit, hit, hit)]
+        seen = os.path.join(TMP, "seen.json")
+        cmd = "%s -c 'import json,sys; json.dump(sys.argv[1:], open(\"%s\", \"w\"))' exec" % (sys.executable, seen)
+        for driver, key, want in [("codex", None, ["-c", vals[0], "-c", vals[1]]),
+                                  ("codex", "WMJY-1#1", ["-c", vals[0], "-c", vals[1]]),
+                                  ("plain", None, [])]:
+            with self.subTest(driver=driver, key=key):
+                sent = []
+                with patch.object(R.subprocess, "run", side_effect=lambda argv, **k: sent.append(argv)):
+                    R.continue_session({"driver": driver, "continue_cmd": cmd, "codex_overrides": vals},
+                                       "wmjy", "본문", key)
+                line = sent[0][-1]                       # pane에 그대로 찍히는 글자
+                self.assertNotIn("network_access", line)
+                self.assertNotIn("touch", line)
+                subprocess.run(["bash", "-c", line], check=True)
+                with open(seen) as f:
+                    got = json.load(f)
+                self.assertEqual(got[:-1], ["exec"] + want)
+                self.assertTrue(got[-1].endswith("본문"))
+                self.assertFalse(os.path.exists(hit))
+        self.assertEqual(os.stat(os.path.join(R.INBOX_DIR, "wmjy.cmd")).st_mode & 0o777, 0o600)
+
+    def test_이어서_실행한_설정값은_정체_알림에_나가지_않는다(self):
+        """WMJY 리뷰 24687 — 정체 알림은 pane 화면을 카드에 옮긴다. 화면에는 입력한 줄이 남는다."""
+        from unittest.mock import patch
+        R.ensure_dirs()
+        key, ent = "WMJY-2#1", {"issue_id": "WMJY-2", "dispatch_id": 1, "agent": "p-read", "session": "wmjy2"}
+        sent, posted = [], []
+        with patch.object(R.subprocess, "run", side_effect=lambda argv, **k: sent.append(argv)):
+            R.continue_session({"continue_cmd": "codex exec", "codex_overrides": ["example.label=WMJY_DEMO_42"]},
+                               "wmjy2", "본문", key)
+        now = time.time()
+        R.write_heartbeat(key, {"pane_fp": "p", "pane_ts": now - R.STALL_SILENCE_S - 1})
+        with patch.object(R, "session_work_state", return_value="working"), \
+                patch.object(R, "session_tail", return_value=sent[0][-1]), \
+                patch.object(R, "progress_projection"), \
+                patch.object(R, "tt_comment", side_effect=lambda i, body: posted.append(body)):
+            self.assertTrue(R.stall_check(key, ent, now))
+        self.assertIn("STALL", posted[0])
+        self.assertIn(sent[0][-1], posted[0])             # 화면은 실제로 실린다
+        self.assertNotIn("WMJY_DEMO_42", posted[0])
+
 
 class TestWatchUpgrade(unittest.TestCase):
     """M3BZS1G3-VNQH 4범위: BLOCKED 판정 / stall / workspace 불변식 / credential 격리."""

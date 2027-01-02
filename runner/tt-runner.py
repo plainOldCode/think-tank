@@ -24,6 +24,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -434,6 +435,47 @@ CODEX_PERM_ARGS = {
 }
 
 
+# codex는 첫 "=" 앞을 앞뒤 공백만 떼고 점에서 나눈다(따옴표는 보지 않는다). 첫 이름은 정해진 설정 이름이고
+# 뒤 이름과 값에는 어떤 글자든 올 수 있다. codex 0.180.0에 직접 넣어 맞춘 규칙이다(리뷰 24701·24727·24738).
+CODEX_FIRST_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+# 탭을 뺀 제어문자(TOML이 금지, 줄바꿈 포함)와 인자로 넘길 수 없는 반쪽 서로게이트
+CODEX_BAD_CHAR_RE = re.compile("[\\x00-\\x08\\x0a-\\x1f\\x7f\\ud800-\\udfff]")
+
+
+def codex_override_ok(v):
+    if not isinstance(v, str) or "=" not in v or CODEX_BAD_CHAR_RE.search(v):
+        return False
+    first, *rest = v.split("=", 1)[0].strip().split(".")
+    return bool(CODEX_FIRST_NAME_RE.fullmatch(first)) and all(map(_codex_name_ok, rest))
+
+
+def _codex_name_ok(name):
+    """비지 않았고, 따옴표로 시작하거나 끝나면 그 이름 안에서 같은 따옴표로 닫힌다.
+    a."b.c"는 점에서 `"b`와 `c"`로 잘려 codex가 멈춘다."""
+    ends = {name[:1], name[-1:]} & {'"', "'"}
+    return bool(name.strip()) and (not ends or (len(name) > 1 and name[0] == name[-1]))
+
+
+def codex_override_args(prof):
+    """WMJY: 레지스트리 codex_overrides(["key=value", …]) → ["-c", "key=value", …].
+
+    못 쓰는 값은 빼고 로그에 남긴다(값은 적지 않는다). 실행은 계속한다."""
+    if prof.get("driver", "codex") != "codex" or "codex_overrides" not in prof:
+        return []
+    vals = prof["codex_overrides"]                   # 명시적 null도 잘못된 형식이다
+    name = prof.get("profile_name")
+    if not isinstance(vals, list):
+        log("CODEX-OVERRIDE agent=%s codex_overrides 무시: 목록이 아님(%s)" % (name, type(vals).__name__))
+        return []
+    args = []
+    for i, v in enumerate(vals):
+        if codex_override_ok(v):
+            args += ["-c", v]
+        else:
+            log("CODEX-OVERRIDE agent=%s codex_overrides[%d] 무시: 한 줄 key=value 문자열이 아님" % (name, i))
+    return args
+
+
 def build_argv(prof, opts, out_file):
     """message는 argv에 넣지 않는다(stdin 파일 또는 pane 파일 읽기). 반환: argv 리스트."""
     binary = os.path.expanduser(prof.get("binary", ""))
@@ -443,6 +485,7 @@ def build_argv(prof, opts, out_file):
         argv += ["exec", "-"]  # prompt는 stdin('-')으로 — 셸 interpolate 없음
         perm = prof.get("permission_mode", "read")
         argv += CODEX_PERM_ARGS.get(perm, CODEX_PERM_ARGS["read"])
+        argv += codex_override_args(prof)  # 모델·reasoning보다 앞: 발령의 #opts가 이긴다
         if opts.get("model") or prof.get("model"):
             argv += ["-m", str(opts.get("model") or prof["model"])]
         rs = opts.get("reasoning") or prof.get("reasoning")
@@ -1146,13 +1189,21 @@ def continue_session(prof, session, message, key=None):
     with open(msgfile, "w") as f:
         f.write(task_prompt({**(get_run(key) or {}), "message": message}) if key else message)
     os.chmod(msgfile, 0o600)
+    call = '%s "$(cat \'%s\')"' % (cmd, msgfile)
+    extra = codex_override_args(prof)
+    if extra:
+        # 입력한 줄은 pane에 남고 STALL 알림이 그 화면을 카드에 옮긴다 — 설정값은 파일로만 넘긴다
+        cmdfile = os.path.join(INBOX_DIR, sanitize(session) + ".cmd")
+        with open(cmdfile, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+            f.write('%s %s "$(cat \'%s\')"' % (cmd, " ".join(map(shlex.quote, extra)), msgfile))
+        call = 'eval "$(cat \'%s\')"' % cmdfile
     if key:
         base = os.path.join(RUNTIME_DIR, key.replace("#", "_"))
-        line = ('%s "$(cat \'%s\')" > \'%s.log\' 2>&1; __rc=$?; '
+        line = ('%s > \'%s.log\' 2>&1; __rc=$?; '
                 'printf \'%%s\' "$__rc" > \'%s.exit\'; : > \'%s.done\' '
-                % (cmd, msgfile, base, base, base))
+                % (call, base, base, base))
     else:
-        line = '%s "$(cat \'%s\')" ' % (cmd, msgfile)
+        line = call + " "
     subprocess.run(tmux_cmd("send-keys", "-t", session, "-l", line), check=True)
     subprocess.run(tmux_cmd("send-keys", "-t", session, "Enter"), check=True)
     return True

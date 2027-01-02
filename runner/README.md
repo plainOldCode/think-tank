@@ -37,6 +37,7 @@ Non-tailnet binding or a missing secret file fails startup itself (rc=3, fail-cl
       "binary": "/Applications/ChatGPT.app/Contents/Resources/codex",
       "permission_mode": "read",            // read | auto | all (all only on tailscale-verified machines)
       "model": null, "reasoning": null,     // codex: -m / model_reasoning_effort
+      "codex_overrides": ["sandbox_workspace_write.network_access=true"],  // codex only, optional: each item becomes -c
       "workspace": "~/Work",
       "allowed_workspaces": ["~/Work"],     // workspace override allowlist
       "timeout_s": 1800, "keep_shell": true,
@@ -55,6 +56,17 @@ Registration rules (from real-world lessons):
   the ChatGPT.app bundle 0.155.0-alpha.16 works). Check the version when ChatGPT.app updates.
 - `--skip-git-repo-check` in continue_cmd is required — the workspace (~/Work) is not a git repo,
   so without it every continuation instruction fails immediately (measured).
+- `codex_overrides` is a list of one-line `key=value` strings passed to codex as `-c`, both for a new run and
+  after `continue_cmd` (WMJY). `--approve-for-me` blocks the network inside its sandbox, so a reviewer without
+  `sandbox_workspace_write.network_access=true` needs a permission for every `tt` or `gh` call. With it, every
+  command of that agent can use the network. An item that is not a one-line `key=value` string with a
+  dotted config key, has a control character other than a tab, or has a quote that is not closed within one name
+  (codex splits at every dot, also inside quotes), or a value that is not a list, `null` included, is skipped with a `CODEX-OVERRIDE` log line
+  and the run continues. The runner does not know codex's settings: an unknown name or a value of the wrong type
+  passes this check, and codex then fails the run with an error that names it.
+  A continued run reads the values from a 0600 file, so they do not appear in the pane that a STALL comment
+  copies to the card. Still, do not put secrets here: codex prints a value of the wrong type in its error, and
+  a failed run posts the end of its log. A dispatch cannot set it, and `#opts` model/reasoning win over it in a new run.
 - The launchd plist PATH must include /opt/homebrew/bin — the default env lacks it and tmux/tailscale lookups fail.
 
 A dispatch override recognizes only a single leading `#opts {"model":...,"reasoning":...,"workspace":...,"continue_session":true}`
