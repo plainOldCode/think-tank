@@ -6,6 +6,7 @@
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+import db as dbmod
 from test_cli_display import cli, new  # noqa: F401
 
 
@@ -65,13 +66,19 @@ def test_list_지연_노란불_지연카드만(cli):
     assert "🟡지연" not in lines[fresh]
 
 
-def test_기존_todo_행은_created_at_백필(cli):
+def test_기존_todo_행은_created_at_백필(cli, tmp_path):
+    """todo로 들어가는 경로는 모두 todo_since를 적으므로 백필은 DB를 처음 열 때만 한다(JZVB)."""
     run, url, api, db = cli
     iid = new(run)
-    con = sqlite3.connect(db)
-    con.execute("UPDATE issues SET todo_since=NULL WHERE id=?", (iid,))
-    con.commit()
+    old = str(tmp_path / "old.db")
+    src, dst = sqlite3.connect(db), sqlite3.connect(old)
+    src.backup(dst)
+    src.close()
+    dst.execute("UPDATE issues SET todo_since=NULL WHERE id=?", (iid,))
+    dst.commit()
+    dst.close()
+    con = dbmod.connect(old)
+    d = dbmod.to_dict(con.execute("SELECT * FROM issues WHERE id=?", (iid,)).fetchone())
     con.close()
-    d = api(f"/issues/{iid}")
-    assert d["todo_since"]  # 다음 connect에서 백필
+    assert d["todo_since"] == d["created_at"]
     assert d["delayed"] is False  # 새 카드라 24h 미만
