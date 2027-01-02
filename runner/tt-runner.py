@@ -435,10 +435,19 @@ CODEX_PERM_ARGS = {
 }
 
 
-# codex가 받는 키 모양만 통과시킨다: 이름을 점으로 잇고, 둘째부터는 따옴표로 감싼 이름도 된다
-# (그 안의 점은 안 된다 — codex는 따옴표를 보지 않고 점에서 나눈다).
-# 다른 모양은 codex가 옵션으로 읽거나("-k=1") 시작하지 못한다(" =1", "a..b=1")
-CODEX_KEY_RE = re.compile(r"""[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.(?:[A-Za-z0-9_-]+|"[^".]+"|'[^'.]+'))*""")
+# codex는 첫 "=" 앞을 앞뒤 공백만 떼고 점에서 나눈다(따옴표는 보지 않는다). 첫 이름은 정해진 설정 이름이고
+# 뒤 이름과 값에는 어떤 글자든 올 수 있다. codex 0.180.0에 직접 넣어 맞춘 규칙이다(리뷰 24701·24727).
+CODEX_KEY_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[^.]*[^.\s][^.]*)*")
+CODEX_SPLIT_QUOTE_RE = re.compile(r"""\.(["'])[^"']*\.[^"']*\1(?:\.|$)""")  # a."b.c" — 점에서 잘려 멈춘다
+# 탭을 뺀 제어문자(TOML이 금지, 줄바꿈 포함)와 인자로 넘길 수 없는 반쪽 서로게이트
+CODEX_BAD_CHAR_RE = re.compile("[\\x00-\\x08\\x0a-\\x1f\\x7f\\ud800-\\udfff]")
+
+
+def codex_override_ok(v):
+    if not isinstance(v, str) or "=" not in v or CODEX_BAD_CHAR_RE.search(v):
+        return False
+    key = v.split("=", 1)[0].strip()
+    return bool(CODEX_KEY_RE.fullmatch(key)) and not CODEX_SPLIT_QUOTE_RE.search(key)
 
 
 def codex_override_args(prof):
@@ -454,8 +463,7 @@ def codex_override_args(prof):
         return []
     args = []
     for i, v in enumerate(vals):
-        if isinstance(v, str) and v.isprintable() and "=" in v \
-                and CODEX_KEY_RE.fullmatch(v.split("=", 1)[0].strip()):
+        if codex_override_ok(v):
             args += ["-c", v]
         else:
             log("CODEX-OVERRIDE agent=%s codex_overrides[%d] 무시: 한 줄 key=value 문자열이 아님" % (name, i))
@@ -1180,7 +1188,7 @@ def continue_session(prof, session, message, key=None):
     if extra:
         # 입력한 줄은 pane에 남고 STALL 알림이 그 화면을 카드에 옮긴다 — 설정값은 파일로만 넘긴다
         cmdfile = os.path.join(INBOX_DIR, sanitize(session) + ".cmd")
-        with open(cmdfile, "w", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        with open(cmdfile, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
             f.write('%s %s "$(cat \'%s\')"' % (cmd, " ".join(map(shlex.quote, extra)), msgfile))
         call = 'eval "$(cat \'%s\')"' % cmdfile
     if key:
