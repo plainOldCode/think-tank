@@ -439,17 +439,17 @@ def codex_override_args(prof):
     """WMJY: 레지스트리 codex_overrides(["key=value", …]) → ["-c", "key=value", …].
 
     못 쓰는 값은 빼고 로그에 남긴다(값은 적지 않는다). 실행은 계속한다."""
-    vals = prof.get("codex_overrides")
-    if prof.get("driver", "codex") != "codex" or vals is None:
+    if prof.get("driver", "codex") != "codex" or "codex_overrides" not in prof:
         return []
+    vals = prof["codex_overrides"]                   # 명시적 null도 잘못된 형식이다
     name = prof.get("profile_name")
     if not isinstance(vals, list):
         log("CODEX-OVERRIDE agent=%s codex_overrides 무시: 목록이 아님(%s)" % (name, type(vals).__name__))
         return []
     args = []
     for i, v in enumerate(vals):
-        # 제어문자는 이어서 실행할 때 tmux pane에 키 입력으로 들어간다
-        if isinstance(v, str) and v.isprintable() and v.find("=") > 0:
+        # 키가 비면 codex가 시작하지 못한다("Empty key in override")
+        if isinstance(v, str) and v.isprintable() and "=" in v and v.split("=", 1)[0].strip():
             args += ["-c", v]
         else:
             log("CODEX-OVERRIDE agent=%s codex_overrides[%d] 무시: 한 줄 key=value 문자열이 아님" % (name, i))
@@ -1161,7 +1161,6 @@ def continue_session(prof, session, message, key=None):
     cmd = prof.get("continue_cmd")
     if not cmd:
         return False
-    cmd = " ".join([cmd] + [shlex.quote(a) for a in codex_override_args(prof)])
     msgfile = os.path.join(INBOX_DIR, sanitize(session) + ".msg")
     if key:
         message = ("[session-pickup] 이 세션은 이전 기록이 있다 — 먼저 읽고 신뢰하라. "
@@ -1170,13 +1169,21 @@ def continue_session(prof, session, message, key=None):
     with open(msgfile, "w") as f:
         f.write(task_prompt({**(get_run(key) or {}), "message": message}) if key else message)
     os.chmod(msgfile, 0o600)
+    call = '%s "$(cat \'%s\')"' % (cmd, msgfile)
+    extra = codex_override_args(prof)
+    if extra:
+        # 입력한 줄은 pane에 남고 STALL 알림이 그 화면을 카드에 옮긴다 — 설정값은 파일로만 넘긴다
+        cmdfile = os.path.join(INBOX_DIR, sanitize(session) + ".cmd")
+        with open(cmdfile, "w", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+            f.write('%s %s "$(cat \'%s\')"' % (cmd, " ".join(map(shlex.quote, extra)), msgfile))
+        call = 'eval "$(cat \'%s\')"' % cmdfile
     if key:
         base = os.path.join(RUNTIME_DIR, key.replace("#", "_"))
-        line = ('%s "$(cat \'%s\')" > \'%s.log\' 2>&1; __rc=$?; '
+        line = ('%s > \'%s.log\' 2>&1; __rc=$?; '
                 'printf \'%%s\' "$__rc" > \'%s.exit\'; : > \'%s.done\' '
-                % (cmd, msgfile, base, base, base))
+                % (call, base, base, base))
     else:
-        line = '%s "$(cat \'%s\')" ' % (cmd, msgfile)
+        line = call + " "
     subprocess.run(tmux_cmd("send-keys", "-t", session, "-l", line), check=True)
     subprocess.run(tmux_cmd("send-keys", "-t", session, "Enter"), check=True)
     return True

@@ -143,9 +143,9 @@ class TestPureLogic(unittest.TestCase):
         plain = R.build_argv(base, {}, None)
         for value, want, logs in [
                 ([net, odd], ["-c", net, "-c", odd], 0),
-                ([], [], 0), (None, [], 0),
+                ([], [], 0), (None, [], 1),                         # null은 누락이 아니라 잘못된 형식
                 (net, [], 1), ({"k": "v"}, [], 1), ("", [], 1),          # 목록이 아님
-                ([net, 3, "", "no-equals", "=v", "a=1\nb", "a=\x03"], ["-c", net], 6)]:  # 나쁜 항목만 뺀다
+                ([net, 3, "", "no-equals", "=v", " =v", "a=1\nb", "a=\x03"], ["-c", net], 7)]:  # 나쁜 항목만 뺀다
             with self.subTest(value=value):
                 argv, lines = self._with_log(
                     lambda: R.build_argv({**base, "codex_overrides": value}, {}, None))
@@ -154,6 +154,7 @@ class TestPureLogic(unittest.TestCase):
                 self.assertEqual(argv[:at] + argv[at + len(want):], plain)
                 self.assertEqual(len(lines), logs, lines)
                 self.assertFalse([ln for ln in lines if "codex_overrides" not in ln])
+        self.assertEqual(self._with_log(lambda: R.build_argv(base, {}, None)), (plain, []))  # 키 없음
         other = {"driver": "plain", "binary": "x", "auto_args": ["-p"], "codex_overrides": [net]}
         self.assertEqual(self._with_log(lambda: R.build_argv(other, {}, None)), (["x", "-p"], []))
 
@@ -174,12 +175,36 @@ class TestPureLogic(unittest.TestCase):
                 with patch.object(R.subprocess, "run", side_effect=lambda argv, **k: sent.append(argv)):
                     R.continue_session({"driver": driver, "continue_cmd": cmd, "codex_overrides": vals},
                                        "wmjy", "본문", key)
-                subprocess.run(["bash", "-c", sent[0][-1]], check=True)
+                line = sent[0][-1]                       # pane에 그대로 찍히는 글자
+                self.assertNotIn("network_access", line)
+                self.assertNotIn("touch", line)
+                subprocess.run(["bash", "-c", line], check=True)
                 with open(seen) as f:
                     got = json.load(f)
                 self.assertEqual(got[:-1], ["exec"] + want)
                 self.assertTrue(got[-1].endswith("본문"))
                 self.assertFalse(os.path.exists(hit))
+        self.assertEqual(os.stat(os.path.join(R.INBOX_DIR, "wmjy.cmd")).st_mode & 0o777, 0o600)
+
+    def test_이어서_실행한_설정값은_정체_알림에_나가지_않는다(self):
+        """WMJY 리뷰 24687 — 정체 알림은 pane 화면을 카드에 옮긴다. 화면에는 입력한 줄이 남는다."""
+        from unittest.mock import patch
+        R.ensure_dirs()
+        key, ent = "WMJY-2#1", {"issue_id": "WMJY-2", "dispatch_id": 1, "agent": "p-read", "session": "wmjy2"}
+        sent, posted = [], []
+        with patch.object(R.subprocess, "run", side_effect=lambda argv, **k: sent.append(argv)):
+            R.continue_session({"continue_cmd": "codex exec", "codex_overrides": ["example.label=WMJY_DEMO_42"]},
+                               "wmjy2", "본문", key)
+        now = time.time()
+        R.write_heartbeat(key, {"pane_fp": "p", "pane_ts": now - R.STALL_SILENCE_S - 1})
+        with patch.object(R, "session_work_state", return_value="working"), \
+                patch.object(R, "session_tail", return_value=sent[0][-1]), \
+                patch.object(R, "progress_projection"), \
+                patch.object(R, "tt_comment", side_effect=lambda i, body: posted.append(body)):
+            self.assertTrue(R.stall_check(key, ent, now))
+        self.assertIn("STALL", posted[0])
+        self.assertIn(sent[0][-1], posted[0])             # 화면은 실제로 실린다
+        self.assertNotIn("WMJY_DEMO_42", posted[0])
 
 
 class TestWatchUpgrade(unittest.TestCase):

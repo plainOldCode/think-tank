@@ -59,8 +59,11 @@ Registration rules (from real-world lessons):
 - `codex_overrides` is a list of one-line `key=value` strings passed to codex as `-c`, both for a new run and
   after `continue_cmd` (WMJY). `--approve-for-me` blocks the network inside its sandbox, so a reviewer without
   `sandbox_workspace_write.network_access=true` needs a permission for every `tt` or `gh` call. With it, every
-  command of that agent can use the network. An unusable item is skipped with a `CODEX-OVERRIDE` log line and
-  the run continues. A dispatch cannot set it, and `#opts` model/reasoning win over it in a new run.
+  command of that agent can use the network. An unusable item (not a string, no key, more than one line) or a
+  value that is not a list, `null` included, is skipped with a `CODEX-OVERRIDE` log line and the run continues.
+  A continued run reads the values from a 0600 file, so they do not appear in the pane that a STALL comment
+  copies to the card. Still, do not put secrets here: codex prints a value of the wrong type in its error, and
+  a failed run posts the end of its log. A dispatch cannot set it, and `#opts` model/reasoning win over it in a new run.
 - The launchd plist PATH must include /opt/homebrew/bin — the default env lacks it and tmux/tailscale lookups fail.
 
 A dispatch override recognizes only a single leading `#opts {"model":...,"reasoning":...,"workspace":...,"continue_session":true}`
