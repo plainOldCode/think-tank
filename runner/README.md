@@ -59,8 +59,10 @@ Registration rules (from real-world lessons):
 - `codex_overrides` is a list of one-line `key=value` strings passed to codex as `-c`, both for a new run and
   after `continue_cmd` (WMJY). `--approve-for-me` blocks the network inside its sandbox, so a reviewer without
   `sandbox_workspace_write.network_access=true` needs a permission for every `tt` or `gh` call. With it, every
-  command of that agent can use the network. An unusable item (not a string, no key, more than one line) or a
-  value that is not a list, `null` included, is skipped with a `CODEX-OVERRIDE` log line and the run continues.
+  command of that agent can use the network. An item that is not a one-line `key=value` string with a
+  dotted config key, or a value that is not a list, `null` included, is skipped with a `CODEX-OVERRIDE` log line
+  and the run continues. The runner does not know codex's settings: an unknown name or a value of the wrong type
+  passes this check, and codex then fails the run with an error that names it.
   A continued run reads the values from a 0600 file, so they do not appear in the pane that a STALL comment
   copies to the card. Still, do not put secrets here: codex prints a value of the wrong type in its error, and
   a failed run posts the end of its log. A dispatch cannot set it, and `#opts` model/reasoning win over it in a new run.

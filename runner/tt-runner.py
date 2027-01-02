@@ -435,6 +435,11 @@ CODEX_PERM_ARGS = {
 }
 
 
+# codex가 받는 키 모양만 통과시킨다: 이름을 점으로 잇고, 둘째부터는 따옴표로 감싼 이름도 된다.
+# 다른 모양은 codex가 옵션으로 읽거나("-k=1") 시작하지 못한다(" =1", "a..b=1")
+CODEX_KEY_RE = re.compile(r"""[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+'))*""")
+
+
 def codex_override_args(prof):
     """WMJY: 레지스트리 codex_overrides(["key=value", …]) → ["-c", "key=value", …].
 
@@ -448,8 +453,8 @@ def codex_override_args(prof):
         return []
     args = []
     for i, v in enumerate(vals):
-        # 키가 비면 codex가 시작하지 못한다("Empty key in override")
-        if isinstance(v, str) and v.isprintable() and "=" in v and v.split("=", 1)[0].strip():
+        if isinstance(v, str) and v.isprintable() and "=" in v \
+                and CODEX_KEY_RE.fullmatch(v.split("=", 1)[0].strip()):
             args += ["-c", v]
         else:
             log("CODEX-OVERRIDE agent=%s codex_overrides[%d] 무시: 한 줄 key=value 문자열이 아님" % (name, i))
