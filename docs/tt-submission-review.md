@@ -118,7 +118,7 @@ A review that ended because the model had no capacity (`reason=model-capacity` o
 the runner's failure line) is retried after 3 minutes instead, at most twice per
 submission; see `reviewer_session_failed` in `docs/gate-failure-rules.md`.
 
-The reviewer receives `review-v6`; implementation work receives its pinned
+The reviewer receives `review-v7`; implementation work receives its pinned
 work contract. Review fixes stay in review and submit again. Reviewer absence
 does not silently approve the card. The implementer or an operator can arrange
 a separate reviewer through the existing claim-review interface.
@@ -153,6 +153,6 @@ does not grant force/admin or deployment authority.
 
 The three methodology blocks and their bundled copy are updated together.
 New claims receive a new contract hash; in-flight claims retain their pinned
-version/report schema. Runtime delivery of review-v6 is tested separately from
+version/report schema. Runtime delivery of review-v7 is tested separately from
 the wording parity check; live agent behavior still requires deployment and
 an independent operational review.
