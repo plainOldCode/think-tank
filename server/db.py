@@ -4,6 +4,7 @@ import os
 from datetime import datetime
 import secrets
 import json
+import threading
 
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford base32
 
@@ -173,23 +174,94 @@ def new_id():
     return "".join(chars) + "-" + "".join(ALPHABET[secrets.randbelow(32)] for _ in range(4))
 
 
+# JZVB: 테이블 준비는 쓰기 잠금을 기다릴 수 있으므로 DB마다 한 번만 한다. 준비를 마친 때의 저널 방식과
+# 테이블 정의를 기억하고, 다르면(파일을 지움·바꿈·덮어씀) 다시 준비한다. 행의 값은 여기서 알 수 없으므로
+# 백필이 필요한지는 연결마다 읽어서 본다(_fill_todo_since).
+_prepared = {}
+_prepare_lock = threading.Lock()
+
+
+def _fingerprint(con):
+    """준비된 DB인지 가릴 값. 읽기만 하므로 다른 연결이 쓰는 중에도 기다리지 않는다."""
+    return (con.execute("PRAGMA journal_mode").fetchone()[0],
+            con.execute("SELECT group_concat(type || name || coalesce(sql, '')) FROM sqlite_master").fetchone()[0])
+
+
 def connect(path):
+    path = os.fspath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True) if os.path.dirname(path) else None
     con = sqlite3.connect(path)
-    con.row_factory = sqlite3.Row
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys=ON")
+        if _prepared.get(path) != _fingerprint(con):
+            with _prepare_lock:
+                if _prepared.get(path) != _fingerprint(con):  # 기다리는 동안 다른 스레드가 마쳤을 수 있다
+                    _prepared.pop(path, None)
+                    if _prepare(con):
+                        _prepared[path] = _fingerprint(con)
+        _fill_todo_since(con)
+    except BaseException:
+        con.close()
+        raise
+    return con
+
+
+def _add_column(con, table, col):
+    """없는 열을 더한다. 잠금 등으로 더하지 못했으면 False — 다음 연결이 다시 시도한다."""
+    try:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+    except sqlite3.OperationalError as e:
+        return "duplicate column name" in str(e)
+    return True
+
+
+def _backfill_claim_count(con):
+    _row = con.execute("SELECT MIN(ts) FROM events").fetchone()
+    _first = _row[0] if _row else None
+    if not _first:
+        con.execute("UPDATE issues SET claim_count=execution_attempt")
+        return
+    _claims = {}
+    for _eid, _payload in con.execute(
+            "SELECT entity_id, payload FROM events WHERE kind='issue.updated' AND entity='issue'").fetchall():
+        try:
+            _p = json.loads(_payload)
+        except (ValueError, TypeError):
+            continue
+        _f = _p.get("fields") or []
+        if _p.get("via") == "pull" or (_p.get("state") == "in_progress"
+                                       and "lease_by" in _f and "started_at" in _f):
+            _claims[_eid] = _claims.get(_eid, 0) + 1
+    for _eid, _n in _claims.items():
+        con.execute("UPDATE issues SET claim_count=? WHERE id=? AND created_at>=?", (_n, _eid, _first))
+    con.execute("UPDATE issues SET claim_count=execution_attempt WHERE created_at<?", (_first,))
+
+
+def _fill_todo_since(con):
+    """todo_since 백필 — 진입 시각 미상 todo는 생성각으로(보수적 지연 판정, 사람 판단용).
+
+    채울 행이 없으면 읽기로 끝낸다. UPDATE는 채울 행이 없어도 쓰기 잠금을 기다린다(JZVB)."""
+    missing = "state='todo' AND todo_since IS NULL"
+    try:
+        if con.execute(f"SELECT 1 FROM issues WHERE {missing} LIMIT 1").fetchone():
+            con.execute(f"UPDATE issues SET todo_since=created_at WHERE {missing}")
+            con.commit()
+    except sqlite3.OperationalError:
+        con.rollback()  # 잠금 — UPDATE가 실패해도 트랜잭션은 열려 있다. 다음 연결이 다시 한다
+
+
+def _prepare(con):
+    """테이블·열·색인·백필을 최신으로 맞춘다. 모두 마쳤으면 True."""
+    ok = True
     con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA foreign_keys=ON")
     con.executescript(SCHEMA)
     from stalls import SCHEMA as STALL_SCHEMA  # DKSH 정체 기록 — 지연 import(순환 회피)
     con.executescript(STALL_SCHEMA)
-    try:  # N5NX 리뷰 16739: 수신 실패 시각(재전송 간격 판정)
-        con.execute("ALTER TABLE stalls ADD COLUMN notify_tried_at TEXT")
-    except sqlite3.OperationalError:
-        pass
-    try:  # N5NX 리뷰 16764: notify 선점 시각 — 전송 직전 종료로 버려진 선점 판별
-        con.execute("ALTER TABLE events ADD COLUMN claimed_at TEXT")
-    except sqlite3.OperationalError:
-        pass
+    # N5NX 리뷰 16739: 수신 실패 시각(재전송 간격 판정)
+    ok &= _add_column(con, "stalls", "notify_tried_at TEXT")
+    # N5NX 리뷰 16764: notify 선점 시각 — 전송 직전 종료로 버려진 선점 판별
+    ok &= _add_column(con, "events", "claimed_at TEXT")
     from approval import SCHEMA as APPROVAL_SCHEMA  # P34D 사람 승인 시도 기록
     con.executescript(APPROVAL_SCHEMA)
     from decisions import DDL as DECISION_SCHEMA  # DSZA 작업 중 선택
@@ -235,51 +307,23 @@ def connect(path):
                 "approval_path TEXT NOT NULL DEFAULT ''",
                 # TT 개선#3d: 자기발의 원 발의자 — assignee는 가변이라 WIP 산정에 못 씀
                 "nominee TEXT NOT NULL DEFAULT ''"):
-        try:
-            con.execute(f"ALTER TABLE issues ADD COLUMN {col}")
-        except sqlite3.OperationalError:
-            pass
+        ok &= _add_column(con, "issues", col)
     # M5BNMHB7-RBQE: 예산 축을 claim 횟수로 — execution_attempt는 회차 ID로 남긴다.
     # 신설 1회만 백필(재기동마다 덮지 않음): events 시대 카드는 claim 이벤트 수
     # (pull은 via=pull 이벤트, claim은 issue.updated fields에 lease_by·started_at 동시 포함),
     # events 이전 생성 카드는 execution_attempt(보수적 — 현행 동작 보존).
     _cols = {r[1] for r in con.execute("PRAGMA table_info(issues)").fetchall()}
-    _added = False
     if "claim_count" not in _cols:
-        try:
-            con.execute("ALTER TABLE issues ADD COLUMN claim_count INTEGER NOT NULL DEFAULT 0")
-            _added = True
+        try:  # 열과 백필을 한 번에 — 백필이 실패하면 열도 없던 일이 되어 다음 연결이 다시 한다(JZVB)
+            con.execute("BEGIN IMMEDIATE")
+            # 잠금을 얻는 사이 다른 프로세스가 더했을 수 있다(CI test_api 실측 2026-10-21)
+            if "claim_count" not in {r[1] for r in con.execute("PRAGMA table_info(issues)")}:
+                con.execute("ALTER TABLE issues ADD COLUMN claim_count INTEGER NOT NULL DEFAULT 0")
+                _backfill_claim_count(con)
+            con.commit()
         except sqlite3.OperationalError:
-            # 동시 connect() 레이스(WAL 스냅샷에 미반영된 타 커넥션 커밋) — CI test_api
-            # 실측(2026-10-21). 이미 있으면 백필은 그 커넥션이 했다는 뜻: 건너뛴다.
-            pass
-    if _added:
-        _row = con.execute("SELECT MIN(ts) FROM events").fetchone()
-        _first = _row[0] if _row else None
-        if _first:
-            _claims = {}
-            for _eid, _payload in con.execute(
-                    "SELECT entity_id, payload FROM events WHERE kind='issue.updated' AND entity='issue'").fetchall():
-                try:
-                    _p = json.loads(_payload)
-                except (ValueError, TypeError):
-                    continue
-                _f = _p.get("fields") or []
-                if _p.get("via") == "pull" or (_p.get("state") == "in_progress"
-                                               and "lease_by" in _f and "started_at" in _f):
-                    _claims[_eid] = _claims.get(_eid, 0) + 1
-            for _eid, _n in _claims.items():
-                con.execute("UPDATE issues SET claim_count=? WHERE id=? AND created_at>=?", (_n, _eid, _first))
-            con.execute("UPDATE issues SET claim_count=execution_attempt WHERE created_at<?", (_first,))
-        else:
-            con.execute("UPDATE issues SET claim_count=execution_attempt")
-        con.commit()
-    # todo_since 백필 — 진입 시각 미상 기존 todo는 생성각으로(보수적 지연 판정, 사람 판단용)
-    try:
-        con.execute("UPDATE issues SET todo_since=created_at WHERE state='todo' AND todo_since IS NULL")
-        con.commit()
-    except sqlite3.OperationalError:
-        pass
+            con.rollback()
+            ok = False
     for col in ("release_hook INTEGER NOT NULL DEFAULT 0",
                 "notify_hook INTEGER NOT NULL DEFAULT 0",
                 # RQRT(M4MGV3CM): 수신 계약 — hook|watcher|relay, watcher는 간격(분) 필수
@@ -293,19 +337,13 @@ def connect(path):
                 "aliases TEXT NOT NULL DEFAULT ''",
                 "reasoning TEXT",
                 "tier TEXT"):
-        try:
-            con.execute(f"ALTER TABLE agents ADD COLUMN {col}")
-        except sqlite3.OperationalError:
-            pass
+        ok &= _add_column(con, "agents", col)
     for col in ("model TEXT NOT NULL DEFAULT ''",
                 "idem_key TEXT",
                 "attempt INTEGER",
                 "delivery_lease TEXT",
                 "report_session TEXT"):
-        try:
-            con.execute(f"ALTER TABLE dispatches ADD COLUMN {col}")
-        except sqlite3.OperationalError:
-            pass
+        ok &= _add_column(con, "dispatches", col)
     # 동시 중복 POST의 원자적 승자 결정용 부분 유니크 인덱스(NULL 다수 허용).
     # 기존 행은 전부 NULL이라 인덱스 생성이 안전하다.
     try:
@@ -313,7 +351,7 @@ def connect(path):
                     "ON dispatches(idem_key) WHERE idem_key IS NOT NULL")
         con.commit()
     except sqlite3.OperationalError:
-        pass
+        ok = False
     # dispatch 실행 상태 투영 (TT M3EREF97-FXWQ): 기존 행은 '' = 비-tmux·러너 미수신.
     # status(웹훅 전달 상태)와 층위가 다르다 — 진행 상태의 단일 소스는 러너(서버 재계산 금지).
     for col in ("fail_count INTEGER NOT NULL DEFAULT 0", "last_fail_at TEXT",
@@ -335,24 +373,17 @@ def connect(path):
                 "issue_rev INTEGER",
                 # JWM2: 보류 재전달 중 수신기 busy로 다시 보류한 횟수(상한 BUSY_HOLD_MAX).
                 "busy_holds INTEGER NOT NULL DEFAULT 0"):
-        try:
-            con.execute(f"ALTER TABLE dispatches ADD COLUMN {col}")
-        except sqlite3.OperationalError:
-            pass
+        ok &= _add_column(con, "dispatches", col)
     # 알림 전달 추적 (리뷰 R4a): 이벤트 저장은 트랜잭션 안, 웹훅 전달은 커밋 후
     # 워커가 락 밖에서 수행 — notified=0만 미전달. 기존 행은 1(처리 완료 간주).
-    try:
-        con.execute("ALTER TABLE events ADD COLUMN notified INTEGER NOT NULL DEFAULT 1")
-        con.execute("UPDATE events SET notified=1 WHERE notified IS NULL")
-    except sqlite3.OperationalError:
-        pass
+    ok &= _add_column(con, "events", "notified INTEGER NOT NULL DEFAULT 1")
     try:
         con.execute("CREATE INDEX IF NOT EXISTS idx_events_unnotified "
                     "ON events(seq) WHERE notified=0")
         con.commit()
     except sqlite3.OperationalError:
-        pass
-    return con
+        ok = False
+    return ok
 
 
 DELAYED_AFTER_H = 24  # SRM1: todo 무수령 지연 기준
