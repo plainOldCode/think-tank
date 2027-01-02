@@ -81,9 +81,11 @@ def test_잠금으로_준비를_못_마쳤으면_다음_연결이_다시_한다(
     w.execute("BEGIN IMMEDIATE")
     real = sqlite3.connect
     monkeypatch.setattr(dbmod.sqlite3, "connect", lambda path: real(path, timeout=0.01))
-    dbmod.connect(p).close()
+    held = dbmod.connect(p)
     w.execute("ROLLBACK")
     w.close()
+    held.execute("BEGIN IMMEDIATE")  # 트랜잭션이 열린 채로 나오면 쓰기 API가 500을 낸다(리뷰 24798)
+    held.close()
     con = dbmod.connect(p)
     assert _row(con) == READY
     con.close()

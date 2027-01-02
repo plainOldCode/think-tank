@@ -248,7 +248,7 @@ def _fill_todo_since(con):
             con.execute(f"UPDATE issues SET todo_since=created_at WHERE {missing}")
             con.commit()
     except sqlite3.OperationalError:
-        pass  # 잠금 — 다음 연결이 다시 한다
+        con.rollback()  # 잠금 — UPDATE가 실패해도 트랜잭션은 열려 있다. 다음 연결이 다시 한다
 
 
 def _prepare(con):
